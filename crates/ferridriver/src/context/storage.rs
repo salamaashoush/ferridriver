@@ -1,7 +1,5 @@
 //! Context cookie jar, `storageState` persistence, and `HttpClient` bridge.
 
-use std::sync::Arc;
-
 use super::ContextRef;
 use crate::backend::{AnyPage, CookieData};
 use crate::error::Result;
@@ -11,7 +9,7 @@ use crate::page::Page;
 /// page, or a page of it opened for the purpose and closed after.
 struct CookieJar {
   page: AnyPage,
-  opened: Option<Arc<Page>>,
+  opened: Option<Page>,
 }
 
 impl CookieJar {
@@ -109,7 +107,7 @@ impl ContextRef {
     let mut read: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
     let collect = |page: &Page| {
       crate::selectors::storage_script_call(
-        page.inner.kind(),
+        page.inner().kind(),
         &format!(
           "script.collect({{ indexedDB: {indexed_db}, opfs: {file_system} }}).then(storage => ({{ origin: location.origin, ...storage }}))"
         ),
@@ -123,7 +121,7 @@ impl ContextRef {
     };
 
     for page in &pages {
-      let raw = match page.inner.evaluate(&collect(page)).await {
+      let raw = match page.inner().evaluate(&collect(page)).await {
         Ok(Some(raw)) => raw,
         // What was asked for and could not be read is an error, as it is
         // upstream once the origin is retried on a blank page. Anything
@@ -155,7 +153,7 @@ impl ContextRef {
       let visited = async {
         for origin in &unread {
           page.goto_blank_origin(origin).await?;
-          let Some(raw) = page.inner.evaluate(&collect(&page)).await? else {
+          let Some(raw) = page.inner().evaluate(&collect(&page)).await? else {
             continue;
           };
           if let Some(state) = parse(&raw).filter(crate::options::OriginState::has_storage) {
@@ -227,7 +225,7 @@ impl ContextRef {
       // Clear localStorage on every live page (each in its own origin scope).
       let pages = self.discover_pages().await?;
       for page in &pages {
-        let _ = page.inner.evaluate("localStorage.clear()").await;
+        let _ = page.inner().evaluate("localStorage.clear()").await;
       }
     }
 
@@ -317,7 +315,7 @@ impl ContextRef {
   /// context's routes, scripts or recordings. Playwright's
   /// `newPage(forStorageState)`, for reading and writing storage from a
   /// document of each origin without borrowing a page the caller holds.
-  pub(crate) async fn open_storage_page(&self) -> Result<Arc<Page>> {
+  pub(crate) async fn open_storage_page(&self) -> Result<Page> {
     let plan = self.state.read().await.page_open_plan(&self.key)?;
     let page = Box::pin(
       plan

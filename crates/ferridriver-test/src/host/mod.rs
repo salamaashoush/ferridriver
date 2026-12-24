@@ -24,7 +24,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub enum SnapshotTarget {
   Locator(ferridriver::Locator),
-  Page(Arc<ferridriver::Page>),
+  Page(ferridriver::Page),
   /// `expect(string).toMatchSnapshot(...)` — the serialized value.
   Value(String),
 }
@@ -164,7 +164,7 @@ pub enum AriaExpectation {
 /// dispatching into a host.
 #[derive(Clone, Default)]
 pub struct TestWorldData {
-  pub page: Option<Arc<ferridriver::Page>>,
+  pub page: Option<ferridriver::Page>,
   pub context: Option<Arc<ferridriver::context::ContextRef>>,
   pub request: Option<Arc<ferridriver::http_client::HttpClient>>,
   pub browser: Option<Arc<ferridriver::Browser>>,

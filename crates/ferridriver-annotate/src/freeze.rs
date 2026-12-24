@@ -1,8 +1,6 @@
 //! Holds a page still while a person annotates it: timers, animation frames, animations,
 //! media, and whatever is open only because the pointer is over it.
 
-use std::sync::Arc;
-
 use serde_json::json;
 
 use ferridriver::cdp::css::{self, ForcePseudoState};
@@ -40,7 +38,7 @@ impl Freezer {
     self.frozen
   }
 
-  pub(crate) async fn install(&mut self, page: &Arc<Page>) -> Result<()> {
+  pub(crate) async fn install(&mut self, page: &Page) -> Result<()> {
     if self.installed.is_some() {
       return Ok(());
     }
@@ -54,7 +52,7 @@ impl Freezer {
 
   /// Freeze or thaw every frame. `guard_pointer` also keeps pointer and focus events from
   /// the page, for surfaces without an in-page HUD that would do so.
-  pub(crate) async fn set(&mut self, page: &Arc<Page>, frozen: bool, guard_pointer: bool) -> Result<()> {
+  pub(crate) async fn set(&mut self, page: &Page, frozen: bool, guard_pointer: bool) -> Result<()> {
     self.install(page).await?;
     if frozen && self.hover.is_none() {
       match hold_hover(page).await {
@@ -71,7 +69,7 @@ impl Freezer {
   }
 
   /// A document that loaded meanwhile starts out running: hold it too.
-  pub(crate) async fn refresh(&self, page: &Arc<Page>, guard_pointer: bool) {
+  pub(crate) async fn refresh(&self, page: &Page, guard_pointer: bool) {
     if self.frozen {
       self.switch(page, true, guard_pointer).await;
     }
@@ -111,7 +109,7 @@ fn switch_expr(key: &str, frozen: bool, guard_pointer: bool) -> String {
 }
 
 /// Force `:hover` on what the pointer is over now, so menus shown by CSS stay when it leaves.
-async fn hold_hover(page: &Arc<Page>) -> Result<CdpSession> {
+async fn hold_hover(page: &Page) -> Result<CdpSession> {
   let Some(cdp) = page.inner().as_cdp() else {
     return Err(FerriError::unsupported("only Chromium can keep an element hovered"));
   };

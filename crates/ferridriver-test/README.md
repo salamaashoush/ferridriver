@@ -157,7 +157,7 @@ Generates one test per row, named `title_check (example)`, etc. (or
 |-------------|--------|----------------------------------------|
 | `browser`   | Worker | `&Browser` or `Arc<Browser>`           |
 | `context`   | Test   | `&BrowserContext` or `Arc<BrowserContext>` |
-| `page`      | Test   | `&Page` or `Arc<Page>`                 |
+| `page`      | Test   | `&Page`                                |
 | `request`   | Test   | `&HttpClient` or `Arc<HttpClient>`     |
 | `test_info` | Test   | `&TestInfo` or `Arc<TestInfo>`         |
 

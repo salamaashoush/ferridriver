@@ -67,7 +67,7 @@ impl Callback {
 struct Lifecycle {
   browser: Browser,
   context: Option<ferridriver::context::ContextRef>,
-  page: Option<Arc<Page>>,
+  page: Option<Page>,
 }
 
 impl Lifecycle {
@@ -75,7 +75,7 @@ impl Lifecycle {
     self.context.as_ref().context("no context")
   }
 
-  fn page(&self) -> Result<&Arc<Page>> {
+  fn page(&self) -> Result<&Page> {
     self.page.as_ref().context("no page")
   }
 
@@ -182,7 +182,7 @@ impl Lifecycle {
   async fn context_state(&self) -> Result<Value> {
     let context = self.context()?;
     Ok(json!({
-      "pages": context.pages().iter().map(|page| page.url()).collect::<Vec<_>>(),
+      "pages": context.pages().iter().map(ferridriver::Page::url).collect::<Vec<_>>(),
       "cookies": context.cookies().await?.into_iter().map(|cookie| cookie.name).collect::<Vec<_>>(),
       "testIdAttribute": context.test_id_attribute(),
     }))

@@ -11,7 +11,7 @@ use crate::protocol::{
   ChromeAction, ChromeResult, NativePicker, PickerHitTestRequest, PickerSelectRequest, PickerSelectResult,
 };
 
-async fn resolve_target_page(browser: &Browser, context: &str, target: Option<&str>) -> Outcome<Arc<Page>> {
+async fn resolve_target_page(browser: &Browser, context: &str, target: Option<&str>) -> Outcome<Page> {
   match target {
     Some(id) => page_with_target_id(browser, context, id)
       .await
@@ -67,7 +67,7 @@ pub(crate) async fn chrome(
   let action: ChromeAction = parse("chrome", args)?;
   let composite_key = key(browser, context)?;
 
-  let affected_page: Option<Arc<Page>> = match action {
+  let affected_page: Option<Page> = match action {
     ChromeAction::Navigate { url, page: target } => {
       if url.trim().is_empty() {
         return Err("chrome navigate requires a non-empty url".to_owned());
@@ -119,7 +119,7 @@ pub(crate) async fn chrome(
         None => selected.or_else(|| (!pages.is_empty()).then_some(0)),
       };
       let idx = check_close_tab_guard(pages.len(), target_index)?;
-      let to_close = Arc::clone(&pages[idx]);
+      let to_close = pages[idx].clone();
       to_close.close().await.map_err(|e| format!("closing tab: {e}"))?;
       selections.moved(&composite_key);
       None

@@ -570,11 +570,11 @@ impl ContextRef {
   ///
   /// Returns an error if page creation fails.
   #[track_caller]
-  pub fn new_page(&self) -> crate::action::Action<'_, crate::options::NewPageOptions, Arc<Page>> {
+  pub fn new_page(&self) -> crate::action::Action<'_, crate::options::NewPageOptions, Page> {
     crate::action::Action::new(move |options| Box::pin(self.open_page(options)))
   }
 
-  async fn open_page(&self, options: crate::options::NewPageOptions) -> Result<Arc<Page>> {
+  async fn open_page(&self, options: crate::options::NewPageOptions) -> Result<Page> {
     if self.debugger.is_armed() {
       let location = crate::trace::call_origin_here()
         .location
@@ -707,7 +707,7 @@ impl ContextRef {
   }
 
   /// Have a trace being recorded take in a page just opened.
-  async fn record_in_trace(&self, page: &Arc<Page>) {
+  async fn record_in_trace(&self, page: &Page) {
     // A trace with screenshots films every page of the context —
     // including ones opened mid-recording.
     if let Some(recorder) = crate::trace::recorder_for(&self.key.to_composite()) {
@@ -728,7 +728,7 @@ impl ContextRef {
 
   /// A new wrapper of this context's open page whose wrappers share
   /// `slot`.
-  pub(crate) fn page_sharing(&self, slot: &crate::backend::PageBackref) -> Option<Arc<Page>> {
+  pub(crate) fn page_sharing(&self, slot: &crate::backend::PageBackref) -> Option<Page> {
     self
       .page_registry()?
       .open(&self.key.to_composite())
@@ -776,11 +776,11 @@ impl ContextRef {
   /// Fire `ContextEvent::Page` on this context's shared emitter, once the
   /// page's greeters are done with it — used by [`Self::new_page`] and the
   /// popup pump.
-  pub(crate) async fn announce_page(&self, page: &Arc<Page>) {
+  pub(crate) async fn announce_page(&self, page: &Page) {
     if let Some(registry) = self.page_registry() {
       registry.greeters.greet(&self.key.to_composite(), page).await;
     }
-    self.events.emit(crate::events::ContextEvent::Page(Arc::clone(page)));
+    self.events.emit(crate::events::ContextEvent::Page(page.clone()));
   }
 
   /// Have `greeter` run on every page opened in this context before the
@@ -837,7 +837,7 @@ impl ContextRef {
 
   /// Install every registered context-level WebSocket route onto a
   /// fresh page (context scope — page-level routes keep precedence).
-  async fn apply_context_ws_routes(&self, page: &Arc<Page>) -> Result<()> {
+  async fn apply_context_ws_routes(&self, page: &Page) -> Result<()> {
     let routes = {
       let registry = self.state.read().await.context_ws_routes_handle();
       let guard = registry.read().await;
@@ -901,7 +901,7 @@ impl ContextRef {
   /// window opened behind the session's back; [`Self::discover_pages`]
   /// asks it.
   #[must_use]
-  pub fn pages(&self) -> Vec<Arc<Page>> {
+  pub fn pages(&self) -> Vec<Page> {
     let Some(registry) = self.page_registry() else {
       return Vec::new();
     };
@@ -931,7 +931,7 @@ impl ContextRef {
   ///
   /// Returns an error if the context does not exist, or the browser
   /// cannot list its windows.
-  pub async fn discover_pages(&self) -> Result<Vec<Arc<Page>>> {
+  pub async fn discover_pages(&self) -> Result<Vec<Page>> {
     let needs_discovery = self
       .state
       .read()
@@ -1542,7 +1542,7 @@ pub(super) fn bind_source(
 /// `Promise.all`). Keeping the helper thin here means the context
 /// layer stays backend-agnostic — the only Rust-level choice is
 /// "apply the whole bag or don't".
-async fn apply_context_options(page: &Arc<Page>, opts: &crate::options::BrowserContextOptions) -> Result<()> {
+async fn apply_context_options(page: &Page, opts: &crate::options::BrowserContextOptions) -> Result<()> {
   Box::pin(page.apply_context_options(opts)).await
 }
 
@@ -1554,7 +1554,7 @@ async fn apply_context_options(page: &Arc<Page>, opts: &crate::options::BrowserC
 /// Zero-overhead when none of those options are configured, and idempotent when
 /// already installed by [`Page::apply_context_options`].
 pub(super) async fn install_context_internal_routes(
-  page: &Arc<Page>,
+  page: &Page,
   opts: &crate::options::BrowserContextOptions,
 ) -> Result<()> {
   page.install_internal_routes_from_options(opts, false).await
@@ -1563,7 +1563,7 @@ pub(super) async fn install_context_internal_routes(
 /// Pre-document-safe variant of [`install_context_internal_routes`] for paused
 /// popups before `resume_popup()`.
 pub(super) async fn install_context_internal_routes_pre_doc(
-  page: &Arc<Page>,
+  page: &Page,
   opts: &crate::options::BrowserContextOptions,
 ) -> Result<()> {
   page.install_internal_routes_from_options(opts, true).await
@@ -1572,7 +1572,7 @@ pub(super) async fn install_context_internal_routes_pre_doc(
 /// [`apply_context_options`], or for a context without options the
 /// media emulation every page gets regardless.
 pub(super) async fn apply_context_options_or_defaults(
-  page: &Arc<Page>,
+  page: &Page,
   opts: Option<&crate::options::BrowserContextOptions>,
 ) -> Result<()> {
   match opts {
@@ -1589,7 +1589,7 @@ pub(super) async fn apply_context_options_or_defaults(
 /// Pre-document-safe variant of [`apply_context_options_or_defaults`] for
 /// paused popups before `resume_popup()`.
 pub(super) async fn apply_context_options_or_defaults_pre_doc(
-  page: &Arc<Page>,
+  page: &Page,
   opts: Option<&crate::options::BrowserContextOptions>,
 ) -> Result<()> {
   match opts {

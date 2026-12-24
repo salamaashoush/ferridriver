@@ -235,11 +235,11 @@ pub(crate) struct CoverageState {
 /// Playwright: `page.coverage`.
 #[derive(Clone)]
 pub struct Coverage {
-  page: Arc<crate::page::Page>,
+  page: crate::page::Page,
 }
 
 impl Coverage {
-  pub(crate) fn new(page: Arc<crate::page::Page>) -> Self {
+  pub(crate) fn new(page: crate::page::Page) -> Self {
     Self { page }
   }
 

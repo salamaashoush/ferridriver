@@ -1,8 +1,6 @@
 //! Input-device classes (`Keyboard`, `Mouse`, `Touchscreen`) and related
 //! page snapshot / screencast payload structs.
 
-use std::sync::{Arc, Mutex};
-
 use napi::Result;
 use napi_derive::napi;
 
@@ -29,7 +27,7 @@ pub struct KeyTypeOptions {
 
 #[napi]
 pub struct Keyboard {
-  pub(super) page: Arc<ferridriver::Page>,
+  pub(super) page: ferridriver::Page,
 }
 
 #[napi]
@@ -90,8 +88,7 @@ impl Keyboard {
 
 #[napi]
 pub struct Mouse {
-  pub(super) page: Arc<ferridriver::Page>,
-  pub(super) position: Arc<Mutex<(f64, f64)>>,
+  pub(super) page: ferridriver::Page,
 }
 
 #[napi]
@@ -112,9 +109,7 @@ impl Mouse {
       .click(x, y)
       .options(opts)
       .await
-      .map_err(crate::error::to_napi)?;
-    *self.position.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (x, y);
-    Ok(())
+      .map_err(crate::error::to_napi)
   }
 
   #[napi(js_name = "move")]
@@ -126,9 +121,7 @@ impl Mouse {
     if let Some(steps) = step_count {
       action = action.steps(steps);
     }
-    action.await.map_err(crate::error::to_napi)?;
-    *self.position.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (x, y);
-    Ok(())
+    action.await.map_err(crate::error::to_napi)
   }
 
   #[napi]
@@ -144,9 +137,7 @@ impl Mouse {
       .dblclick(x, y)
       .options(opts)
       .await
-      .map_err(crate::error::to_napi)?;
-    *self.position.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (x, y);
-    Ok(())
+      .map_err(crate::error::to_napi)
   }
 
   /// Playwright: `mouse.down(options?: { button?, clickCount? })`.
@@ -217,7 +208,7 @@ pub struct ScreencastFrame {
 /// Playwright `Touchscreen`. Construct via `page.touchscreen`.
 #[napi]
 pub struct Touchscreen {
-  pub(super) page: Arc<ferridriver::Page>,
+  pub(super) page: ferridriver::Page,
 }
 
 #[napi]

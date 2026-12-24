@@ -102,7 +102,7 @@ crate::bindings::macros::qjs_impl! {
     ctx: Ctx<'js>,
     page: rquickjs::Class<'js, crate::bindings::page::PageJs>,
   ) -> rquickjs::Result<Value<'js>> {
-    let core_page = page.borrow().page_arc();
+    let core_page = page.borrow().page().clone();
     let session = self.inner.new_cdp_session(&core_page).await.into_js_with(&ctx)?;
     let instance =
       rquickjs::class::Class::instance(ctx.clone(), crate::bindings::cdp_session::CdpSessionJs::new(session))?;

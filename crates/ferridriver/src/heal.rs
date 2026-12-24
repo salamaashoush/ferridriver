@@ -590,7 +590,7 @@ const COLLECT_FINGERPRINTS_JS: &str = r#"(() => {
 /// self-healing. Returns an empty vector on evaluation errors so healing never
 /// masks the underlying locator error.
 pub(crate) async fn collect_frame_fingerprints(frame: &Frame) -> Vec<DomFingerprint> {
-  let inner = frame.page_arc().inner();
+  let inner = frame.page().inner();
   let evaluated = if frame.is_main_frame() {
     inner.evaluate(COLLECT_FINGERPRINTS_JS).await
   } else {

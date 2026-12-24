@@ -68,28 +68,28 @@ struct WebErrorState {
   location: ConsoleMessageLocation,
   /// Weak back-reference to the owning page. `WebError::page` upgrades
   /// it; returns `None` if the page has been dropped or the backend
-  /// emitter pre-dates the outer `Arc<Page>` (matches Playwright's
+  /// emitter pre-dates the outer `Page` (matches Playwright's
   /// `createHandle(context, arg)` guard pattern from the console path).
   page: crate::backend::ErasedWeakPage,
 }
 
 impl WebError {
   /// Build a `WebError` with a strong page back-reference. Called by
-  /// backend listeners that hold the upgraded `Arc<Page>` at event
+  /// backend listeners that hold the upgraded `Page` at event
   /// build time.
   #[must_use]
-  pub fn new(page: &Arc<Page>, error: ErrorDetails, location: ConsoleMessageLocation) -> Self {
+  pub fn new(page: &Page, error: ErrorDetails, location: ConsoleMessageLocation) -> Self {
     Self {
       inner: Arc::new(WebErrorState {
         error,
         location,
-        page: crate::backend::ErasedWeakPage::from_arc(page),
+        page: crate::backend::ErasedWeakPage::from_page(page),
       }),
     }
   }
 
   /// Build a `WebError` without a page back-reference. Used where the
-  /// backend listener spawns before the outer `Arc<Page>` is populated
+  /// backend listener spawns before the outer `Page` is populated
   /// (`CDP` / `BiDi` race window, `WebKit` pre-registration drain).
   /// `page()` returns `None`.
   #[must_use]
@@ -106,7 +106,7 @@ impl WebError {
   /// Owning page (weak). Playwright: `webError.page(): Page | null`.
   /// Returns `None` if the page has been dropped.
   #[must_use]
-  pub fn page(&self) -> Option<Arc<Page>> {
+  pub fn page(&self) -> Option<Page> {
     self.inner.page.upgrade()
   }
 

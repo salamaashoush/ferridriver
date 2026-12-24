@@ -239,10 +239,10 @@ pub(super) fn locator_target(ctx: &Ctx<'_>, expect: &ExpectJs, matcher: &'static
   Err(wrong_receiver(ctx, expect, matcher, "Locator"))
 }
 
-pub(super) fn page_target(ctx: &Ctx<'_>, expect: &ExpectJs, matcher: &'static str) -> rquickjs::Result<Arc<Page>> {
+pub(super) fn page_target(ctx: &Ctx<'_>, expect: &ExpectJs, matcher: &'static str) -> rquickjs::Result<Page> {
   let val = expect.subject_value(ctx)?;
   if let Ok(class) = Class::<PageJs>::from_value(&val) {
-    return Ok(class.borrow().page_arc());
+    return Ok(class.borrow().page().clone());
   }
   Err(wrong_receiver(ctx, expect, matcher, "Page"))
 }
@@ -270,7 +270,7 @@ pub(super) fn snapshot_target(
     return Ok(SnapshotTarget::Locator(class.borrow().inner_ref().clone()));
   }
   if let Ok(class) = Class::<PageJs>::from_value(&val) {
-    return Ok(SnapshotTarget::Page(class.borrow().page_arc()));
+    return Ok(SnapshotTarget::Page(class.borrow().page().clone()));
   }
   if Class::<HttpResponseJs>::from_value(&val).is_ok() {
     return Err(unsupported_snapshot_subject(ctx, matcher));

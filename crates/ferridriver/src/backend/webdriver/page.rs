@@ -482,7 +482,12 @@ impl WebDriverPage {
   /// `FerriError::Unsupported`.
   pub async fn click_at_with(&self, x: f64, y: f64, args: &crate::backend::BackendClickArgs) -> Result<()> {
     self
-      .perform_actions(crate::backend::w3c_input::click_with_args(x, y, args))
+      .perform_actions(crate::backend::w3c_input::click_with_args(
+        self.shared.pointer.at(),
+        x,
+        y,
+        args,
+      ))
       .await
   }
 
@@ -492,7 +497,12 @@ impl WebDriverPage {
   /// `POST /session/{id}/actions` command.
   pub async fn hover_at_with(&self, x: f64, y: f64, args: &crate::backend::BackendHoverArgs) -> Result<()> {
     self
-      .perform_actions(crate::backend::w3c_input::hover_with_args(x, y, *args))
+      .perform_actions(crate::backend::w3c_input::hover_with_args(
+        self.shared.pointer.at(),
+        x,
+        y,
+        *args,
+      ))
       .await
   }
 

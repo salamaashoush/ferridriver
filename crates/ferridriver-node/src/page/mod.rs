@@ -18,7 +18,6 @@ use crate::types::{
   PageToolGroup, ScreenshotOptions, SnapshotForAiOptions,
 };
 use ferridriver_audits::PageAudits as _;
-use std::sync::{Arc, Mutex};
 
 use ferridriver::protocol::SerializedArgument;
 use napi::Result;
@@ -46,8 +45,7 @@ pub(crate) fn build_evaluate_argument(
 
 #[napi]
 pub struct Page {
-  pub(super) inner: Arc<ferridriver::Page>,
-  pub(super) mouse_position: Arc<Mutex<(f64, f64)>>,
+  pub(super) inner: ferridriver::Page,
   /// `page.on`/`page.once` registrations, kept so `off(event, listener)`
   /// can resolve the core `ListenerId` from the JS function identity.
   pub(super) listener_regs: crate::emitter::ListenerRegistry<events::PageWaitForEventResult>,
@@ -56,17 +54,16 @@ pub struct Page {
 }
 
 impl Page {
-  pub(crate) fn wrap(inner: Arc<ferridriver::Page>) -> Self {
+  pub(crate) fn wrap(inner: ferridriver::Page) -> Self {
     Self {
       inner,
-      mouse_position: Arc::new(Mutex::new((0.0, 0.0))),
       listener_regs: crate::emitter::ListenerRegistry::new(),
       routes: crate::route_registry::RouteRegistry::new(),
     }
   }
 
-  pub(crate) fn inner_arc(&self) -> Arc<ferridriver::Page> {
-    Arc::clone(&self.inner)
+  pub(crate) fn inner_arc(&self) -> ferridriver::Page {
+    self.inner.clone()
   }
 }
 
@@ -151,15 +148,14 @@ impl Page {
   #[napi(getter)]
   pub fn keyboard(&self) -> Keyboard {
     Keyboard {
-      page: Arc::clone(&self.inner),
+      page: self.inner.clone(),
     }
   }
 
   #[napi(getter)]
   pub fn mouse(&self) -> Mouse {
     Mouse {
-      page: Arc::clone(&self.inner),
-      position: Arc::clone(&self.mouse_position),
+      page: self.inner.clone(),
     }
   }
 
@@ -171,7 +167,7 @@ impl Page {
   #[napi(getter)]
   pub fn touchscreen(&self) -> Touchscreen {
     Touchscreen {
-      page: Arc::clone(&self.inner),
+      page: self.inner.clone(),
     }
   }
 
@@ -210,7 +206,7 @@ impl Page {
       .bag(options)?
       .await
       .map_err(crate::error::to_napi)?;
-    Ok(resp.map(|r| crate::network::Response::from_core_with_page(r, Arc::clone(&self.inner))))
+    Ok(resp.map(|r| crate::network::Response::from_core_with_page(r, self.inner.clone())))
   }
 
   /// Navigate back in history. Returns the main-document `Response`
@@ -223,7 +219,7 @@ impl Page {
       .bag(options)?
       .await
       .map_err(crate::error::to_napi)?;
-    Ok(resp.map(|r| crate::network::Response::from_core_with_page(r, Arc::clone(&self.inner))))
+    Ok(resp.map(|r| crate::network::Response::from_core_with_page(r, self.inner.clone())))
   }
 
   /// Navigate forward in history. Returns the main-document
@@ -236,7 +232,7 @@ impl Page {
       .bag(options)?
       .await
       .map_err(crate::error::to_napi)?;
-    Ok(resp.map(|r| crate::network::Response::from_core_with_page(r, Arc::clone(&self.inner))))
+    Ok(resp.map(|r| crate::network::Response::from_core_with_page(r, self.inner.clone())))
   }
 
   /// Reload the current page. Returns the main-document `Response`
@@ -244,7 +240,7 @@ impl Page {
   #[napi(ts_return_type = "Promise<Response | null>")]
   pub async fn reload(&self, options: Option<GotoOptions>) -> Result<Option<crate::network::Response>> {
     let resp = self.inner.reload().bag(options)?.await.map_err(crate::error::to_napi)?;
-    Ok(resp.map(|r| crate::network::Response::from_core_with_page(r, Arc::clone(&self.inner))))
+    Ok(resp.map(|r| crate::network::Response::from_core_with_page(r, self.inner.clone())))
   }
 
   /// Playwright: `page.url(): string` — synchronous.
@@ -361,7 +357,7 @@ impl Page {
     // Listening from the call: the navigation is usually started before
     // the promise is awaited.
     let navigation = self.inner.wait_for_navigation().bag(options);
-    let page = Arc::clone(&self.inner);
+    let page = self.inner.clone();
     napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
       let resp = navigation?.await.map_err(crate::error::to_napi)?;
       Ok(resp.map(|r| crate::network::Response::from_core_with_page(r, page)))
@@ -564,12 +560,7 @@ impl Page {
 
   #[napi]
   pub async fn click_at(&self, x: f64, y: f64) -> Result<()> {
-    self.inner.click_at(x, y).await.map_err(crate::error::to_napi)?;
-    *self
-      .mouse_position
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner) = (x, y);
-    Ok(())
+    self.inner.click_at(x, y).await.map_err(crate::error::to_napi)
   }
 
   /// Click at coordinates with specific button and click count.
@@ -582,23 +573,13 @@ impl Page {
       .inner
       .click_at_opts(x, y, &button, count)
       .await
-      .map_err(crate::error::to_napi)?;
-    *self
-      .mouse_position
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner) = (x, y);
-    Ok(())
+      .map_err(crate::error::to_napi)
   }
 
   /// Move mouse to coordinates without clicking.
   #[napi]
   pub async fn move_mouse(&self, x: f64, y: f64) -> Result<()> {
-    self.inner.mouse().r#move(x, y).await.map_err(crate::error::to_napi)?;
-    *self
-      .mouse_position
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner) = (x, y);
-    Ok(())
+    self.inner.mouse().r#move(x, y).await.map_err(crate::error::to_napi)
   }
 
   /// Move mouse smoothly with bezier easing.
@@ -617,12 +598,7 @@ impl Page {
       .inner
       .move_mouse_smooth(from_x, from_y, to_x, to_y, step_count)
       .await
-      .map_err(crate::error::to_napi)?;
-    *self
-      .mouse_position
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner) = (to_x, to_y);
-    Ok(())
+      .map_err(crate::error::to_napi)
   }
 
   #[napi]
@@ -732,7 +708,7 @@ impl Page {
       .inner
       .requests()
       .into_iter()
-      .map(|request| crate::network::Request::from_core_with_page(request, Arc::clone(&self.inner)))
+      .map(|request| crate::network::Request::from_core_with_page(request, self.inner.clone()))
       .collect()
   }
 
@@ -799,14 +775,14 @@ impl Page {
   /// area for the page's current origin.
   #[napi(getter)]
   pub fn local_storage(&self) -> crate::web_storage::WebStorage {
-    crate::web_storage::WebStorage::new(Arc::clone(&self.inner), ferridriver::options::WebStorageKind::Local)
+    crate::web_storage::WebStorage::new(self.inner.clone(), ferridriver::options::WebStorageKind::Local)
   }
 
   /// Playwright: `page.sessionStorage: WebStorage` — the `sessionStorage`
   /// area for the page's current origin.
   #[napi(getter)]
   pub fn session_storage(&self) -> crate::web_storage::WebStorage {
-    crate::web_storage::WebStorage::new(Arc::clone(&self.inner), ferridriver::options::WebStorageKind::Session)
+    crate::web_storage::WebStorage::new(self.inner.clone(), ferridriver::options::WebStorageKind::Session)
   }
 
   /// Close the page. Accepts the Playwright-identical
@@ -908,7 +884,7 @@ impl Page {
     callback: napi::bindgen_prelude::Unknown<'_>,
   ) -> Result<napi::bindgen_prelude::AsyncBlock<()>> {
     let binding = crate::exposed::binding(env, callback, false)?;
-    let inner = Arc::clone(&self.inner);
+    let inner = self.inner.clone();
     napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
       inner
         .expose_binding(&name, binding)
@@ -933,7 +909,7 @@ impl Page {
     callback: napi::bindgen_prelude::Unknown<'_>,
   ) -> Result<napi::bindgen_prelude::AsyncBlock<()>> {
     let binding = crate::exposed::binding(env, callback, true)?;
-    let inner = Arc::clone(&self.inner);
+    let inner = self.inner.clone();
     napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
       inner
         .expose_binding(&name, binding)
@@ -1044,7 +1020,7 @@ impl Page {
       .weak::<true>()
       .max_queue_size::<0>()
       .build()?;
-    let inner = Arc::clone(&self.inner);
+    let inner = self.inner.clone();
     napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
       let mut rx = inner
         .start_screencast(q, max_width, max_height)
@@ -1100,12 +1076,7 @@ impl Page {
       click_count: None,
     };
     mouse.r#move(x, y).await.map_err(crate::error::to_napi)?;
-    mouse.down().options(opts).await.map_err(crate::error::to_napi)?;
-    *self
-      .mouse_position
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner) = (x, y);
-    Ok(())
+    mouse.down().options(opts).await.map_err(crate::error::to_napi)
   }
 
   #[napi]
@@ -1116,12 +1087,7 @@ impl Page {
       click_count: None,
     };
     mouse.r#move(x, y).await.map_err(crate::error::to_napi)?;
-    mouse.up().options(opts).await.map_err(crate::error::to_napi)?;
-    *self
-      .mouse_position
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner) = (x, y);
-    Ok(())
+    mouse.up().options(opts).await.map_err(crate::error::to_napi)
   }
 
   /// Wait for a network request matching a URL pattern.

@@ -31,7 +31,7 @@ fn forward_page_event_to_context(
   }
   let emit = |ev| context_events.emit_stamped(ev, sequence);
   // Frame- and page-lifecycle mirror events need the public wrapper
-  // `Arc<Page>` so the binding can mint a `Frame` / deliver a `Page`.
+  // `Page` so the binding can mint a `Frame` / deliver a `Page`.
   // Upgrade lazily; skip if every wrapper has been dropped (page is going away).
   let upgrade = || backref.upgrade();
   match event {

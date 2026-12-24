@@ -16,7 +16,7 @@ use crate::page::{MAX_DISPLAYED_RULES, MAX_DISPLAYED_SELECTORS, audit_error_fail
 
 const DEFAULT_PASSING_SCORE: u8 = 90;
 
-impl<P: Borrow<Arc<Page>>> Expect<P> {
+impl<P: Borrow<Page>> Expect<P> {
   /// Assert that the page passes the Lighthouse page-quality binary audits
   /// (SEO and Best Practices) the options select. Informative advisories and
   /// not-applicable audits do not fail this check.

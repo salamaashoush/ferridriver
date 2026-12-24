@@ -51,7 +51,7 @@ pub(super) async fn binding_result_expression(
     .upgrade()
     .ok_or_else(|| String::from("the page of this binding is closed"))?;
   let held = page
-    .inner
+    .inner()
     .call_utility_evaluate(
       HOLD_BINDING_RESULT_JS,
       &[argument.value],

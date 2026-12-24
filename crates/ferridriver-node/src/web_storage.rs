@@ -6,8 +6,6 @@
 //! properties. Every method evaluates against the live storage object on
 //! the page's main frame in core.
 
-use std::sync::Arc;
-
 use ferridriver::options::{NameValue, WebStorageKind};
 use napi::bindgen_prelude::Result;
 use napi_derive::napi;
@@ -32,12 +30,12 @@ impl From<NameValue> for WebStorageItem {
 /// `page.localStorage` / `page.sessionStorage`.
 #[napi]
 pub struct WebStorage {
-  inner: Arc<ferridriver::Page>,
+  inner: ferridriver::Page,
   kind: WebStorageKind,
 }
 
 impl WebStorage {
-  pub(crate) fn new(inner: Arc<ferridriver::Page>, kind: WebStorageKind) -> Self {
+  pub(crate) fn new(inner: ferridriver::Page, kind: WebStorageKind) -> Self {
     Self { inner, kind }
   }
 }

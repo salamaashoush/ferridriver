@@ -10,8 +10,6 @@
 //! [`EmulationResult::unsupported`] instead of failing the session or holding
 //! back the remaining overrides.
 
-use std::sync::Arc;
-
 use ferridriver::options::{
   BrowserContextOptions, EmulateMediaOptions, Geolocation, MediaOverride, ScreenSize, ViewportOption,
 };
@@ -221,7 +219,7 @@ pub(crate) async fn set(browser: &Browser, context: &str, args: serde_json::Valu
   let resolved = resolve_patch(&patch)?;
   let composite_key = key(browser, context)?;
 
-  let target_pages: Vec<Arc<Page>> = if let Some(target_id) = patch.page.as_deref() {
+  let target_pages: Vec<Page> = if let Some(target_id) = patch.page.as_deref() {
     vec![
       page_with_target_id(browser, context, target_id)
         .await
@@ -284,7 +282,7 @@ pub(crate) async fn set(browser: &Browser, context: &str, args: serde_json::Valu
 /// context's whole bag is applied each time: a backend takes an option left
 /// out as one to put back.
 async fn apply(
-  pages: &[Arc<Page>],
+  pages: &[Page],
   options: &BrowserContextOptions,
   resolved: &ResolvedPatch,
   fields: &[&str],

@@ -219,9 +219,7 @@ impl CodeEmitter for RustEmitter {
     } else {
       format!("  page.goto(\"{}\").await?;\n", escape_rust(url))
     };
-    format!(
-      "use ferridriver_test::prelude::*;\n\n#[ferritest]\nasync fn recorded_test(page: Arc<Page>) {{\n{navigation}"
-    )
+    format!("use ferridriver_test::prelude::*;\n\n#[ferritest]\nasync fn recorded_test(page: Page) {{\n{navigation}")
   }
 
   fn action(&self, recorded: &RecordedAction) -> String {

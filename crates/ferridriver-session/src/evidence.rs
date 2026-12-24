@@ -116,7 +116,7 @@ struct EvidenceWatch {
   context: ferridriver::context::ContextRef,
   listeners: Vec<ListenerId>,
   rx: mpsc::UnboundedReceiver<ContextEvent>,
-  held: Vec<Arc<Page>>,
+  held: Vec<Page>,
 }
 
 impl EvidenceWatch {
@@ -211,7 +211,7 @@ fn emit(events: &EventSink, mut entry: EvidenceEntry, secrets: &Secrets, max_tex
 
 async fn emit_navigation(
   events: &EventSink,
-  page: &Arc<Page>,
+  page: &Page,
   event: &str,
   read_title: bool,
   secrets: &Secrets,
@@ -286,7 +286,7 @@ fn record_response(
 async fn emit_network_terminal(
   pending: &mut FxHashMap<String, PendingNetwork>,
   events: &EventSink,
-  page: &Arc<Page>,
+  page: &Page,
   req: &ferridriver::network::Request,
   failed: bool,
   secrets: &Secrets,

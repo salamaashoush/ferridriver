@@ -37,16 +37,16 @@ use crate::bindings::mouse::MouseJs;
 
 /// JS-visible wrapper around [`ferridriver::Page`].
 ///
-/// Held as `Arc<Page>` so the same page can be shared with the MCP session
+/// Held as `Page` so the same page can be shared with the MCP session
 /// while the script runs; dropping the wrapper does not close the page.
 #[derive(JsLifetime, Trace)]
 #[rquickjs::class(rename = "Page")]
 pub struct PageJs {
-  // rquickjs requires fields to implement Trace/JsLifetime; Arc<Page> does
+  // rquickjs requires fields to implement Trace/JsLifetime; Page does
   // not, and there's nothing inside a Page that holds JS values. Mark with
   // `#[qjs(skip_trace)]` so the macro skips tracing this field.
   #[qjs(skip_trace)]
-  inner: Arc<Page>,
+  inner: Page,
   /// VM-loop handle used by `page.route` to dispatch JS callbacks
   /// from a separate tokio task back into the script's JS context.
   /// `None` only when the wrapper was constructed directly (e.g. by
@@ -65,7 +65,7 @@ pub struct PageJs {
 
 impl PageJs {
   #[must_use]
-  pub fn new(inner: Arc<Page>) -> Self {
+  pub fn new(inner: Page) -> Self {
     Self {
       inner,
       vm: None,
@@ -75,19 +75,13 @@ impl PageJs {
   }
 
   #[must_use]
-  pub fn new_with_vm(inner: Arc<Page>, vm: ferrijs::VmHandle) -> Self {
+  pub fn new_with_vm(inner: Page, vm: ferrijs::VmHandle) -> Self {
     Self {
       inner,
       vm: Some(vm),
       locator_handler_ids: Arc::new(std::sync::Mutex::new(rustc_hash::FxHashMap::default())),
       coverage_session: Arc::new(tokio::sync::Mutex::new(None)),
     }
-  }
-
-  /// Shared core [`Page`] handle.
-  #[must_use]
-  pub(crate) fn inner_arc(&self) -> Arc<Page> {
-    Arc::clone(&self.inner)
   }
 
   /// This page's route-registry owner key.
@@ -99,15 +93,15 @@ impl PageJs {
     self.inner.backend_page_id()
   }
 
-  /// Clone of the wrapped `Arc<Page>` for cross-binding consumers
+  /// Clone of the wrapped `Page` for cross-binding consumers
   /// (used by `expect()` to lift a `PageJs` into an assertion target).
   #[must_use]
-  pub fn page_arc(&self) -> Arc<Page> {
-    Arc::clone(&self.inner)
+  pub fn page_arc(&self) -> Page {
+    self.inner.clone()
   }
 
   #[must_use]
-  pub fn page(&self) -> &Arc<Page> {
+  pub fn page(&self) -> &Page {
     &self.inner
   }
 }
@@ -117,7 +111,7 @@ impl PageJs {
 /// handle (stashed as userdata at `Session::create`) so `page.route` /
 /// `page.exposeFunction` cross-task dispatch works on script-launched
 /// browsers — not just the MCP-prebound page.
-pub(crate) fn pagejs_for_ctx(ctx: &rquickjs::Ctx<'_>, page: Arc<Page>) -> PageJs {
+pub(crate) fn pagejs_for_ctx(ctx: &rquickjs::Ctx<'_>, page: Page) -> PageJs {
   match ferrijs::vm_handle(ctx) {
     Some(vm) => PageJs::new_with_vm(page, vm),
     None => PageJs::new(page),
@@ -154,7 +148,7 @@ crate::bindings::macros::qjs_impl! {
       .scope(async move {
         let opts = parse_goto_options(&ctx, options)?;
         let resp = self.inner.goto(&url).maybe_options(opts).await.into_js_with(&ctx)?;
-        Ok(resp.map(|r| crate::bindings::network::ResponseJs::new_with_page(r, Arc::clone(&self.inner))))
+        Ok(resp.map(|r| crate::bindings::network::ResponseJs::new_with_page(r, self.inner.clone())))
       })
       .await
       .map(crate::bindings::convert::Null)
@@ -177,7 +171,7 @@ crate::bindings::macros::qjs_impl! {
       .scope(async move {
         let opts = parse_goto_options(&ctx, options)?;
         let resp = self.inner.reload().maybe_options(opts).await.into_js_with(&ctx)?;
-        Ok(resp.map(|r| crate::bindings::network::ResponseJs::new_with_page(r, Arc::clone(&self.inner))))
+        Ok(resp.map(|r| crate::bindings::network::ResponseJs::new_with_page(r, self.inner.clone())))
       })
       .await
       .map(crate::bindings::convert::Null)
@@ -200,7 +194,7 @@ crate::bindings::macros::qjs_impl! {
       .scope(async move {
         let opts = parse_goto_options(&ctx, options)?;
         let resp = self.inner.go_back().maybe_options(opts).await.into_js_with(&ctx)?;
-        Ok(resp.map(|r| crate::bindings::network::ResponseJs::new_with_page(r, Arc::clone(&self.inner))))
+        Ok(resp.map(|r| crate::bindings::network::ResponseJs::new_with_page(r, self.inner.clone())))
       })
       .await
       .map(crate::bindings::convert::Null)
@@ -223,7 +217,7 @@ crate::bindings::macros::qjs_impl! {
       .scope(async move {
         let opts = parse_goto_options(&ctx, options)?;
         let resp = self.inner.go_forward().maybe_options(opts).await.into_js_with(&ctx)?;
-        Ok(resp.map(|r| crate::bindings::network::ResponseJs::new_with_page(r, Arc::clone(&self.inner))))
+        Ok(resp.map(|r| crate::bindings::network::ResponseJs::new_with_page(r, self.inner.clone())))
       })
       .await
       .map(crate::bindings::convert::Null)
@@ -385,7 +379,7 @@ crate::bindings::macros::qjs_impl! {
   #[qjs(get, rename = "mouse")]
   #[must_use]
   pub fn mouse(&self) -> MouseJs {
-    MouseJs::new(Arc::clone(&self.inner))
+    MouseJs::new(self.inner.clone())
   }
 
   /// `page.keyboard.*` namespace: `down`, `up`, `press` (no selector; acts on
@@ -393,7 +387,7 @@ crate::bindings::macros::qjs_impl! {
   #[qjs(get, rename = "keyboard")]
   #[must_use]
   pub fn keyboard(&self) -> KeyboardJs {
-    KeyboardJs::new(Arc::clone(&self.inner))
+    KeyboardJs::new(self.inner.clone())
   }
 
   /// `page.localStorage` — the `localStorage` area for the page's
@@ -402,7 +396,7 @@ crate::bindings::macros::qjs_impl! {
   #[must_use]
   pub fn local_storage(&self) -> crate::bindings::web_storage::WebStorageJs {
     crate::bindings::web_storage::WebStorageJs::new(
-      Arc::clone(&self.inner),
+      self.inner.clone(),
       ferridriver::options::WebStorageKind::Local,
     )
   }
@@ -413,7 +407,7 @@ crate::bindings::macros::qjs_impl! {
   #[must_use]
   pub fn session_storage(&self) -> crate::bindings::web_storage::WebStorageJs {
     crate::bindings::web_storage::WebStorageJs::new(
-      Arc::clone(&self.inner),
+      self.inner.clone(),
       ferridriver::options::WebStorageKind::Session,
     )
   }
@@ -487,7 +481,7 @@ crate::bindings::macros::qjs_impl! {
       .map(|request| {
         rquickjs::class::Class::instance(
           ctx.clone(),
-          crate::bindings::network::RequestJs::new_with_page(request, Arc::clone(&self.inner)),
+          crate::bindings::network::RequestJs::new_with_page(request, self.inner.clone()),
         )
       })
       .collect()
@@ -1270,7 +1264,7 @@ crate::bindings::macros::qjs_impl! {
       )
     })?;
     let prepared = routing::prepare_route(&ctx, vm, self.route_owner(), "page.route", &url, handler, &options)?;
-    let inner = Arc::clone(&self.inner);
+    let inner = self.inner.clone();
     Ok(rquickjs::promise::Promised::from(async move {
       let disposable = inner
         .add_route(prepared.matcher, prepared.handler, prepared.times)
@@ -1309,7 +1303,7 @@ crate::bindings::macros::qjs_impl! {
     rquickjs::promise::Promised<impl std::future::Future<Output = rquickjs::Result<rquickjs::Value<'js>>> + 'js>,
   > {
     let prepared = crate::bindings::mock::prepare_route_mock(&ctx, self.vm.clone(), &options, &extra_options)?;
-    let inner = Arc::clone(&self.inner);
+    let inner = self.inner.clone();
     Ok(rquickjs::promise::Promised::from(async move {
       let router = prepared.finalize().await.into_js_with(&ctx)?;
       let disposable = inner.route_mock(Arc::clone(&router)).await.into_js_with(&ctx)?;
@@ -1347,7 +1341,7 @@ crate::bindings::macros::qjs_impl! {
       )
     })?;
     let (matcher, rust_handler) = routing::prepare_ws_route(&ctx, vm, self.route_owner(), &url, handler)?;
-    let inner = Arc::clone(&self.inner);
+    let inner = self.inner.clone();
     Ok(rquickjs::promise::Promised::from(async move {
       inner.route_web_socket(matcher, rust_handler).await.into_js_with(&ctx)
     }))
@@ -1836,7 +1830,7 @@ crate::bindings::macros::qjs_impl! {
   #[must_use]
   pub fn touchscreen(&self) -> TouchscreenJs {
     TouchscreenJs {
-      page: Arc::clone(&self.inner),
+      page: self.inner.clone(),
     }
   }
 
@@ -1954,7 +1948,7 @@ crate::bindings::macros::qjs_impl! {
       &name,
       callback,
     )?;
-    let inner = Arc::clone(&self.inner);
+    let inner = self.inner.clone();
     Ok(rquickjs::promise::Promised::from(async move {
       inner.expose_callback(&name, cb).await.into_js_with(&ctx)
     }))
@@ -1993,7 +1987,7 @@ crate::bindings::macros::qjs_impl! {
       callback,
       true,
     )?;
-    let inner = Arc::clone(&self.inner);
+    let inner = self.inner.clone();
     Ok(rquickjs::promise::Promised::from(async move {
       inner.expose_binding(&name, cb).await.into_js_with(&ctx)
     }))

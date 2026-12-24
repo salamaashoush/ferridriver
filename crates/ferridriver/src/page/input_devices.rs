@@ -82,7 +82,7 @@ impl<'a> Keyboard<'a> {
 
   async fn press_untraced(&self, key: &str, opts: Option<KeyboardPressOptions>) -> Result<()> {
     let delay = opts.and_then(|o| o.delay).unwrap_or(0);
-    self.page.inner.press_key(key, delay).await
+    self.page.shared.inner.press_key(key, delay).await
   }
 
   /// Type text character by character with full keyboard events.
@@ -130,7 +130,7 @@ impl<'a> Keyboard<'a> {
       first = false;
       match token {
         TypeToken::Key(key) => self.page.press_key(&key).await?,
-        TypeToken::Char(ch) => self.page.inner.type_char(ch).await?,
+        TypeToken::Char(ch) => self.page.shared.inner.type_char(ch).await?,
       }
     }
     Ok(())
@@ -151,7 +151,7 @@ impl<'a> Keyboard<'a> {
         "Keyboard",
         "insertText",
         serde_json::json!({ "text": text }),
-        self.page.inner.insert_text(text),
+        self.page.shared.inner.insert_text(text),
       )
       .await
   }
@@ -234,11 +234,7 @@ impl<'a> Mouse<'a> {
   async fn move_untraced(&self, x: f64, y: f64, steps: Option<u32>) -> Result<()> {
     match steps {
       Some(step_count) => {
-        let (from_x, from_y) = *self
-          .page
-          .mouse_position
-          .lock()
-          .map_err(|e| crate::error::FerriError::backend(format!("mouse position lock poisoned: {e}")))?;
+        let (from_x, from_y) = self.page.shared.inner.shared().pointer.at();
         self.page.move_mouse_smooth(from_x, from_y, x, y, step_count).await
       },
       None => self.page.move_mouse(x, y).await,
@@ -299,11 +295,7 @@ impl<'a> Mouse<'a> {
 
   async fn down_untraced(&self, opts: Option<MouseDownOptions>) -> Result<()> {
     let button = opts.as_ref().and_then(|o| o.button).unwrap_or_default().as_cdp();
-    let (x, y) = *self
-      .page
-      .mouse_position
-      .lock()
-      .map_err(|e| crate::error::FerriError::backend(format!("mouse position lock poisoned: {e}")))?;
+    let (x, y) = self.page.shared.inner.shared().pointer.at();
     let click_count = opts.as_ref().and_then(|o| o.click_count).unwrap_or(1);
     self.page.mouse_down(x, y, button, click_count).await
   }
@@ -329,11 +321,7 @@ impl<'a> Mouse<'a> {
 
   async fn up_untraced(&self, opts: Option<MouseUpOptions>) -> Result<()> {
     let button = opts.as_ref().and_then(|o| o.button).unwrap_or_default().as_cdp();
-    let (x, y) = *self
-      .page
-      .mouse_position
-      .lock()
-      .map_err(|e| crate::error::FerriError::backend(format!("mouse position lock poisoned: {e}")))?;
+    let (x, y) = self.page.shared.inner.shared().pointer.at();
     let click_count = opts.as_ref().and_then(|o| o.click_count).unwrap_or(1);
     self.page.mouse_up(x, y, button, click_count).await
   }
@@ -478,7 +466,7 @@ impl Touchscreen<'_> {
         "Touchscreen",
         "tap",
         serde_json::json!({ "x": x, "y": y }),
-        self.page.inner.tap_at_with(x, y),
+        self.page.shared.inner.tap_at_with(x, y),
       )
       .await
   }

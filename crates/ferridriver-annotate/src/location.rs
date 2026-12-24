@@ -1,6 +1,5 @@
 //! Which element is at a point or under a pin, and what it is, read from the page's private world.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -379,7 +378,7 @@ async fn frame_place(world: &PrivateWorld, frame: &str) -> (Vec<String>, (f64, f
 }
 
 /// The element at a point of the page's viewport.
-pub(crate) async fn resolve_point(page: &Arc<Page>, x: f64, y: f64) -> Result<Option<PinNode>> {
+pub(crate) async fn resolve_point(page: &Page, x: f64, y: f64) -> Result<Option<PinNode>> {
   require_support(page)?;
   let world = PrivateWorld::of(page).await?;
   Ok(match world.node_at(x, y).await? {
@@ -428,7 +427,7 @@ struct HarvestProbePayload {
 ///
 /// Returns [`ferridriver::FerriError::Unsupported`] for a browser that draws nothing, and the
 /// protocol error if the page is gone.
-pub async fn inspect_point(page: &Arc<Page>, x: f64, y: f64) -> Result<Option<PointInspectResult>> {
+pub async fn inspect_point(page: &Page, x: f64, y: f64) -> Result<Option<PointInspectResult>> {
   if !x.is_finite() || !y.is_finite() {
     return Ok(None);
   }
@@ -484,7 +483,7 @@ pub(crate) async fn harvest_pin_target_with_classes(world: &PrivateWorld, node: 
 
 /// Bounded read-only JS probe returning up to 5 top intersecting semantic child
 /// summaries inside `rect` for remote [`super::types::AnnotationKind::Region`] pins.
-pub(crate) async fn harvest_region_children(page: &Arc<Page>, rect: ViewportRect) -> Vec<String> {
+pub(crate) async fn harvest_region_children(page: &Page, rect: ViewportRect) -> Vec<String> {
   if !rect.is_non_empty()
     || !rect.x.is_finite()
     || !rect.y.is_finite()

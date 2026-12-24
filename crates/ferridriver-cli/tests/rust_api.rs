@@ -3,7 +3,6 @@
 //! they are. Each step has an effect that is only there when what it was
 //! given arrived.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
@@ -14,7 +13,7 @@ const ORIGIN: &str = "http://rust-api.test";
 
 const WAIT: u64 = 30_000;
 
-async fn answered(page: &Arc<Page>, path: &str) -> Result<String> {
+async fn answered(page: &Page, path: &str) -> Result<String> {
   page
     .eval_with(
       "path => fetch(path).then(answer => answer.text()).catch(() => 'nothing')",
@@ -23,7 +22,7 @@ async fn answered(page: &Arc<Page>, path: &str) -> Result<String> {
     .await
 }
 
-async fn routes(page: &Arc<Page>) -> anyhow::Result<()> {
+async fn routes(page: &Page) -> anyhow::Result<()> {
   let api = page
     .route("**/api/*", |route| {
       let _ = route.fulfill_json(&serde_json::json!("every"));
@@ -51,7 +50,7 @@ async fn routes(page: &Arc<Page>) -> anyhow::Result<()> {
   Ok(())
 }
 
-async fn events(page: &Arc<Page>) -> anyhow::Result<()> {
+async fn events(page: &Page) -> anyhow::Result<()> {
   let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
   let listener = page.on(event::Console, move |message| {
     let _ = tell.send(message.text().to_string());
@@ -78,7 +77,7 @@ async fn events(page: &Arc<Page>) -> anyhow::Result<()> {
   Ok(())
 }
 
-async fn values(context: &ContextRef, page: &Arc<Page>) -> anyhow::Result<()> {
+async fn values(context: &ContextRef, page: &Page) -> anyhow::Result<()> {
   page
     .expose_function("add", |(a, b): (f64, f64)| async move {
       if b < 0.0 {
@@ -141,7 +140,7 @@ async fn drives(browser: BrowserType) -> anyhow::Result<()> {
     context.new_page().into_future()
   );
   let page = page?;
-  ensure!(Arc::ptr_eq(&opened?, &page), "the page announced is not the one opened");
+  ensure!(opened? == page, "the page announced is not the one opened");
   page.goto(&format!("{ORIGIN}/")).await?;
   routes(&page).await.context("routes")?;
   events(&page).await.context("events")?;

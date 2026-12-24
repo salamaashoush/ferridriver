@@ -57,7 +57,7 @@ impl FileChooserJs {
     )]
     ctx: rquickjs::Ctx<'js>,
   ) -> rquickjs::Result<rquickjs::Class<'js, crate::bindings::page::PageJs>> {
-    crate::bindings::identity::page_object(&ctx, std::sync::Arc::clone(self.inner.page()))
+    crate::bindings::identity::page_object(&ctx, self.inner.page().clone())
   }
 
   /// Playwright: `fileChooser.setFiles(files, options?): Promise<void>`.

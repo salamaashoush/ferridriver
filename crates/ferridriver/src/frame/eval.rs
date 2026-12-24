@@ -1,7 +1,5 @@
 //! Frame-scoped JavaScript evaluation, `waitForFunction`, and script/style tag injection.
 
-use std::sync::Arc;
-
 use futures::FutureExt as _;
 
 use crate::error::Result;
@@ -57,7 +55,7 @@ impl Frame {
     let args_slice: &[crate::protocol::SerializedValue] = if empty { &[] } else { std::slice::from_ref(&arg.value) };
     let result = self
       .page
-      .inner
+      .inner()
       .call_utility_evaluate(fn_source, args_slice, &arg.handles, frame_id, is_function, true)
       .await?;
     match result {
@@ -111,12 +109,12 @@ impl Frame {
     let args_slice: &[crate::protocol::SerializedValue] = if empty { &[] } else { std::slice::from_ref(&arg.value) };
     let result = self
       .page
-      .inner
+      .inner()
       .call_utility_evaluate(fn_source, args_slice, &arg.handles, frame_id, is_function, false)
       .await?;
     match result {
       crate::js_handle::EvaluateResult::Handle(backing, is_node) => Ok(crate::js_handle::JSHandle::from_backing(
-        Arc::clone(&self.page),
+        self.page.clone(),
         backing,
         is_node,
       )),
@@ -219,7 +217,7 @@ impl Frame {
     let id = poll.id;
     // Classic runs one command of a session at a time: a wait that stayed in
     // the page would hold back what it waits for.
-    let one_at_a_time = self.page.inner.kind() == crate::backend::BackendKind::WebDriver;
+    let one_at_a_time = self.page.inner().kind() == crate::backend::BackendKind::WebDriver;
     let again = if one_at_a_time {
       format!("'{POLL_AGAIN}'")
     } else {
@@ -312,7 +310,7 @@ impl Frame {
   ) -> Result<crate::protocol::SerializedValue> {
     let parsed = crate::selectors::parse(selector)?;
     let parts_json = crate::selectors::build_parts_json(&parsed);
-    self.page.inner.ensure_engine_injected().await?;
+    self.page.inner().ensure_engine_injected().await?;
     let sel_str = serde_json::to_string(selector)
       .map_err(|e| crate::error::FerriError::Backend(format!("$eval selector escape: {e}")))?;
     let probe = format!(
@@ -347,7 +345,7 @@ impl Frame {
   ) -> Result<crate::protocol::SerializedValue> {
     let parsed = crate::selectors::parse(selector)?;
     let parts_json = crate::selectors::build_parts_json(&parsed);
-    self.page.inner.ensure_engine_injected().await?;
+    self.page.inner().ensure_engine_injected().await?;
     let probe = format!("() => window.__fd.selAll({parts_json})");
     let array_handle = self
       .evaluate_handle_untraced(&probe, crate::protocol::SerializedArgument::default(), Some(true))
@@ -404,9 +402,9 @@ impl Frame {
   /// [`Self::evaluate`] with a function literal.
   pub(super) async fn backend_eval_expr(&self, expression: &str) -> Result<Option<serde_json::Value>> {
     if self.is_main_frame() {
-      self.page.inner.evaluate(expression).await
+      self.page.inner().evaluate(expression).await
     } else {
-      self.page.inner.evaluate_in_frame(expression, &self.id).await
+      self.page.inner().evaluate_in_frame(expression, &self.id).await
     }
   }
 

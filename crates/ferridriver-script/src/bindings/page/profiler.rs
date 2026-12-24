@@ -209,7 +209,7 @@ impl PageJs {
   ) -> rquickjs::Result<rquickjs::promise::Promised<impl std::future::Future<Output = rquickjs::Result<()>> + 'js>> {
     let saved = SavedCallback::save(&ctx, callback);
     with_page_callbacks(&ctx, |r| r.screencast = Some(saved))?;
-    let inner = Arc::clone(&self.inner);
+    let inner = self.inner.clone();
     Ok(rquickjs::promise::Promised::from(async move {
       let mut rx = inner
         .start_screencast(quality, max_width, max_height)
@@ -246,7 +246,7 @@ impl PageJs {
 #[rquickjs::class(rename = "Touchscreen")]
 pub struct TouchscreenJs {
   #[qjs(skip_trace)]
-  pub(super) page: Arc<ferridriver::Page>,
+  pub(super) page: ferridriver::Page,
 }
 
 #[rquickjs::methods]

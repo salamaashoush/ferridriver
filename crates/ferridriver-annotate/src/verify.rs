@@ -474,7 +474,7 @@ impl<'a> Subject<'a> {
 
 /// The page's scroll position and viewport. Retried, because a hot reload may be swapping the
 /// document at any moment.
-async fn read_page_state(page: &Arc<Page>) -> Result<PageState> {
+async fn read_page_state(page: &Page) -> Result<PageState> {
   let mut attempts = 0;
   loop {
     match page.eval(READ_PAGE_STATE_JS).await {
@@ -489,7 +489,7 @@ async fn read_page_state(page: &Arc<Page>) -> Result<PageState> {
 
 /// Record what `target` looks like right after its pin was dropped. [`verify_batch`] compares
 /// against it, so call this before the page can move on.
-pub(crate) async fn capture_pin_baseline(page: &Arc<Page>, target: &PinTarget) -> Option<PinBaseline> {
+pub(crate) async fn capture_pin_baseline(page: &Page, target: &PinTarget) -> Option<PinBaseline> {
   let state = read_page_state(page).await.ok()?;
   let subject = Subject {
     target,
@@ -537,7 +537,7 @@ pub(crate) async fn capture_pin_baseline(page: &Arc<Page>, target: &PinTarget) -
 /// Returns an error if the page cannot be read, if taking the post-edit verification screenshot
 /// or writing verification artifacts to `options.artifact_dir` fails, or if a requested mobile
 /// overflow check cannot run.
-pub async fn verify_batch(page: &Arc<Page>, batch: &AnnotationBatch, options: &VerifyOptions) -> Result<VerifyReport> {
+pub async fn verify_batch(page: &Page, batch: &AnnotationBatch, options: &VerifyOptions) -> Result<VerifyReport> {
   let initial = read_page_state(page).await?;
   let errors = ErrorWatch::start(page, initial.now);
   let deadline = Instant::now() + Duration::from_millis(options.settle_timeout_ms.max(100));
@@ -656,7 +656,7 @@ fn is_new_document(pin: &Annotation, document: f64) -> bool {
 /// Compare the page with the screenshot of the drop, if they show the same part of it, and answer
 /// the new one.
 async fn compare_pixels(
-  page: &Arc<Page>,
+  page: &Page,
   pin: &Annotation,
   batch: &AnnotationBatch,
   before_png: &[u8],
@@ -821,7 +821,7 @@ fn same_view(baseline: Option<&PinBaseline>, batch: &AnnotationBatch, state: &Pa
 /// some time after it is saved, possibly by way of a blank page or a partly updated one, so one
 /// look right away would judge the wrong version.
 async fn watch_pin(
-  page: &Arc<Page>,
+  page: &Page,
   pin: &Annotation,
   batch: &AnnotationBatch,
   before_png: Option<&[u8]>,
@@ -869,7 +869,7 @@ async fn watch_pin(
 
 /// Bring back the view the pin was captured in, including its setup steps when the document was
 /// replaced since they were last taken in `document`.
-async fn prepare_view(page: &Arc<Page>, pin: &Annotation, document: &mut f64, anywhere: bool) -> PageState {
+async fn prepare_view(page: &Page, pin: &Annotation, document: &mut f64, anywhere: bool) -> PageState {
   let Ok(mut state) = read_page_state(page).await else {
     return PageState::default();
   };
@@ -888,7 +888,7 @@ async fn prepare_view(page: &Arc<Page>, pin: &Annotation, document: &mut f64, an
 }
 
 async fn look_at_pin(
-  page: &Arc<Page>,
+  page: &Page,
   pin: &Annotation,
   batch: &AnnotationBatch,
   before_png: Option<&[u8]>,
@@ -922,7 +922,7 @@ async fn look_at_pin(
 }
 
 async fn look_at_element(
-  page: &Arc<Page>,
+  page: &Page,
   subject: &Subject<'_>,
   batch: &AnnotationBatch,
   state: &PageState,
@@ -1126,7 +1126,7 @@ fn color_distance(a: &str, b: &str) -> Option<f64> {
 
 /// Do a flow again in a browser context of its own, so that neither the person's page nor their
 /// session is touched.
-async fn replay_apart(page: &Arc<Page>, flow: &Flow, anywhere: bool) -> Result<FlowReplay> {
+async fn replay_apart(page: &Page, flow: &Flow, anywhere: bool) -> Result<FlowReplay> {
   if !(anywhere || flow.replays_freely()) {
     return Err(FerriError::unsupported(
       "the flow reaches beyond this machine and its network, where doing it again could order, send or delete \
@@ -1514,7 +1514,7 @@ async fn compose_before_after(
   })
 }
 
-async fn settle_page(page: &Arc<Page>, settle_timeout_ms: u64) {
+async fn settle_page(page: &Page, settle_timeout_ms: u64) {
   let bounded_ms = settle_timeout_ms.max(100);
   if let Ok(arg) = ferridriver::protocol::serializers::argument_from_serde(&bounded_ms) {
     let wall_limit = Duration::from_millis(bounded_ms.saturating_add(500));
@@ -1522,7 +1522,7 @@ async fn settle_page(page: &Arc<Page>, settle_timeout_ms: u64) {
   }
 }
 
-async fn scroll_to(page: &Arc<Page>, position: (f64, f64)) {
+async fn scroll_to(page: &Page, position: (f64, f64)) {
   if let Ok(arg) = ferridriver::protocol::serializers::argument_from_serde(&position)
     && let Err(error) = page.evaluate(SCROLL_TO_JS, arg, Some(true)).await
   {
@@ -1531,7 +1531,7 @@ async fn scroll_to(page: &Arc<Page>, position: (f64, f64)) {
 }
 
 /// Move the pointer to match the hover state at capture.
-async fn move_pointer(page: &Arc<Page>, pointer: Pointer) {
+async fn move_pointer(page: &Page, pointer: Pointer) {
   let (x, y) = match pointer {
     Pointer::Over(r) => (r.x + r.width / 2.0, r.y + r.height / 2.0),
     Pointer::Away => (0.0, 0.0),
@@ -1543,7 +1543,7 @@ async fn move_pointer(page: &Arc<Page>, pointer: Pointer) {
 
 /// Bring a new document to where a pin was dropped by doing the steps before it again, where that
 /// may be done without asking.
-async fn redo_steps(page: &Arc<Page>, pin: &Annotation, anywhere: bool) {
+async fn redo_steps(page: &Page, pin: &Annotation, anywhere: bool) {
   let Some(ref flow) = pin.flow else { return };
   if pin.kind == AnnotationKind::Flow || !(anywhere || flow.replays_freely()) {
     return;
@@ -1557,7 +1557,7 @@ async fn redo_steps(page: &Arc<Page>, pin: &Annotation, anywhere: bool) {
 /// Re-locate `target` using ranked strategies in order: `exact_selector` -> `test_id` -> `aria` ->
 /// `interactive_locator`. A strategy counts only when it matches exactly one element and that
 /// element is still the pinned one.
-async fn relocate(page: &Arc<Page>, subject: &Subject<'_>) -> RelocateOutcome {
+async fn relocate(page: &Page, subject: &Subject<'_>) -> RelocateOutcome {
   let target = subject.target;
   let mut candidates: Vec<(&'static str, String)> = Vec::with_capacity(4);
   if let Some(sel) = non_blank(target.exact_selector.as_deref()) {
@@ -1693,7 +1693,7 @@ pub(crate) fn test_id_selector(target: &PinTarget) -> Option<String> {
   ))
 }
 
-fn scoped_locator(page: &Arc<Page>, frame_path: &[String], selector: &str) -> Locator {
+fn scoped_locator(page: &Page, frame_path: &[String], selector: &str) -> Locator {
   match frame_path.split_first() {
     Some((first, rest)) => rest
       .iter()
@@ -1705,7 +1705,7 @@ fn scoped_locator(page: &Arc<Page>, frame_path: &[String], selector: &str) -> Lo
   }
 }
 
-async fn frame_is_gone(page: &Arc<Page>, frame_path: &[String]) -> bool {
+async fn frame_is_gone(page: &Page, frame_path: &[String]) -> bool {
   for (depth, iframe) in frame_path.iter().enumerate() {
     let parents = frame_path.get(..depth).unwrap_or_default();
     match scoped_locator(page, parents, iframe).count().await {
@@ -1718,7 +1718,7 @@ async fn frame_is_gone(page: &Arc<Page>, frame_path: &[String]) -> bool {
 }
 
 /// Offset from coordinates inside the frame at `frame_path` to the top-level viewport.
-async fn frame_origin(page: &Arc<Page>, frame_path: &[String]) -> (f64, f64) {
+async fn frame_origin(page: &Page, frame_path: &[String]) -> (f64, f64) {
   let mut origin = (0.0, 0.0);
   for (depth, iframe) in frame_path.iter().enumerate() {
     let parents = frame_path.get(..depth).unwrap_or_default();
@@ -1874,7 +1874,7 @@ pub(crate) fn is_ignorable_favicon_error(text: &str, location_url: &str) -> bool
 
 /// Load the page at a phone's width and report whether the document overflows, then restore the
 /// page's own viewport and scale factor.
-async fn check_mobile_overflow(page: &Arc<Page>) -> Result<bool> {
+async fn check_mobile_overflow(page: &Page) -> Result<bool> {
   let own = page.viewport_size();
   if let Some(cdp) = page.inner().as_cdp() {
     cdp
@@ -1899,7 +1899,7 @@ async fn check_mobile_overflow(page: &Arc<Page>) -> Result<bool> {
   overflow
 }
 
-async fn wait_one_frame(page: &Arc<Page>) -> Result<()> {
+async fn wait_one_frame(page: &Page) -> Result<()> {
   page
     .evaluate(
       WAIT_ONE_FRAME_JS,

@@ -982,7 +982,7 @@ impl JsBddSession {
       use_options,
     });
     if let Ok(fixtures) = scenario_world.fixtures() {
-      world.page = Some(Arc::clone(&fixtures.page));
+      world.page = Some(fixtures.page.clone());
       world.context = Some(Arc::clone(&fixtures.context));
       world.browser = Some(Arc::clone(&fixtures.browser));
     }
@@ -1868,8 +1868,9 @@ async fn scenario_world(
       .await
       .map_err(|e| TestFailure::wrap("fixture 'context' failed", &e))?;
     let page = pool
-      .get("page")
+      .get::<ferridriver::Page>("page")
       .await
+      .map(Arc::unwrap_or_clone)
       .map_err(|e| TestFailure::wrap("fixture 'page' failed", &e))?;
     BrowserWorld::new(TestFixtures {
       browser,

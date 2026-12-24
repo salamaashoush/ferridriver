@@ -4,8 +4,6 @@
 //! `up(key)`, `press(key)` without a selector (acts on whatever element
 //! currently has focus).
 
-use std::sync::Arc;
-
 use ferridriver::Page;
 use rquickjs::JsLifetime;
 use rquickjs::class::Trace;
@@ -56,12 +54,12 @@ fn parse_type_options<'js>(
 #[rquickjs::class(rename = "Keyboard")]
 pub struct KeyboardJs {
   #[qjs(skip_trace)]
-  page: Arc<Page>,
+  page: Page,
 }
 
 impl KeyboardJs {
   #[must_use]
-  pub fn new(page: Arc<Page>) -> Self {
+  pub fn new(page: Page) -> Self {
     Self { page }
   }
 }

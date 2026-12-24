@@ -114,7 +114,7 @@ fn expect_bool(v: &SerializedValue, what: &str) -> Result<bool> {
 /// underlying [`JSHandle`].
 #[derive(Clone)]
 pub struct ElementHandle {
-  page: Arc<Page>,
+  page: Page,
   js_handle: JSHandle,
   /// The remote `js_handle` is backed by, held here so the DOM-element
   /// invariant holds by construction rather than by a match on the backing.
@@ -138,9 +138,9 @@ impl ElementHandle {
   /// Returns an error if the backend element has no addressable handle
   /// (should never happen for elements that came out of `find_element`
   /// / `evaluate_to_element`).
-  pub(crate) async fn from_any_element(page: Arc<Page>, element: AnyElement) -> Result<Self> {
+  pub(crate) async fn from_any_element(page: Page, element: AnyElement) -> Result<Self> {
     let remote = crate::backend::element_handle_remote(&element).await?;
-    let js_handle = JSHandle::new(Arc::clone(&page), remote.clone());
+    let js_handle = JSHandle::new(page.clone(), remote.clone());
     Ok(Self {
       page,
       js_handle,
@@ -155,7 +155,7 @@ impl ElementHandle {
   /// remote turns out to be a DOM node — the handle's disposed flag,
   /// page, and remote are reused so the two views share a lifecycle.
   pub(crate) fn from_js_handle_and_element(
-    page: Arc<Page>,
+    page: Page,
     js_handle: JSHandle,
     remote: HandleRemote,
     element: AnyElement,
@@ -187,7 +187,7 @@ impl ElementHandle {
 
   /// Owning page.
   #[must_use]
-  pub fn page(&self) -> &Arc<Page> {
+  pub fn page(&self) -> &Page {
     &self.page
   }
 
@@ -660,7 +660,7 @@ impl ElementHandle {
           .page
           .content_frame_id(&element.reference.id)
           .await?
-          .map(|frame_id| crate::frame::Frame::new(std::sync::Arc::clone(self.page()), std::sync::Arc::from(frame_id))),
+          .map(|frame_id| crate::frame::Frame::new(self.page().clone(), std::sync::Arc::from(frame_id))),
       );
     }
     // Deterministic first: the browser maps the iframe element to its real
@@ -671,7 +671,7 @@ impl ElementHandle {
       && let Ok(Some(fid)) = self.page().inner().content_frame_id(remote).await
     {
       return Ok(Some(crate::frame::Frame::new(
-        std::sync::Arc::clone(self.page()),
+        self.page().clone(),
         std::sync::Arc::from(fid.as_str()),
       )));
     }
@@ -683,7 +683,7 @@ impl ElementHandle {
       && let Ok(Some(ctx)) = be.content_frame_context().await
     {
       return Ok(Some(crate::frame::Frame::new(
-        std::sync::Arc::clone(self.page()),
+        self.page().clone(),
         std::sync::Arc::from(ctx.as_str()),
       )));
     }
@@ -731,7 +731,7 @@ impl ElementHandle {
           || (!src.is_empty() && rec.info.url == src)
       })
     });
-    Ok(match_id.map(|fid| crate::frame::Frame::new(Arc::clone(page), fid)))
+    Ok(match_id.map(|fid| crate::frame::Frame::new(page.clone(), fid)))
   }
 
   // ── wait_for_element_state / wait_for_selector (Playwright parity) ─────

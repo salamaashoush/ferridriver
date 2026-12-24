@@ -285,9 +285,9 @@ pub(crate) async fn screenshot_page(page: &Page, options: &ScreenshotOptions) ->
       // Firefox reports the scrolling box before the reflow that adds a
       // vertical scrollbar has run, so the same page measured 400px or
       // 385px wide depending on which side of that flush it landed.
-      if reflows_after_measuring(&page.inner) {
+      if reflows_after_measuring(page.inner()) {
         page
-          .inner
+          .inner()
           .evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
           .await?;
       }
@@ -341,7 +341,7 @@ pub(crate) async fn screenshot_resolved_element(
       return Err(FerriError::backend("Node has 0 height."));
     }
     let fits_viewport = bounding_box.width <= viewport.width && bounding_box.height <= viewport.height;
-    let scroll = eval_json(&page.inner, "JSON.stringify({ x: window.scrollX, y: window.scrollY })").await?;
+    let scroll = eval_json(page.inner(), "JSON.stringify({ x: window.scrollX, y: window.scrollY })").await?;
     let document_rect = enclosing_int_rect(ClipRect {
       x: bounding_box.x + scroll.get("x").and_then(serde_json::Value::as_f64).unwrap_or(0.0),
       y: bounding_box.y + scroll.get("y").and_then(serde_json::Value::as_f64).unwrap_or(0.0),
@@ -368,7 +368,7 @@ async fn capture(
   let set_background = request.omit_background && format != ImageFormat::Jpeg;
   if set_background {
     page
-      .inner
+      .inner()
       .set_background_color(Some(BackgroundColor::TRANSPARENT))
       .await?;
   }
@@ -376,7 +376,7 @@ async fn capture(
     Ok(masked) => masked,
     Err(e) => {
       if set_background {
-        let _ = page.inner.set_background_color(None).await;
+        let _ = page.inner().set_background_color(None).await;
       }
       return Err(e);
     },
@@ -388,7 +388,7 @@ async fn capture(
   }
   .map(|q| u8::try_from(q.clamp(0, 100)).unwrap_or(100));
   let result = page
-    .inner
+    .inner()
     .take_screenshot(ScreenshotCapture {
       format,
       document_rect,
@@ -402,7 +402,7 @@ async fn capture(
     page.evaluate_in_all_frames(HIDE_HIGHLIGHTS_JS).await;
   }
   if set_background {
-    let restored = page.inner.set_background_color(None).await;
+    let restored = page.inner().set_background_color(None).await;
     if result.is_ok() {
       restored?;
     }
@@ -474,7 +474,7 @@ async fn prepare(page: &Page, request: &Request<'_>) -> HiddenOverlay {
   let style = serde_json::to_string(&request.style).unwrap_or_else(|_| "null".into());
   let hide_caret = request.caret != Some(CaretMode::Initial);
   let disable_animations = request.animations == Some(AnimationsMode::Disabled);
-  let sync_animations = page.inner.should_toggle_style_sheet_to_sync_animations();
+  let sync_animations = page.inner().should_toggle_style_sheet_to_sync_animations();
   let expression = format!("({PREPARE_FN})({style}, {hide_caret}, {disable_animations}, {sync_animations})");
   page.evaluate_in_all_frames(&expression).await;
   page
@@ -499,7 +499,7 @@ async fn original_viewport_size(page: &Page) -> Result<Size> {
     });
   }
   let value = eval_json(
-    &page.inner,
+    page.inner(),
     "JSON.stringify({ width: window.innerWidth, height: window.innerHeight })",
   )
   .await?;
@@ -519,7 +519,7 @@ fn reflows_after_measuring(page: &AnyPage) -> bool {
 }
 
 async fn full_page_size(page: &Page) -> Result<Size> {
-  let value = eval_json(&page.inner, FULL_PAGE_SIZE_JS).await?;
+  let value = eval_json(page.inner(), FULL_PAGE_SIZE_JS).await?;
   size_of(&value).ok_or_else(|| FerriError::backend("could not read the full page size: the document has no body"))
 }
 

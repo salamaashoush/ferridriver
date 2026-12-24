@@ -108,7 +108,7 @@ Built-in fixtures:
 
 | Parameter | Type | Scope |
 |---|---|---|
-| `page` | `&Page` / `Arc<Page>` | test — fresh page per test |
+| `page` | `&Page` | test — fresh page per test |
 | `context` | `&BrowserContext` / `Arc<BrowserContext>` | test |
 | `request` | `&HttpClient` / `Arc<HttpClient>` | test — pre-configured with `baseURL` or a custom `base_url` fixture |
 | `test_info` | `&TestInfo` / `Arc<TestInfo>` | test — retry index, output dir, attachments |
@@ -227,9 +227,8 @@ async fn lists_users(page: &Page, seeded_users: &[User]) -> ferridriver_test::Re
 ```
 
 Custom fixtures may depend on any built-in (`request`, `test_info`, `browser`,
-`context`, `page` — note that a `#[fixture]` depending on `page` should take
-`page: Arc<Page>` because the macro keeps the original function signature
-callable). Fixtures are validated at startup: a worker or global fixture
+`context`, `page`). `Page` is a handle: `page.clone()` is the same page, for a
+spawned task or a struct that keeps it. Fixtures are validated at startup: a worker or global fixture
 cannot depend on a test-scoped one, and a cycle, or two fixtures of one
 name anywhere in the binary, aborts the run before any test starts.
 

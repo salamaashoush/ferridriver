@@ -14,7 +14,7 @@ pub(super) struct WebViewInner {
   pub(super) pid: i64,
   pub(super) pkg: String,
   pub(super) socket_name: String,
-  pub(super) page: tokio::sync::OnceCell<Arc<crate::Page>>,
+  pub(super) page: tokio::sync::OnceCell<crate::Page>,
   /// Set once the device no longer lists the view, or closes.
   pub(super) closed: tokio::sync::watch::Sender<bool>,
 }
@@ -83,7 +83,7 @@ impl AndroidWebView {
   ///
   /// Returns an error if the view or its device is gone, or its
   /// `DevTools` socket cannot be reached.
-  pub async fn page(&self) -> Result<Arc<crate::Page>> {
+  pub async fn page(&self) -> Result<crate::Page> {
     let page = self
       .inner
       .page
@@ -127,7 +127,7 @@ impl AndroidWebView {
           .ok_or_else(|| FerriError::backend("the web view has no page"))
       })
       .await?;
-    Ok(Arc::clone(page))
+    Ok(page.clone())
   }
 }
 

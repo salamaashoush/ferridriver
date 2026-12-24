@@ -123,11 +123,11 @@ pub struct RecordedPages(std::sync::Weak<Shared>);
 impl RecordedPages {
   /// The page the recording calls `name`, unless the recorder is gone.
   #[must_use]
-  pub fn named(&self, name: &str) -> Option<Arc<Page>> {
+  pub fn named(&self, name: &str) -> Option<Page> {
     let shared = self.0.upgrade()?;
     let state = shared.state();
     let page = state.pages.iter().find(|page| page.alias == name)?;
-    Some(Arc::clone(&page.page))
+    Some(page.page.clone())
   }
 }
 
@@ -269,7 +269,7 @@ impl AttachedContext {
 struct RecordedPage {
   id: usize,
   alias: String,
-  page: Arc<Page>,
+  page: Page,
   /// The page-side recorder in the page's private world, once it is there.
   script: Option<u64>,
 }
@@ -499,7 +499,7 @@ impl Shared {
   /// page the recording started on is `page`, the rest `page1`, `page2`,
   /// ... in the order they took part. A page another opened is announced
   /// on the opener's last action, which is the one that opened it.
-  fn alias_for(&self, page: &Arc<Page>) -> String {
+  fn alias_for(&self, page: &Page) -> String {
     let id = page.backend_page_id();
     let alias = {
       let mut state = self.state();
@@ -513,7 +513,7 @@ impl Shared {
         state.pages.push(RecordedPage {
           id,
           alias: alias.clone(),
-          page: Arc::clone(page),
+          page: page.clone(),
           script: None,
         });
         alias
@@ -523,20 +523,20 @@ impl Shared {
     alias
   }
 
-  fn recorded_pages(&self) -> Vec<Arc<Page>> {
-    self.state().pages.iter().map(|page| Arc::clone(&page.page)).collect()
+  fn recorded_pages(&self) -> Vec<Page> {
+    self.state().pages.iter().map(|page| page.page.clone()).collect()
   }
 
   /// Start the page-side recorder in every document of `page`.
-  async fn install(&self, page: &Arc<Page>) -> Result<()> {
+  async fn install(&self, page: &Page) -> Result<()> {
     let world = PrivateWorld::of(page).await?;
     let mut said = world.listen(CHANNEL);
     let inbound = self.inbound.clone();
-    let from = Arc::clone(page);
+    let from = page.clone();
     tokio::spawn(async move {
       while let Some(message) = said.recv().await {
         let said = Inbound::Said {
-          page: Arc::clone(&from),
+          page: from.clone(),
           frame: message.frame,
           message: serde_json::from_str(&message.text).unwrap_or_default(),
         };
@@ -562,7 +562,7 @@ impl Shared {
     }
   }
 
-  fn announce_popup(&self, popup: &Arc<Page>, alias: &str) {
+  fn announce_popup(&self, popup: &Page, alias: &str) {
     let Some(opener) = popup.opener() else { return };
     let updated = {
       let mut state = self.state();
@@ -692,14 +692,14 @@ impl Shared {
   }
 
   /// The page of the most recent action, or the first page.
-  fn current_page(&self) -> Option<(String, Arc<Page>)> {
+  fn current_page(&self) -> Option<(String, Page)> {
     let state = self.state();
     let alias = state.actions.last().map_or(FIRST_PAGE, |action| action.page.as_str());
     state
       .pages
       .iter()
       .find(|page| page.alias == alias)
-      .map(|page| (page.alias.clone(), Arc::clone(&page.page)))
+      .map(|page| (page.alias.clone(), page.page.clone()))
   }
 }
 
@@ -707,13 +707,13 @@ impl Shared {
 enum Inbound {
   /// A message of the page-side recorder in `frame`.
   Said {
-    page: Arc<Page>,
+    page: Page,
     frame: String,
     message: serde_json::Value,
   },
   /// A page opened in the recorded context.
   /// A page was opened; answered once the recorder is in it.
-  Page(Arc<Page>, tokio::sync::oneshot::Sender<()>),
+  Page(Page, tokio::sync::oneshot::Sender<()>),
 }
 
 const TEARDOWN: &str = "window.__fdRecorderTeardown && window.__fdRecorderTeardown()";
@@ -907,7 +907,7 @@ pub struct Recorded {
 /// Records every page of the context until [`Self::detach`]. Dropping it
 /// instead stops recording but leaves the page-side scripts in place.
 pub struct Recorder {
-  page: Arc<Page>,
+  page: Page,
   context: ContextRef,
   shared: Arc<Shared>,
   worker: tokio::task::JoinHandle<()>,
@@ -928,7 +928,7 @@ impl Recorder {
   /// Fails when the page belongs to no context, when the context already
   /// has a recorder, or when the page-side scripts or binding cannot be
   /// installed.
-  pub async fn attach(page: &Arc<Page>, sink: impl RecorderSink) -> Result<Self> {
+  pub async fn attach(page: &Page, sink: impl RecorderSink) -> Result<Self> {
     Self::attach_with(page, RecorderSettings::default(), sink).await
   }
 
@@ -938,7 +938,7 @@ impl Recorder {
   ///
   /// As [`Self::attach`].
   pub async fn attach_with(
-    page: &Arc<Page>,
+    page: &Page,
     settings: impl Into<RecorderSettings>,
     sink: impl RecorderSink,
   ) -> Result<Self> {
@@ -996,7 +996,7 @@ impl Recorder {
       },
     };
     let mut recorder = Self {
-      page: Arc::clone(page),
+      page: page.clone(),
       context,
       shared,
       worker,
@@ -1025,11 +1025,11 @@ impl Recorder {
 
   async fn uninstall(&mut self) {
     self.greeting = None;
-    let scripts: Vec<(Arc<Page>, u64)> = {
+    let scripts: Vec<(Page, u64)> = {
       let mut state = self.shared.state();
       let pages = state.pages.iter_mut();
       pages
-        .filter_map(|page| Some((Arc::clone(&page.page), page.script.take()?)))
+        .filter_map(|page| Some((page.page.clone(), page.script.take()?)))
         .collect()
     };
     for (page, script) in scripts {
@@ -1055,7 +1055,7 @@ impl Recorder {
 
   /// The page the recording started on.
   #[must_use]
-  pub fn page(&self) -> &Arc<Page> {
+  pub fn page(&self) -> &Page {
     &self.page
   }
 
@@ -1081,11 +1081,11 @@ impl Recorder {
 
   /// The page an assertion about the page itself is about: the one the
   /// last action was done on.
-  fn asserted_page(&self) -> (String, Arc<Page>) {
+  fn asserted_page(&self) -> (String, Page) {
     self
       .shared
       .current_page()
-      .unwrap_or_else(|| (FIRST_PAGE.to_string(), Arc::clone(&self.page)))
+      .unwrap_or_else(|| (FIRST_PAGE.to_string(), self.page.clone()))
   }
 
   /// Record an explicit navigation (such as typing a URL into the live

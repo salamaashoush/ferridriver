@@ -6,7 +6,6 @@
 //! Markdown + ARIA accessibility summaries in a single ergonomic call.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -621,7 +620,7 @@ impl Page {
   ///
   /// Returns an error if `options.selector` matches no element or the core DOM
   /// metadata extraction fails.
-  pub async fn extract_structured(self: &Arc<Self>, options: ExtractStructuredOptions) -> Result<StructuredExtraction> {
+  pub async fn extract_structured(&self, options: ExtractStructuredOptions) -> Result<StructuredExtraction> {
     let selector = options.selector.as_deref().map(str::trim).filter(|sel| !sel.is_empty());
     let max_text_chars = options.max_text_chars.unwrap_or(DEFAULT_MAX_TEXT_CHARS);
 
@@ -647,7 +646,7 @@ impl Page {
   }
 
   async fn extract_structured_scoped(
-    self: &Arc<Self>,
+    &self,
     sel: &str,
     options: &ExtractStructuredOptions,
   ) -> Result<(String, Option<String>, Option<String>)> {
@@ -659,7 +658,7 @@ impl Page {
         format!("selector '{sel}' did not match any element"),
       )
     })?;
-    let handle = crate::element_handle::ElementHandle::from_any_element(Arc::clone(self), any_el).await?;
+    let handle = crate::element_handle::ElementHandle::from_any_element(self.clone(), any_el).await?;
     let dom_fn = build_dom_extract_for_element_js(
       options.include_json_ld.unwrap_or(true),
       options.include_meta.unwrap_or(true),
@@ -710,7 +709,7 @@ impl Page {
   }
 
   async fn extract_structured_document(
-    self: &Arc<Self>,
+    &self,
     options: &ExtractStructuredOptions,
   ) -> Result<(String, Option<String>, Option<String>)> {
     let dom_js = build_dom_extract_js(
@@ -722,7 +721,7 @@ impl Page {
     );
     let include_markdown = options.include_markdown.unwrap_or(true);
     let include_aria = options.include_aria.unwrap_or(true);
-    let dom_fut = self.inner.evaluate(&dom_js);
+    let dom_fut = self.shared.inner.evaluate(&dom_js);
     let md_fut = async {
       if !include_markdown {
         return None;

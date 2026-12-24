@@ -1,7 +1,5 @@
 //! Locator interaction methods, waiting, screenshot, drag, and drop.
 
-use std::sync::Arc;
-
 use crate::actions;
 use crate::error::Result;
 use crate::options::WaitOptions;
@@ -709,7 +707,7 @@ impl Locator {
     let timeout_ms = opts
       .as_ref()
       .and_then(|o| o.timeout)
-      .unwrap_or_else(|| self.frame.page_arc().default_timeout());
+      .unwrap_or_else(|| self.frame.page().default_timeout());
     match self.set_input_files_once(&files, Some(timeout_ms)).await {
       Ok(()) => Ok(()),
       Err(err) => {
@@ -773,7 +771,7 @@ impl Locator {
   /// behind this locator. A page that belongs to no context is a local
   /// one.
   async fn shares_host_files(&self) -> bool {
-    shares_host_files(self.frame.page_arc()).await
+    shares_host_files(self.frame.page()).await
   }
 
   /// Scroll the element into the visible area of the viewport.
@@ -832,7 +830,7 @@ impl Locator {
       "dispatchEvent",
       ::serde_json::json!({ "type": event_type }),
       |el, _page| async {
-        let page_arc = Arc::clone(self.frame.page_arc());
+        let page_arc = self.frame.page().clone();
         let handle = crate::element_handle::ElementHandle::from_any_element(page_arc, el).await?;
         let result = handle
           .as_js_handle()
@@ -879,7 +877,7 @@ impl Locator {
     // other wait in this file resolves it the same way, and this one
     // did not, so a context default reached everything except the two
     // calls named after waiting.
-    let timeout = opts.timeout.unwrap_or_else(|| self.frame.page_arc().default_timeout());
+    let timeout = opts.timeout.unwrap_or_else(|| self.frame.page().default_timeout());
     let state = opts.state.unwrap_or_default();
     // Playwright's `timeout: 0` waits for as long as it takes.
     let deadline = (timeout != 0).then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(timeout));
@@ -907,7 +905,7 @@ impl Locator {
         });
         let answer = match self.resolved().await {
           Ok((rframe, rsel)) => {
-            let inner = rframe.page_arc().inner();
+            let inner = rframe.page().inner();
             let parts_json = selectors::build_parts_json(&selectors::parse(&rsel)?);
             let js = format!(
               "window.__fd.waitForState({parts_json},{},'{}',{slice_ms})",
@@ -979,7 +977,7 @@ impl Locator {
   pub(crate) async fn screenshot_impl(&self, opts: crate::options::ElementScreenshotOptions) -> Result<Vec<u8>> {
     let request = crate::screenshotter::Request::from(&opts);
     let format = request.validate(None)?;
-    let page = Arc::clone(self.frame.page_arc());
+    let page = self.frame.page().clone();
     let _turn = page.screenshot_turn().await?;
     let (page_ref, request_ref) = (&page, &request);
     let bytes = retry_resolve!(self, opts.timeout, "screenshot", |el, _page| async move {

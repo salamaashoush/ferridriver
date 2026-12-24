@@ -22,7 +22,7 @@ enum TestBrowserState {
   Context(Arc<ferridriver::ContextRef>),
   Page {
     ctx: Arc<ferridriver::ContextRef>,
-    page: Arc<ferridriver::Page>,
+    page: ferridriver::Page,
   },
   Failed(ferridriver::FerriError),
 }
@@ -79,7 +79,7 @@ pub(crate) fn is_retryable_bidi_page_error(err: &ferridriver::FerriError) -> boo
     || s.contains("BiDi error 'no such window'")
 }
 
-async fn ensure_page_alive(page: &Arc<ferridriver::Page>) -> ferridriver::Result<()> {
+async fn ensure_page_alive(page: &ferridriver::Page) -> ferridriver::Result<()> {
   // Health check via raw `Runtime.evaluate("1")` — only fired when
   // [`needs_alive_check`] returns true. CDP backends don't need it:
   // `Target.attachedToTarget` only fires after the renderer's V8
@@ -102,7 +102,7 @@ fn needs_alive_check(backend: ferridriver::backend::BackendKind) -> bool {
 pub(crate) async fn create_ready_page(
   ctx: &ferridriver::ContextRef,
   backend: ferridriver::backend::BackendKind,
-) -> ferridriver::error::Result<Arc<ferridriver::Page>> {
+) -> ferridriver::error::Result<ferridriver::Page> {
   let page = ctx.new_page().await?;
   if needs_alive_check(backend) {
     ensure_page_alive(&page).await?;
@@ -189,7 +189,7 @@ impl TestBrowserResources {
   pub(super) async fn acquire_pooled(
     &self,
     browser: &Arc<ferridriver::Browser>,
-  ) -> Option<ferridriver::error::Result<(Arc<ferridriver::ContextRef>, Arc<ferridriver::Page>)>> {
+  ) -> Option<ferridriver::error::Result<(Arc<ferridriver::ContextRef>, ferridriver::Page)>> {
     if !browser.supports_isolated_contexts() {
       return None;
     }
@@ -362,10 +362,10 @@ impl TestBrowserResources {
   }
 
   #[tracing::instrument(skip_all, name = "page_fixture")]
-  pub(super) async fn page(&self) -> ferridriver::error::Result<Arc<ferridriver::Page>> {
+  pub(super) async fn page(&self) -> ferridriver::error::Result<ferridriver::Page> {
     let mut state = self.state.lock().await;
     match &mut *state {
-      TestBrowserState::Page { page, .. } => Ok(Arc::clone(page)),
+      TestBrowserState::Page { page, .. } => Ok(page.clone()),
       TestBrowserState::Failed(err) => Err(err.clone()),
       TestBrowserState::Context(ctx) => {
         let browser = self.handle.get().await?;
@@ -374,7 +374,7 @@ impl TestBrowserResources {
         let ctx = Arc::clone(ctx);
         *state = TestBrowserState::Page {
           ctx,
-          page: Arc::clone(&page),
+          page: page.clone(),
         };
         Ok(page)
       },
@@ -390,7 +390,7 @@ impl TestBrowserResources {
           }
           *state = TestBrowserState::Page {
             ctx,
-            page: Arc::clone(&page),
+            page: page.clone(),
           };
           return Ok(page);
         }
@@ -411,7 +411,7 @@ impl TestBrowserResources {
           Ok(page) => {
             *state = TestBrowserState::Page {
               ctx: Arc::clone(&ctx),
-              page: Arc::clone(&page),
+              page: page.clone(),
             };
             Ok(page)
           },
@@ -433,7 +433,7 @@ impl TestBrowserResources {
               };
               *state = TestBrowserState::Page {
                 ctx,
-                page: Arc::clone(&page),
+                page: page.clone(),
               };
               return Ok(page);
             }
@@ -485,7 +485,7 @@ impl TestBrowserResources {
 async fn new_test_context(
   browser: &Arc<ferridriver::Browser>,
   opts: ferridriver::options::BrowserContextOptions,
-) -> ferridriver::error::Result<(ferridriver::ContextRef, Option<Arc<ferridriver::Page>>)> {
+) -> ferridriver::error::Result<(ferridriver::ContextRef, Option<ferridriver::Page>)> {
   if browser.supports_isolated_contexts() {
     Ok((browser.new_context().options(opts).await?, None))
   } else {
@@ -618,7 +618,7 @@ fn build_browser_fixture_defs(
               resources.set_base_url_override(url);
             }
             let page = Box::pin(resources.page()).await?;
-            Ok(crate::fixture::erase(page))
+            Ok(crate::fixture::erase(Arc::new(page)))
           })
         }
       }),

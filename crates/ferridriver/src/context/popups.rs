@@ -101,7 +101,7 @@ fn register_service_worker(
 }
 
 async fn configure_popup_pre_doc(
-  page: &Arc<Page>,
+  page: &Page,
   ctx_ref: &ContextRef,
   ctx_opts: Option<&crate::options::BrowserContextOptions>,
   proxy: Option<crate::options::ProxyConfig>,
@@ -236,7 +236,7 @@ async fn register_popup(
   }
   ctx_ref.announce_page(&page).await;
   if let Some(opener) = opener {
-    opener.events().emit(crate::events::PageEvent::Popup(Arc::clone(&page)));
+    opener.events().emit(crate::events::PageEvent::Popup(page.clone()));
   }
   // Listed and announced: whoever waits on the browser's popups in flight
   // may now read the context and find this one in it.
@@ -270,7 +270,7 @@ pub(super) struct PageRegistries {
 }
 
 impl PageRegistries {
-  pub(super) async fn apply(self, composite: &str, page: &Arc<Page>) -> Result<()> {
+  pub(super) async fn apply(self, composite: &str, page: &Page) -> Result<()> {
     let bindings = {
       let guard = self.bindings.read().await;
       guard
@@ -378,7 +378,7 @@ pub(super) fn effective_viewport(
 /// Playwright contract — `page.video()` returns a handle; the handle's
 /// methods reject with a clear reason — is preserved. (Every current
 /// backend, including Playwright `WebKit`, supports screencast.)
-pub(super) fn start_video_recording(page: &Arc<Page>, opts: &crate::options::RecordVideoOptions) {
+pub(super) fn start_video_recording(page: &Page, opts: &crate::options::RecordVideoOptions) {
   // Compose the output filename: `<dir>/<timestamp>-<page-id>.<ext>`.
   // Playwright derives its name from the page's GUID; ferridriver uses
   // millisecond-since-epoch + an atomic counter — unique across pages
@@ -411,7 +411,7 @@ pub(super) fn start_video_recording(page: &Arc<Page>, opts: &crate::options::Rec
     return;
   }
 
-  let page_for_task = Arc::clone(page);
+  let page_for_task = page.clone();
   let fps = opts.fps;
   tokio::spawn(async move {
     // Default CDP screencast quality matches Playwright's

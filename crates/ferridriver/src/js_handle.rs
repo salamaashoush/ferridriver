@@ -4,7 +4,7 @@
 //! (`/tmp/playwright/packages/playwright-core/src/client/jsHandle.ts`). A handle
 //! holds a backend-agnostic reference to a value that lives in the page (CDP
 //! `Runtime.RemoteObjectId`, `BiDi` `sharedId`, or `WebKit` `window.__wr[id]`
-//! index), plus the `Arc<Page>` the value was minted against. Callers can
+//! index), plus the `Page` the value was minted against. Callers can
 //! pass the handle back into evaluate/eval-family calls or release the
 //! underlying remote object via [`JSHandle::dispose`].
 //!
@@ -202,7 +202,7 @@ impl JSHandleBacking {
 /// elements and function exposure) or a dedicated web worker.
 #[derive(Clone)]
 enum JSHandleOwner {
-  Page(Arc<Page>),
+  Page(Page),
   Worker(crate::worker::Worker),
 }
 
@@ -229,14 +229,14 @@ impl JSHandle {
   /// page factories like `Page::query_selector` (`ElementHandle`) or
   /// `Page::evaluate_handle` (`JSHandle`). Element factories always
   /// wrap a DOM node, so `is_node` is `true`.
-  pub(crate) fn new(page: Arc<Page>, remote: HandleRemote) -> Self {
+  pub(crate) fn new(page: Page, remote: HandleRemote) -> Self {
     Self::from_backing(page, JSHandleBacking::Remote(remote), true)
   }
 
   /// Construct directly from an already-built [`JSHandleBacking`] —
   /// the shape produced by `EvaluateResult::Handle(..)`. `is_node` is
   /// the backend-decoded node-ness for that result.
-  pub(crate) fn from_backing(page: Arc<Page>, backing: JSHandleBacking, is_node: bool) -> Self {
+  pub(crate) fn from_backing(page: Page, backing: JSHandleBacking, is_node: bool) -> Self {
     Self {
       owner: JSHandleOwner::Page(page),
       backing,
@@ -258,7 +258,7 @@ impl JSHandle {
 
   /// The owning page, or `None` for handles minted in a web worker.
   #[must_use]
-  pub fn page(&self) -> Option<&Arc<Page>> {
+  pub fn page(&self) -> Option<&Page> {
     match &self.owner {
       JSHandleOwner::Page(page) => Some(page),
       JSHandleOwner::Worker(_) => None,
@@ -449,7 +449,7 @@ impl JSHandle {
     };
     match result {
       EvaluateResult::Handle(backing, is_node) => Ok(match &self.owner {
-        JSHandleOwner::Page(page) => JSHandle::from_backing(Arc::clone(page), backing, is_node),
+        JSHandleOwner::Page(page) => JSHandle::from_backing(page.clone(), backing, is_node),
         JSHandleOwner::Worker(worker) => JSHandle::from_worker_backing(worker.clone(), backing),
       }),
       EvaluateResult::Value(_) => Err(crate::error::FerriError::Evaluation(
@@ -558,7 +558,7 @@ impl JSHandle {
     let remote = self.remote()?;
     let any_element = crate::backend::element_from_remote(page.inner(), remote).ok()?;
     Some(ElementHandle::from_js_handle_and_element(
-      Arc::clone(page),
+      page.clone(),
       self.clone(),
       remote.clone(),
       any_element,

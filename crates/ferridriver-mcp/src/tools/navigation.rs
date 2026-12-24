@@ -7,7 +7,6 @@ use ferridriver_config::browser::{ViewportConfig, ViewportOverride};
 use rmcp::{ErrorData, handler::server::wrapper::Parameters, model::CallToolResult, tool, tool_router};
 use rustc_hash::FxHashMap;
 use std::fmt::Write;
-use std::sync::Arc;
 
 #[tool_router(router = navigation_router, vis = "pub")]
 impl McpServer {
@@ -282,7 +281,7 @@ impl McpServer {
 
   /// Give an open page the size that `options` now have.
   async fn apply_size(
-    page: &Arc<ferridriver::Page>,
+    page: &ferridriver::Page,
     size: &SizeParams,
     options: &BrowserContextOptions,
   ) -> Result<(), ErrorData> {
@@ -382,7 +381,7 @@ impl McpServer {
 
   async fn apply_connect_post_actions(
     &self,
-    page: &Arc<ferridriver::Page>,
+    page: &ferridriver::Page,
     session: &str,
     instance: &str,
     open_url: Option<&str>,

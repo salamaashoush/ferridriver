@@ -691,7 +691,7 @@ impl McpServer {
   /// notifications (`browser://session/{session}/annotations`).
   pub(crate) async fn enable_annotate_mode_b(
     &self,
-    page: &Arc<Page>,
+    page: &Page,
     session: &str,
     prompt: Option<String>,
   ) -> Result<(), ErrorData> {
@@ -718,7 +718,7 @@ impl McpServer {
   /// has an active visual annotation HUD, without launching a browser.
   pub(crate) async fn is_instance_annotating(&self, instance: &str) -> bool {
     let known = self.state.known_instances().await;
-    let pages: Vec<Arc<Page>> = {
+    let pages: Vec<Page> = {
       let cache = self
         .page_wrappers
         .lock()
@@ -726,7 +726,7 @@ impl McpServer {
       cache
         .iter()
         .filter(|(k, _)| ferridriver::state::SessionKey::parse_with(k, &known).instance.as_ref() == instance)
-        .map(|(_, p)| Arc::clone(p))
+        .map(|(_, p)| p.clone())
         .collect()
     };
     for page in pages {
@@ -741,19 +741,19 @@ impl McpServer {
   /// visual annotation HUD, without launching a browser.
   pub(crate) async fn is_context_annotating(&self, name: &str, instance: &str, ctx_name: &str) -> bool {
     let composite = format!("{instance}:{ctx_name}");
-    let pages: Vec<Arc<Page>> = {
+    let pages: Vec<Page> = {
       let cache = self
         .page_wrappers
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
       let mut out = Vec::new();
       if let Some(p) = cache.get(name) {
-        out.push(Arc::clone(p));
+        out.push(p.clone());
       }
       if composite != name
         && let Some(p) = cache.get(&composite)
       {
-        out.push(Arc::clone(p));
+        out.push(p.clone());
       }
       out
     };
@@ -872,7 +872,7 @@ impl McpServer {
   ///
   /// Returns an error if the browser instance cannot be launched or the active page
   /// for the given context cannot be retrieved.
-  pub async fn page(&self, context: &str) -> Result<Arc<Page>, ErrorData> {
+  pub async fn page(&self, context: &str) -> Result<Page, ErrorData> {
     let any_page = Box::pin(self.ensure_active_page(context)).await?;
     self.heed_other_huds(context).await;
     Ok(self.wrapper_for(context, any_page).await)
@@ -893,7 +893,7 @@ impl McpServer {
 
   /// Return the active `Page` for `context` if one is already open, without
   /// cold-starting a browser or opening a new tab.
-  pub(crate) async fn existing_page(&self, context: &str) -> Option<Arc<Page>> {
+  pub(crate) async fn existing_page(&self, context: &str) -> Option<Page> {
     let any_page = {
       let state = self.state.read().await;
       state.active_page(context).ok().cloned()
@@ -902,7 +902,7 @@ impl McpServer {
   }
 
   /// The open page of `context` whose target id is `target_id`.
-  pub(crate) async fn page_by_target(&self, context: &str, target_id: &str) -> Option<Arc<Page>> {
+  pub(crate) async fn page_by_target(&self, context: &str, target_id: &str) -> Option<Page> {
     let pages = {
       let mut state = self.state.write().await;
       state.open_pages(context).ok()?.0
@@ -928,7 +928,7 @@ impl McpServer {
   /// tool calls instead of resetting it per call. `Page::with_context`
   /// is sync and its frame-event listener spawn is latched per backend
   /// page, so the occasional rebuild is cheap.
-  async fn wrapper_for(&self, context: &str, any_page: AnyPage) -> Arc<Page> {
+  async fn wrapper_for(&self, context: &str, any_page: AnyPage) -> Page {
     {
       let cache = self
         .page_wrappers
@@ -937,7 +937,7 @@ impl McpServer {
       if let Some(cached) = cache.get(context)
         && cached.inner().same_backend_page(&any_page)
       {
-        return Arc::clone(cached);
+        return cached.clone();
       }
     }
     let ctx_ref = ferridriver::context::ContextRef::new_async(self.state.state_arc(), context.to_string()).await;
@@ -952,9 +952,9 @@ impl McpServer {
     if let Some(cached) = cache.get(context)
       && cached.inner().same_backend_page(&any_page)
     {
-      return Arc::clone(cached);
+      return cached.clone();
     }
-    cache.insert(context.to_string(), Arc::clone(&page));
+    cache.insert(context.to_string(), page.clone());
     page
   }
 
@@ -979,10 +979,7 @@ impl McpServer {
   /// # Errors
   ///
   /// Returns an error if the browser instance cannot be launched or accessed.
-  pub async fn page_and_context(
-    &self,
-    context: &str,
-  ) -> Result<(Arc<Page>, ferridriver::context::ContextRef), ErrorData> {
+  pub async fn page_and_context(&self, context: &str) -> Result<(Page, ferridriver::context::ContextRef), ErrorData> {
     let any_page = Box::pin(self.ensure_active_page(context)).await?;
     let ctx_ref = ferridriver::context::ContextRef::new_async(self.state.state_arc(), context.to_string()).await;
     let page = self.wrapper_for(context, any_page).await;
@@ -1046,7 +1043,7 @@ impl McpServer {
   ///
   /// Returns an `ErrorData` if snapshot acquisition fails critically
   /// (soft failures produce inline error text instead).
-  pub async fn action_ok(&self, page: &Arc<Page>, context: &str, msg: &str) -> Result<CallToolResult, ErrorData> {
+  pub async fn action_ok(&self, page: &Page, context: &str, msg: &str) -> Result<CallToolResult, ErrorData> {
     self.settle(page).await;
     let (tabs, snap, tools) = tokio::join!(
       self.tabs_section(context),
@@ -1104,7 +1101,7 @@ impl McpServer {
   /// rather than answer it. Failure is ignored on purpose. This is a
   /// courtesy wait, and a page that will not settle is still a page the
   /// caller should get a snapshot of.
-  pub(crate) async fn settle(&self, page: &Arc<Page>) {
+  pub(crate) async fn settle(&self, page: &Page) {
     let budget = self.config.settle_timeout_ms();
     if budget == 0 {
       return;
@@ -1135,7 +1132,7 @@ impl McpServer {
   /// whatever `f` returns.
   pub(crate) async fn on_page<F, Fut, T>(&self, session: Option<&String>, f: F) -> Result<T, ErrorData>
   where
-    F: FnOnce(Arc<Page>, String) -> Fut,
+    F: FnOnce(Page, String) -> Fut,
     Fut: std::future::Future<Output = Result<T, ErrorData>>,
   {
     let context = sess(session).to_string();
@@ -1152,7 +1149,7 @@ impl McpServer {
   /// Propagates a failure to launch or attach the context's browser, and whatever `f` returns.
   pub(crate) async fn on_opened_page<F, Fut, T>(&self, session: Option<&String>, f: F) -> Result<T, ErrorData>
   where
-    F: FnOnce(Arc<Page>, String) -> Fut,
+    F: FnOnce(Page, String) -> Fut,
     Fut: std::future::Future<Output = Result<T, ErrorData>>,
   {
     let context = sess(session).to_string();

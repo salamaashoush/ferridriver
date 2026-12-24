@@ -418,7 +418,6 @@ impl CdpBrowser {
       window_id: Arc::new(tokio::sync::OnceCell::new()),
       context_screen: Arc::new(std::sync::Mutex::new(None)),
       seeded_frame_tree: Arc::new(std::sync::Mutex::new(None)),
-      last_cursor_pos: Arc::new(std::sync::Mutex::new(None)),
       lifecycle: Arc::new(std::sync::Mutex::new(LifecycleState::new())),
       lifecycle_notify: Arc::new(tokio::sync::Notify::new()),
       injected_script,

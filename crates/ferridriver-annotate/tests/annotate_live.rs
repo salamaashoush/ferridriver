@@ -23,7 +23,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 struct Fixture {
   browser: Browser,
-  page: Arc<Page>,
+  page: Page,
   port: u16,
   files: Arc<std::sync::Mutex<FxHashMap<String, String>>>,
   server: tokio::task::JoinHandle<()>,

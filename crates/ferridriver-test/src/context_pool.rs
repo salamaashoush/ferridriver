@@ -31,7 +31,7 @@ use tokio::sync::{Mutex, mpsc};
 struct Prepared {
   key: String,
   ctx: Arc<ferridriver::ContextRef>,
-  page: Arc<ferridriver::Page>,
+  page: ferridriver::Page,
   /// Whether [`warm_layout`] has already run on this page.
   warm: bool,
 }
@@ -125,7 +125,7 @@ impl ContextPool {
     key: &str,
     opts: &ferridriver::options::BrowserContextOptions,
     backend: ferridriver::backend::BackendKind,
-  ) -> ferridriver::error::Result<(Arc<ferridriver::ContextRef>, Arc<ferridriver::Page>)> {
+  ) -> ferridriver::error::Result<(Arc<ferridriver::ContextRef>, ferridriver::Page)> {
     let prepared = loop {
       let mut inbox = self.inbox.lock().await;
       inbox.drain_arrivals(&self.disabled);
@@ -377,6 +377,6 @@ const n=b.offsetHeight;b.innerHTML=h;return n})()";
 /// Best-effort — a page that cannot be warmed is still a usable page, and
 /// failing the pre-creation over it would fail a test that has no idea
 /// this happened.
-async fn warm_layout(page: &Arc<ferridriver::Page>) {
+async fn warm_layout(page: &ferridriver::Page) {
   let _ = page.inner().evaluate(LAYOUT_WARMUP_JS).await;
 }

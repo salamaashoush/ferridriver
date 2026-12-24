@@ -11,8 +11,6 @@
 //! [`crate::Frame::child_frames`], so behavior is identical across Chromium
 //! (CDP), Firefox (`BiDi`), and `WebKit`.
 
-use std::sync::Arc;
-
 use serde::{Deserialize, Serialize};
 
 use crate::error::{FerriError, Result};
@@ -203,7 +201,7 @@ enum ProbeOutcome {
   Selected(bool),
 }
 
-async fn probe_frames(page: &Arc<Page>, x: f64, y: f64, choice: Option<usize>) -> Result<ProbeOutcome> {
+async fn probe_frames(page: &Page, x: f64, y: f64, choice: Option<usize>) -> Result<ProbeOutcome> {
   validate_point(x, y)?;
 
   let mut frame = page.main_frame();
@@ -309,7 +307,7 @@ async fn probe_frames(page: &Arc<Page>, x: f64, y: f64, choice: Option<usize>) -
 ///
 /// Returns [`FerriError::InvalidArgument`] when coordinates are non-finite, or
 /// any backend evaluation error while probing frames.
-pub async fn hit_test(page: &Arc<Page>, x: f64, y: f64) -> Result<Option<NativePicker>> {
+pub async fn hit_test(page: &Page, x: f64, y: f64) -> Result<Option<NativePicker>> {
   match probe_frames(page, x, y, None).await? {
     ProbeOutcome::Picker(picker) => Ok(picker),
     ProbeOutcome::Selected(_) => Ok(None),
@@ -329,7 +327,7 @@ pub async fn hit_test(page: &Arc<Page>, x: f64, y: f64) -> Result<Option<NativeP
 ///
 /// Returns [`FerriError::InvalidArgument`] when coordinates are non-finite, or
 /// any backend evaluation error while probing frames.
-pub async fn select_option(page: &Arc<Page>, x: f64, y: f64, index: usize) -> Result<bool> {
+pub async fn select_option(page: &Page, x: f64, y: f64, index: usize) -> Result<bool> {
   match probe_frames(page, x, y, Some(index)).await? {
     ProbeOutcome::Selected(chosen) => Ok(chosen),
     ProbeOutcome::Picker(_) => Ok(false),

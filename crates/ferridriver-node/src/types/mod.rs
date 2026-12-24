@@ -386,10 +386,7 @@ impl ElementScreenshotOptions {
   /// # Errors
   ///
   /// An enumerated option set to a value it does not have.
-  pub fn into_core(
-    self,
-    page: &std::sync::Arc<ferridriver::Page>,
-  ) -> napi::Result<ferridriver::options::ElementScreenshotOptions> {
+  pub fn into_core(self, page: &ferridriver::Page) -> napi::Result<ferridriver::options::ElementScreenshotOptions> {
     Ok(ferridriver::options::ElementScreenshotOptions {
       animations: parse_option(self.animations.as_deref())?,
       caret: parse_option(self.caret.as_deref())?,

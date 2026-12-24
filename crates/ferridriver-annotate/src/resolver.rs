@@ -3129,7 +3129,7 @@ impl PageSourceMaps {
   /// Everything about an element that can be told without a debugger.
   pub(crate) async fn resolve(
     &mut self,
-    page: &Arc<Page>,
+    page: &Page,
     world: &PrivateWorld,
     node: &PrivateNode,
     root: Option<&Path>,
@@ -3427,7 +3427,7 @@ fn describe_css(
 }
 
 /// Role, accessible name and states by the engine locators use.
-async fn read_ax_info(page: &Arc<Page>, element: &ElementHandle, frame: Option<&str>) -> AxNodeInfo {
+async fn read_ax_info(page: &Page, element: &ElementHandle, frame: Option<&str>) -> AxNodeInfo {
   #[derive(Deserialize)]
   struct Read {
     role: Option<String>,

@@ -17,7 +17,7 @@ This page covers Rust's `#[fixture]` and hook macros. For Playwright-style `test
 |---|---|---|---|
 | `browser` | Worker | `&Browser` or `Arc<Browser>` | Reused across tests on the same worker |
 | `context` | Test | `&BrowserContext` or `Arc<BrowserContext>` | Fresh browser context per test |
-| `page` | Test | `&Page` or `Arc<Page>` | Fresh page per test (resolves `baseURL`) |
+| `page` | Test | `&Page` | Fresh page per test (resolves `baseURL`) |
 | `request` | Test | `&HttpClient` or `Arc<HttpClient>` | Fresh HTTP client per test (resolves `baseURL`) |
 | `test_info` | Test | `&TestInfo` or `Arc<TestInfo>` | Retry index, output dir, attachments, steps |
 
@@ -44,7 +44,7 @@ flowchart TB
 Tests, hooks, and custom fixtures declare dependencies directly in their parameter list:
 
 - **`&T`** (idiomatic default): borrows the resolved fixture value directly (`page: &Page`, `request: &HttpClient`, `db: &SqlitePool`). `&[T]` borrows from a fixture returning `Vec<T>`, `&str` from one returning `String`.
-- **`Arc<T>`**: receives the shared `Arc<T>` handle (handy when cloning into a spawned task or when a custom `#[fixture]` depends on `page: Arc<Page>`).
+- **`Arc<T>`**: receives the shared `Arc<T>` handle (handy when cloning into a spawned task; `Page`, `BrowserContext` and `Browser` are handles, so there `page.clone()` does).
 - **`#[from("fixture_name")]`**: binds a fixture under a different local parameter name, or resolves a wildcard parameter.
 - **`ctx: TestContext`**: dynamic/lazy access (`ctx.page().await?`, `ctx.request().await?`, `ctx.get::<T>("name").await?`).
 

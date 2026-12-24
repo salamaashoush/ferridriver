@@ -138,7 +138,7 @@ struct Slot(tokio::sync::OnceCell<Arc<WorldState>>);
 /// The private world of one page. Cheap to make again with [`Self::of`]: the page keeps the world.
 #[derive(Clone)]
 pub struct PrivateWorld {
-  page: Arc<Page>,
+  page: Page,
   state: Arc<WorldState>,
 }
 
@@ -154,7 +154,7 @@ impl PrivateWorld {
   /// # Errors
   ///
   /// Returns the protocol error of a browser that cannot make one, or that the page closed.
-  pub async fn of(page: &Arc<Page>) -> Result<Self> {
+  pub async fn of(page: &Page) -> Result<Self> {
     let slot = page.extensions().get_or_insert_with(Slot::default);
     let state = slot
       .0
@@ -178,7 +178,7 @@ impl PrivateWorld {
       })
       .await?;
     Ok(Self {
-      page: Arc::clone(page),
+      page: page.clone(),
       state: Arc::clone(state),
     })
   }
@@ -337,7 +337,7 @@ impl PrivateWorld {
       #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(page) => page.element_of_world(node.frame(), &expression).await?,
     };
-    ElementHandle::from_any_element(Arc::clone(&self.page), element).await
+    ElementHandle::from_any_element(self.page.clone(), element).await
   }
 
   /// The element at a point of the page's viewport, through iframes and shadow roots; through

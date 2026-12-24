@@ -645,7 +645,7 @@ fn install_handles<'js>(
   world: &TestWorldData,
 ) -> Result<(), ScriptError> {
   if let Some(page) = &world.page {
-    install_page_on(ctx, obj, Arc::clone(page), vm.clone()).map_err(se)?;
+    install_page_on(ctx, obj, page.clone(), vm.clone()).map_err(se)?;
   }
   if let Some(c) = &world.context {
     install_browser_context_on(ctx, obj, Arc::clone(c)).map_err(se)?;

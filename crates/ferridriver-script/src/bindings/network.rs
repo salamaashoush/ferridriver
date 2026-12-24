@@ -10,7 +10,7 @@ use ferridriver::network::{
 };
 use ferridriver::route::{ContinueOverrides, FulfillOptions, Route as CoreRoute};
 use rquickjs::{Ctx, JsLifetime, Value, class::Trace};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Mutex as StdMutex;
 
 use crate::bindings::convert::{FerriResultCtxExt, Null, serde_from_js, serde_to_js};
 use crate::bindings::convert::{throw_named, type_error};
@@ -26,7 +26,7 @@ pub struct RequestJs {
   /// the page's frame cache. `None` when the wrapper was constructed
   /// without page context.
   #[qjs(skip_trace)]
-  page: Option<Arc<ferridriver::Page>>,
+  page: Option<ferridriver::Page>,
 }
 
 impl RequestJs {
@@ -36,7 +36,7 @@ impl RequestJs {
   }
 
   #[must_use]
-  pub fn new_with_page(inner: CoreRequest, page: Arc<ferridriver::Page>) -> Self {
+  pub fn new_with_page(inner: CoreRequest, page: ferridriver::Page) -> Self {
     Self {
       inner,
       page: Some(page),
@@ -204,7 +204,7 @@ impl RequestJs {
   #[must_use]
   pub fn redirected_from(&self) -> Null<RequestJs> {
     Null(self.inner.redirected_from().map(|r| match self.page.as_ref() {
-      Some(page) => RequestJs::new_with_page(r, Arc::clone(page)),
+      Some(page) => RequestJs::new_with_page(r, page.clone()),
       None => RequestJs::new(r),
     }))
   }
@@ -213,7 +213,7 @@ impl RequestJs {
   #[must_use]
   pub fn redirected_to(&self) -> Null<RequestJs> {
     Null(self.inner.redirected_to().map(|r| match self.page.as_ref() {
-      Some(page) => RequestJs::new_with_page(r, Arc::clone(page)),
+      Some(page) => RequestJs::new_with_page(r, page.clone()),
       None => RequestJs::new(r),
     }))
   }
@@ -225,7 +225,7 @@ impl RequestJs {
   pub async fn response(&self, ctx: rquickjs::Ctx<'_>) -> rquickjs::Result<Null<ResponseJs>> {
     let resp = self.inner.response().await.into_js_with(&ctx)?;
     Ok(Null(resp.map(|r| match self.page.as_ref() {
-      Some(page) => ResponseJs::new_with_page(r, Arc::clone(page)),
+      Some(page) => ResponseJs::new_with_page(r, page.clone()),
       None => ResponseJs::new(r),
     })))
   }
@@ -235,7 +235,7 @@ impl RequestJs {
   #[qjs(rename = "existingResponse")]
   pub async fn existing_response(&self) -> Null<ResponseJs> {
     Null(self.inner.existing_response().await.map(|r| match self.page.as_ref() {
-      Some(page) => ResponseJs::new_with_page(r, Arc::clone(page)),
+      Some(page) => ResponseJs::new_with_page(r, page.clone()),
       None => ResponseJs::new(r),
     }))
   }
@@ -292,7 +292,7 @@ pub struct ResponseJs {
   #[qjs(skip_trace)]
   inner: CoreResponse,
   #[qjs(skip_trace)]
-  page: Option<Arc<ferridriver::Page>>,
+  page: Option<ferridriver::Page>,
 }
 
 impl ResponseJs {
@@ -302,7 +302,7 @@ impl ResponseJs {
   }
 
   #[must_use]
-  pub fn new_with_page(inner: CoreResponse, page: Arc<ferridriver::Page>) -> Self {
+  pub fn new_with_page(inner: CoreResponse, page: ferridriver::Page) -> Self {
     Self {
       inner,
       page: Some(page),
@@ -477,7 +477,7 @@ impl ResponseJs {
   #[must_use]
   pub fn request(&self) -> RequestJs {
     match self.page.as_ref() {
-      Some(page) => RequestJs::new_with_page(self.inner.request(), Arc::clone(page)),
+      Some(page) => RequestJs::new_with_page(self.inner.request(), page.clone()),
       None => RequestJs::new(self.inner.request()),
     }
   }

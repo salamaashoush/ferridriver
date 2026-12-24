@@ -13,8 +13,6 @@
 //! Where a name is only known at run time, its text does as well, and
 //! brings the whole [`PageEvent`], [`ContextEvent`] or [`BrowserEvent`].
 
-use std::sync::Arc;
-
 use crate::events::{BrowserEvent, ContextEvent, PageEvent};
 use crate::worker::WorkerEvent;
 
@@ -186,7 +184,7 @@ events! {
   }
   /// The page opened another.
   Popup = "popup" {
-    PageEvent: PageEvent::Popup(page) => Arc<crate::page::Page> = page;
+    PageEvent: PageEvent::Popup(page) => crate::page::Page = page;
   }
   /// The page started a dedicated worker.
   Worker = "worker" {
@@ -198,15 +196,15 @@ events! {
   }
   /// The context has a new page, opened here or by another page.
   Page = "page" {
-    ContextEvent: ContextEvent::Page(page) => Arc<crate::page::Page> = page;
+    ContextEvent: ContextEvent::Page(page) => crate::page::Page = page;
   }
   /// A page of the context closed.
   PageClose = "pageclose" {
-    ContextEvent: ContextEvent::PageClose(page) => Arc<crate::page::Page> = page;
+    ContextEvent: ContextEvent::PageClose(page) => crate::page::Page = page;
   }
   /// A page of the context loaded.
   PageLoad = "pageload" {
-    ContextEvent: ContextEvent::PageLoad(page) => Arc<crate::page::Page> = page;
+    ContextEvent: ContextEvent::PageLoad(page) => crate::page::Page = page;
   }
   /// The browser has a new context.
   Context = "context" {

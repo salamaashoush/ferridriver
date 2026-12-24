@@ -58,9 +58,10 @@ test('a click arrives in its steps', async ({ page }) => {
       addEventListener(type, e => log.push(type === 'mousemove' ? e.clientX : type));
   </script>`);
   for (const delay of [0, 20]) {
+    await page.mouse.move(0, 0);
+    await page.evaluate(() => { (window as any).log = []; });
     await page.locator('#target').click({ steps: 5, delay });
     expect(await log(page)).toEqual([50, 100, 150, 200, 250, 'mousedown', 'mouseup', 'click']);
-    await page.evaluate(() => { (window as any).log = []; });
   }
 });
 

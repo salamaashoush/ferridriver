@@ -14,7 +14,7 @@
 //! the queries on it, so a leak hunt is a program:
 //!
 //! ```no_run
-//! # async fn example(page: &std::sync::Arc<ferridriver::page::Page>) -> ferridriver::error::Result<()> {
+//! # async fn example(page: &ferridriver::page::Page) -> ferridriver::error::Result<()> {
 //! use ferridriver_audits::PageAudits as _;
 //! let before = page.take_heap_snapshot().await?;
 //! // ... make the page do the thing ...

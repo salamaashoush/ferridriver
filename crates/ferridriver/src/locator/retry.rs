@@ -1,7 +1,5 @@
 //! Locator retry classification, lazy Playwright call-log formatting, and cold-path trace span setup.
 
-use std::sync::Arc;
-
 /// The call-log line for a retried attempt, in Playwright's wording:
 /// `error:notinviewport` is "element is outside of the viewport",
 /// `error:not<state>` is "element is not <state>".
@@ -32,7 +30,7 @@ pub(crate) fn action_log_line(msg: &str) -> String {
 /// inline state machine so locator action futures stay compact when tracing is
 /// inactive.
 pub(crate) async fn begin_locator_trace(
-  page: &Arc<crate::page::Page>,
+  page: &crate::page::Page,
   selector: &str,
   op: &str,
   extra: serde_json::Value,

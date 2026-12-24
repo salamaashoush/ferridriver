@@ -1,5 +1,4 @@
 use std::fmt::Write as _;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -563,7 +562,7 @@ impl McpServer {
 impl McpServer {
   async fn call_developer_tool(
     &self,
-    page: &Arc<Page>,
+    page: &Page,
     name: &str,
     input: serde_json::Value,
   ) -> Result<CallToolResult, ErrorData> {
@@ -687,7 +686,7 @@ impl McpServer {
   /// navigation reply, so an agent learns a page offers tools without asking.
   /// Empty when it offers none; bounded, so a page that never answers delays
   /// the reply by a second at most.
-  pub(crate) async fn webmcp_section(&self, page: &Arc<Page>) -> String {
+  pub(crate) async fn webmcp_section(&self, page: &Page) -> String {
     let webmcp = page.webmcp();
     let webmcp_fut = webmcp.tools(WebMcpOptions {
       timeout: Some(1000),
@@ -777,6 +776,7 @@ fn describe_tools(webmcp_tools: &[WebMcpTool], devtools_groups: &[PageToolGroup]
 
 #[cfg(test)]
 mod tests {
+  use std::sync::Arc;
   use std::sync::atomic::AtomicUsize;
 
   use super::*;

@@ -107,7 +107,7 @@ impl LocatorHandlerRegistry {
 ///
 /// Errors from individual handlers/visibility checks are swallowed so the
 /// outer action retry loop continues — exactly as Playwright keeps polling.
-pub(crate) async fn perform_checkpoint(page: &Arc<crate::page::Page>) {
+pub(crate) async fn perform_checkpoint(page: &crate::page::Page) {
   let registry = page.locator_handlers();
   if registry.is_empty() {
     return;

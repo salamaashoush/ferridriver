@@ -3,7 +3,6 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 
 use rquickjs::class::Class;
 use rquickjs::function::Opt;
@@ -50,7 +49,7 @@ impl PageJs {
     // the promise is first awaited.
     let navigation = self.inner.wait_for_navigation();
     let opts = arm_now(&ctx, || parse_wait_for_navigation_options(&ctx, options));
-    let page = Arc::clone(&self.inner);
+    let page = self.inner.clone();
     Promised::from(call_site.scope(async move {
       let opts = opts.map_err(|deferred| deferred.raise(&ctx))?;
       let response = navigation.options(opts).await.into_js_with(&ctx)?;
@@ -65,7 +64,7 @@ impl PageJs {
     url: &Value<'js>,
     options: Opt<Value<'js>>,
   ) -> Promised<impl Future<Output = rquickjs::Result<RequestJs>> + use<'js>> {
-    let page = Arc::clone(&self.inner);
+    let page = self.inner.clone();
     // Listening starts here, before the promise is returned: the caller's
     // next statement may already send the request.
     let wait = arm_now(&ctx, || {
@@ -100,7 +99,7 @@ impl PageJs {
     url: &Value<'js>,
     options: Opt<Value<'js>>,
   ) -> Promised<impl Future<Output = rquickjs::Result<ResponseJs>> + use<'js>> {
-    let page = Arc::clone(&self.inner);
+    let page = self.inner.clone();
     let wait = arm_now(&ctx, || {
       let timeout = parse_wait_timeout(&ctx, options)?;
       let wait = if let Some(pred) = url.as_function() {
@@ -133,7 +132,7 @@ impl PageJs {
     event: String,
     options_or_predicate: Opt<Value<'js>>,
   ) -> Promised<impl Future<Output = rquickjs::Result<Value<'js>>> + use<'js>> {
-    let page = Arc::clone(&self.inner);
+    let page = self.inner.clone();
     let event_lc = event.to_ascii_lowercase();
     let options = arm_now(&ctx, || {
       let mut timeout_ms: Option<f64> = None;

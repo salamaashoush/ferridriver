@@ -27,7 +27,7 @@ impl FileChooser {
   /// Playwright: `fileChooser.page(): Page`.
   #[napi(ts_return_type = "Page")]
   pub fn page(&self) -> crate::identity::PageObject {
-    crate::identity::PageObject(std::sync::Arc::clone(self.inner.page()))
+    crate::identity::PageObject(self.inner.page().clone())
   }
 
   /// Playwright: `fileChooser.element(): ElementHandle`.

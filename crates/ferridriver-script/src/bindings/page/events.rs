@@ -20,7 +20,7 @@ pub(crate) fn match_event_name(name: &str, ev: &ferridriver::events::PageEvent) 
 /// the `page.on` event pump and `waitForEvent`.
 pub(crate) fn page_event_to_js<'js>(
   ctx: &rquickjs::Ctx<'js>,
-  page: &Arc<Page>,
+  page: &Page,
   ev: ferridriver::events::PageEvent,
 ) -> rquickjs::Result<rquickjs::Value<'js>> {
   use ferridriver::events::PageEvent;
@@ -32,12 +32,12 @@ pub(crate) fn page_event_to_js<'js>(
     },
     PageEvent::Request(r) | PageEvent::RequestFinished(r) | PageEvent::RequestFailed(r) => Class::instance(
       ctx.clone(),
-      crate::bindings::network::RequestJs::new_with_page(r, Arc::clone(page)),
+      crate::bindings::network::RequestJs::new_with_page(r, page.clone()),
     )?
     .into_js(ctx),
     PageEvent::Response(r) => Class::instance(
       ctx.clone(),
-      crate::bindings::network::ResponseJs::new_with_page(r, Arc::clone(page)),
+      crate::bindings::network::ResponseJs::new_with_page(r, page.clone()),
     )?
     .into_js(ctx),
     PageEvent::WebSocket(ws) => {
@@ -58,7 +58,7 @@ pub(crate) fn page_event_to_js<'js>(
       crate::bindings::identity::frame_object(ctx, page.frame_for_id(&frame_id))?.into_js(ctx)
     },
     PageEvent::Load | PageEvent::DomContentLoaded | PageEvent::Close | PageEvent::Crash => {
-      crate::bindings::identity::page_object(ctx, Arc::clone(page))?.into_js(ctx)
+      crate::bindings::identity::page_object(ctx, page.clone())?.into_js(ctx)
     },
     PageEvent::Popup(popup) => crate::bindings::identity::page_object(ctx, popup)?.into_js(ctx),
     PageEvent::Worker(worker) => crate::bindings::identity::worker_object(ctx, worker)?.into_js(ctx),
@@ -168,7 +168,7 @@ where
 /// while the loop drains the page event broadcast.
 pub(crate) async fn wait_request_predicate<'js>(
   ctx: rquickjs::Ctx<'js>,
-  page: Arc<Page>,
+  page: Page,
   mut rx: ferridriver::EventSubscription<ferridriver::events::PageEvent>,
   pred: rquickjs::Function<'js>,
   timeout_ms: u64,
@@ -180,7 +180,7 @@ pub(crate) async fn wait_request_predicate<'js>(
       let PageEvent::Request(request) = event else {
         return Ok(None);
       };
-      let shown = RequestJs::new_with_page(request.clone(), Arc::clone(&page));
+      let shown = RequestJs::new_with_page(request.clone(), page.clone());
       let shown = rquickjs::class::Class::instance(ctx.clone(), shown)?;
       Ok(call_predicate_truthy(&pred, shown, &ctx).await?.then_some(request))
     })
@@ -192,7 +192,7 @@ pub(crate) async fn wait_request_predicate<'js>(
 /// Response-side twin of [`wait_request_predicate`].
 pub(crate) async fn wait_response_predicate<'js>(
   ctx: rquickjs::Ctx<'js>,
-  page: Arc<Page>,
+  page: Page,
   mut rx: ferridriver::EventSubscription<ferridriver::events::PageEvent>,
   pred: rquickjs::Function<'js>,
   timeout_ms: u64,
@@ -204,7 +204,7 @@ pub(crate) async fn wait_response_predicate<'js>(
       let PageEvent::Response(response) = event else {
         return Ok(None);
       };
-      let shown = ResponseJs::new_with_page(response.clone(), Arc::clone(&page));
+      let shown = ResponseJs::new_with_page(response.clone(), page.clone());
       let shown = rquickjs::class::Class::instance(ctx.clone(), shown)?;
       Ok(call_predicate_truthy(&pred, shown, &ctx).await?.then_some(response))
     })
@@ -260,13 +260,13 @@ impl super::PageJs {
     let tx = super::ensure_event_pump(ctx);
     let id_slot = Arc::new(AtomicU64::new(0));
     let id_slot_cb = Arc::clone(&id_slot);
-    let page_for_cb = Arc::clone(&self.inner);
+    let page_for_cb = self.inner.clone();
     let callback = move |ev: ferridriver::events::PageEvent| {
       let id = id_slot_cb.load(Ordering::Relaxed);
       let msg = super::callbacks::PageEventMsg::Event {
         id,
         remove_after: once,
-        page: Arc::clone(&page_for_cb),
+        page: page_for_cb.clone(),
         event: ev,
       };
       if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = tx.try_send(msg) {

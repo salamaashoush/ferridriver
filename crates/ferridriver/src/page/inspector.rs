@@ -22,10 +22,14 @@ impl Page {
   ///
   /// Returns an error if the picker scaffolding cannot be injected, the page
   /// closes before a selection is made, or the returned selector is empty.
-  pub async fn pick_locator(self: &Arc<Self>) -> Result<Locator> {
-    self.inner.ensure_engine_injected().await?;
-    self.inner.evaluate(crate::selectors::RECORDER_SUPPORT_JS).await?;
-    self.inner.evaluate(Self::PICKER_JS).await?;
+  pub async fn pick_locator(&self) -> Result<Locator> {
+    self.shared.inner.ensure_engine_injected().await?;
+    self
+      .shared
+      .inner
+      .evaluate(crate::selectors::RECORDER_SUPPORT_JS)
+      .await?;
+    self.shared.inner.evaluate(Self::PICKER_JS).await?;
 
     // Poll the page-side global for the picked selector. Playwright's
     // `pickLocator` waits indefinitely for the user to click; we mirror
@@ -36,6 +40,7 @@ impl Page {
     // keeps engine teardown race-free on the QuickJS host.
     loop {
       let probe = self
+        .shared
         .inner
         .evaluate(
           "JSON.stringify({ \
@@ -76,10 +81,11 @@ impl Page {
   /// Returns an error if the page-side teardown evaluation fails.
   pub async fn cancel_pick_locator(&self) -> Result<()> {
     self
+      .shared
       .inner
       .evaluate("(function(){ if (window.__fdPickerCancel) window.__fdPickerCancel(); })()")
       .await?;
-    let _ = self.inner.remove_exposed_function("__fdPickLocator").await;
+    let _ = self.shared.inner.remove_exposed_function("__fdPickLocator").await;
     Ok(())
   }
 
@@ -97,11 +103,13 @@ impl Page {
     let main = self.with_frame_cache(FrameCache::main_frame_id);
     for id in ids.iter().filter(|id| **id != main) {
       let _ = self
+        .shared
         .inner
         .evaluate_in_frame("window.__fd && window.__fd.hideHighlight()", id)
         .await;
     }
     self
+      .shared
       .inner
       .evaluate(
         "(function(){ if (window.__fd && window.__fd.hideHighlight) window.__fd.hideHighlight(); \
@@ -113,18 +121,14 @@ impl Page {
 
   fn lock_highlights(&self) -> std::sync::MutexGuard<'_, Vec<HighlightEntry>> {
     self
+      .shared
       .highlights
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
   }
 
   /// `HighlightController.addHighlight`.
-  pub(crate) async fn add_highlight(
-    self: &Arc<Self>,
-    frame_id: Arc<str>,
-    selector: &str,
-    style: Option<String>,
-  ) -> Result<()> {
+  pub(crate) async fn add_highlight(&self, frame_id: Arc<str>, selector: &str, style: Option<String>) -> Result<()> {
     crate::selectors::parse(selector)?;
     {
       let mut entries = self.lock_highlights();
@@ -161,7 +165,7 @@ impl Page {
         .map(|e| (e.selector.clone(), e.style.clone()))
         .collect();
       let frame_id = (main != id).then_some(&*id);
-      if let Err(e) = crate::selectors::set_highlights(&self.inner, &mine, frame_id).await
+      if let Err(e) = crate::selectors::set_highlights(&self.shared.inner, &mine, frame_id).await
         && !mine.is_empty()
       {
         first_error.get_or_insert(e);
@@ -172,17 +176,24 @@ impl Page {
 
   /// The one-second re-apply loop, started by the first highlight and
   /// ended once none are left or the page closes.
-  fn keep_highlights_applied(self: &Arc<Self>) {
-    if self.highlight_timer.swap(true, std::sync::atomic::Ordering::AcqRel) {
+  fn keep_highlights_applied(&self) {
+    if self
+      .shared
+      .highlight_timer
+      .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
       return;
     }
-    let page = Arc::downgrade(self);
+    let page = self.downgrade();
     tokio::spawn(async move {
       loop {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         let Some(page) = page.upgrade() else { return };
         if page.is_closed() || page.lock_highlights().is_empty() {
-          page.highlight_timer.store(false, std::sync::atomic::Ordering::Release);
+          page
+            .shared
+            .highlight_timer
+            .store(false, std::sync::atomic::Ordering::Release);
           return;
         }
         let _ = page.apply_highlights().await;

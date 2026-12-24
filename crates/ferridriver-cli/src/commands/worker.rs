@@ -1768,7 +1768,7 @@ async fn execute_heap_check_in_context(
     vars: Arc::new(ferridriver_script::InMemoryVars::new()),
     script_root,
     artifacts: None,
-    page: Some(Arc::clone(&page)),
+    page: Some(page.clone()),
     browser_context: Some(Arc::new(context.clone())),
     request: None,
     browser: None,

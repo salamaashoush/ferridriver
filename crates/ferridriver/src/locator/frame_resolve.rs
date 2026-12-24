@@ -1,7 +1,5 @@
 //! `frameLocator` enter-frame and any-frame selector resolution helpers.
 
-use std::sync::Arc;
-
 use crate::error::Result;
 use crate::selectors;
 
@@ -43,10 +41,10 @@ pub(super) async fn resolve_frame_hops(
   let mut cur = start;
   let mut pending = parts.next().unwrap_or("").to_string();
   for next in parts {
-    let page_arc = Arc::clone(cur.page_arc());
+    let page_arc = cur.page().clone();
     let fid = (!cur.is_main_frame()).then(|| cur.id().to_string());
     let el = crate::selectors::query_one(page_arc.inner(), &pending, false, fid.as_deref()).await?;
-    let handle = crate::element_handle::ElementHandle::from_any_element(Arc::clone(&page_arc), el).await?;
+    let handle = crate::element_handle::ElementHandle::from_any_element(page_arc.clone(), el).await?;
     cur = handle
       .content_frame()
       .await?
@@ -112,7 +110,7 @@ pub async fn any_frame_resolves_to(root: &crate::frame::Frame, selector: &str, f
 /// How many elements `selector` matches in `frame`, without strictness.
 pub(super) async fn count_in(frame: &crate::frame::Frame, selector: &str) -> Result<usize> {
   let parts_json = selectors::build_parts_json(&selectors::parse(selector)?);
-  let inner = frame.page_arc().inner();
+  let inner = frame.page().inner();
   let fd = inner.injected_script().await?;
   let js = format!("{fd}.selCount({parts_json})");
   let val = if frame.is_main_frame() {

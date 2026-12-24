@@ -4,8 +4,6 @@
 //! `click(x, y, options?)`, `dblclick(x, y, options?)`, `down(options?)`,
 //! `up(options?)`, `wheel(dx, dy)`.
 
-use std::sync::Arc;
-
 use ferridriver::Page;
 use rquickjs::JsLifetime;
 use rquickjs::class::Trace;
@@ -43,12 +41,12 @@ fn parse_click_options<'js>(
 #[rquickjs::class(rename = "Mouse")]
 pub struct MouseJs {
   #[qjs(skip_trace)]
-  page: Arc<Page>,
+  page: Page,
 }
 
 impl MouseJs {
   #[must_use]
-  pub fn new(page: Arc<Page>) -> Self {
+  pub fn new(page: Page) -> Self {
     Self { page }
   }
 }

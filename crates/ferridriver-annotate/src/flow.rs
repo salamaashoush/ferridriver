@@ -442,7 +442,7 @@ const SECRETS_JS: &str = "(() => {
 
 /// The text of a page a step is compared by: its accessibility tree, without what its secret
 /// fields hold. Empty if that cannot be told, rather than risk showing it.
-pub(crate) async fn page_text(page: &Arc<Page>) -> String {
+pub(crate) async fn page_text(page: &Page) -> String {
   let Ok(before) = held_secrets(page).await else {
     return String::new();
   };
@@ -465,7 +465,7 @@ pub(crate) async fn page_text(page: &Arc<Page>) -> String {
   text
 }
 
-async fn held_secrets(page: &Arc<Page>) -> Result<Vec<String>> {
+async fn held_secrets(page: &Page) -> Result<Vec<String>> {
   let world = PrivateWorld::of(page).await?;
   let main = page.main_frame();
   let mut held = Vec::new();
@@ -595,13 +595,13 @@ fn errors(outcome: &StepOutcome) -> String {
 }
 
 /// The pages of a flow being done again, by the names the recording gave them.
-struct Pages(FxHashMap<String, Arc<Page>>);
+struct Pages(FxHashMap<String, Page>);
 
 /// Do the steps of a flow in the document `page` shows, as far as they go.
-pub(crate) async fn redo(page: &Arc<Page>, flow: &Flow, secrets: &FxHashMap<String, String>) -> Result<()> {
+pub(crate) async fn redo(page: &Page, flow: &Flow, secrets: &FxHashMap<String, String>) -> Result<()> {
   let mut pages = Pages(FxHashMap::default());
   if let Some(first) = flow.steps.first() {
-    pages.0.insert(first.action.page.clone(), Arc::clone(page));
+    pages.0.insert(first.action.page.clone(), page.clone());
   }
   for step in &flow.steps {
     if !matches!(step.action.action, Action::Navigate { .. }) {
@@ -623,7 +623,7 @@ pub(crate) struct Ground {
 impl Ground {
   /// Prepare for `flow`, recorded on `page`. A visible browser is given a hidden one of its kind,
   /// so that no window opens over what the person is doing.
-  pub(crate) async fn prepare(page: &Arc<Page>, flow: &Flow) -> Result<Self> {
+  pub(crate) async fn prepare(page: &Page, flow: &Flow) -> Result<Self> {
     let context = page
       .context()
       .ok_or_else(|| FerriError::backend("the page has no browser context"))?;
@@ -667,10 +667,7 @@ impl Ground {
   }
 
   /// Run `act` on a page of a fresh session that starts as the flow did.
-  async fn on_fresh_page<T>(
-    &self,
-    act: impl AsyncFnOnce(&Arc<Page>, &FxHashMap<String, String>) -> Result<T>,
-  ) -> Result<T> {
+  async fn on_fresh_page<T>(&self, act: impl AsyncFnOnce(&Page, &FxHashMap<String, String>) -> Result<T>) -> Result<T> {
     let options = BrowserContextOptions {
       storage_state: Some(StorageStateInput::Inline(serde_json::to_value(&*self.state)?)),
       viewport: self.viewport.clone(),
@@ -801,7 +798,7 @@ impl Symptom {
     (symptom.step > 0 && !(symptom.lines.is_empty() && symptom.problems.is_empty())).then_some(symptom)
   }
 
-  async fn appears(&self, page: &Arc<Page>, flow: &Flow, secrets: &FxHashMap<String, String>) -> Result<bool> {
+  async fn appears(&self, page: &Page, flow: &Flow, secrets: &FxHashMap<String, String>) -> Result<bool> {
     let since = super::now_ms();
     page.goto(&flow.url).await?;
     redo(page, flow, secrets).await?;
@@ -833,16 +830,14 @@ impl Symptom {
 ///
 /// Returns an error if the start page cannot be opened. An action that fails is a difference.
 pub(crate) async fn replay(
-  page: &Arc<Page>,
+  page: &Page,
   flow: &Flow,
   last: usize,
   secrets: &FxHashMap<String, String>,
   to_the_end: bool,
 ) -> Result<FlowReplay> {
   let mut pages = Pages(FxHashMap::default());
-  pages
-    .0
-    .insert(ferridriver_codegen::FIRST_PAGE.to_owned(), Arc::clone(page));
+  pages.0.insert(ferridriver_codegen::FIRST_PAGE.to_owned(), page.clone());
   let opens = matches!(
     flow.steps.first().map(|step| &step.action.action),
     Some(Action::Navigate { .. })
@@ -905,12 +900,7 @@ pub(crate) async fn replay(
 }
 
 /// Wait for the page to become what it was after the step, and answer what it did become.
-async fn settle(
-  page: &Arc<Page>,
-  recorded: &StepOutcome,
-  since: u64,
-  secrets: &FxHashMap<String, String>,
-) -> StepOutcome {
+async fn settle(page: &Page, recorded: &StepOutcome, since: u64, secrets: &FxHashMap<String, String>) -> StepOutcome {
   let deadline = tokio::time::Instant::now() + SETTLE;
   loop {
     let mut now = look(page, since).await;
@@ -923,7 +913,7 @@ async fn settle(
 }
 
 /// What the page is like now, with the problems since `since`.
-pub(crate) async fn look(page: &Arc<Page>, since: u64) -> StepOutcome {
+pub(crate) async fn look(page: &Page, since: u64) -> StepOutcome {
   let window = super::now_ms().saturating_sub(since).max(1);
   StepOutcome {
     problems: super::resolver::collect_causal_context(page, window).await,
@@ -935,7 +925,7 @@ pub(crate) async fn look(page: &Arc<Page>, since: u64) -> StepOutcome {
 
 impl Pages {
   /// Do one action and answer the page it was done on.
-  async fn act(&mut self, recorded: &RecordedAction, secrets: &FxHashMap<String, String>) -> Result<Arc<Page>> {
+  async fn act(&mut self, recorded: &RecordedAction, secrets: &FxHashMap<String, String>) -> Result<Page> {
     let page = self
       .0
       .get(&recorded.page)
@@ -954,7 +944,7 @@ impl Pages {
   }
 }
 
-async fn perform(page: &Arc<Page>, action: &Action, secrets: &FxHashMap<String, String>) -> Result<()> {
+async fn perform(page: &Page, action: &Action, secrets: &FxHashMap<String, String>) -> Result<()> {
   let at = |selector: &str| page.locator(selector);
   let value_of = |value: &Option<String>, secret: &Option<String>| match secret {
     Some(name) => secrets

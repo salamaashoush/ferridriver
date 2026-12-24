@@ -76,9 +76,7 @@ impl CdpPage {
       .flat_map(|count| click_events(x, y, mods, button, count))
       .collect();
     futures::future::try_join_all(events.iter().map(|event| self.send_typed(event))).await?;
-    if let Ok(mut guard) = self.last_cursor_pos.lock() {
-      *guard = Some((x, y));
-    }
+    self.shared.pointer.moved(x, y);
     Ok(())
   }
 
@@ -120,10 +118,7 @@ impl CdpPage {
     // (caller asked for an animated move) or when no prior position
     // is known (first click — must seed cursor in the renderer).
     let skip_move = steps == 1
-      && match self.last_cursor_pos.lock() {
-        Ok(g) => matches!(*g, Some((px, py)) if (px - x).abs() < 0.5 && (py - y).abs() < 0.5),
-        Err(_) => false,
-      };
+      && matches!(self.shared.pointer.known(), Some((px, py)) if (px - x).abs() < 0.5 && (py - y).abs() < 0.5);
     if args.delay_ms == 0 && steps == 1 {
       // The move and every press and release go in one batch, so the
       // renderer sees them back to back at the cost of one round trip.
@@ -133,16 +128,13 @@ impl CdpPage {
       }
       events.extend((1..=args.click_count).flat_map(|count| click_events(x, y, mods, button, count)));
       futures::future::try_join_all(events.iter().map(|event| self.send_typed(event))).await?;
-      if let Ok(mut guard) = self.last_cursor_pos.lock() {
-        *guard = Some((x, y));
-      }
+      self.shared.pointer.moved(x, y);
       return Ok(());
     }
 
     if !skip_move {
       // No button is held here, so the drag manager has nothing to intercept.
-      // Without the prior position the path starts at the corner.
-      self.move_from_corner(x, y, steps).await?;
+      self.approach(x, y, steps).await?;
     }
     for n in 1..=args.click_count {
       let [press, release] = click_events(x, y, mods, button, n);
@@ -157,9 +149,7 @@ impl CdpPage {
     }
     // Record final cursor position for the next click's
     // skip-redundant-mouseMoved short-circuit.
-    if let Ok(mut guard) = self.last_cursor_pos.lock() {
-      *guard = Some((x, y));
-    }
+    self.shared.pointer.moved(x, y);
     Ok(())
   }
 
@@ -175,25 +165,22 @@ impl CdpPage {
     self.shared.extensions.before_input().await;
     let steps = args.steps.max(1);
     let skip_move = steps == 1
-      && match self.last_cursor_pos.lock() {
-        Ok(g) => matches!(*g, Some((px, py)) if (px - x).abs() < 0.5 && (py - y).abs() < 0.5),
-        Err(_) => false,
-      };
+      && matches!(self.shared.pointer.known(), Some((px, py)) if (px - x).abs() < 0.5 && (py - y).abs() < 0.5);
     if !skip_move {
-      self.move_from_corner(x, y, steps).await?;
+      self.approach(x, y, steps).await?;
     }
-    if let Ok(mut guard) = self.last_cursor_pos.lock() {
-      *guard = Some((x, y));
-    }
+    self.shared.pointer.moved(x, y);
     Ok(())
   }
 
   /// Move to `(x, y)` in `steps`. One at a time: moves that arrive together
   /// reach the page merged into the last.
-  async fn move_from_corner(&self, x: f64, y: f64, steps: u32) -> Result<()> {
+  async fn approach(&self, x: f64, y: f64, steps: u32) -> Result<()> {
+    let (from_x, from_y) = self.shared.pointer.at();
     for step in 1..steps {
       let part = f64::from(step) / f64::from(steps);
-      self.send_typed(&self.moved_to(x * part, y * part)).await?;
+      let on_the_way = self.moved_to(from_x + (x - from_x) * part, from_y + (y - from_y) * part);
+      self.send_typed(&on_the_way).await?;
     }
     self.send_typed(&self.moved_to(x, y)).await?;
     Ok(())
@@ -249,12 +236,6 @@ impl CdpPage {
     let end_cmd = touch(DispatchTouchType::End, &[]);
     let _ = tokio::try_join!(self.send_typed(&start_cmd), self.send_typed(&end_cmd))?;
     Ok(())
-  }
-
-  fn set_cursor_pos(&self, x: f64, y: f64) {
-    if let Ok(mut guard) = self.last_cursor_pos.lock() {
-      *guard = Some((x, y));
-    }
   }
 
   /// Spawn the lossless `Input.dragIntercepted` tap once per page. The
@@ -355,7 +336,7 @@ impl CdpPage {
       if e.to_string().contains("wasn't found") {
         tracing::debug!(target: "ferridriver::cdp", "Input.setInterceptDrags unavailable; skipping drag interception");
         self.send_typed(&moved).await?;
-        self.set_cursor_pos(x, y);
+        self.shared.pointer.moved(x, y);
         return Ok(());
       }
       return Err(e);
@@ -400,7 +381,7 @@ impl CdpPage {
       self.drag(DispatchDragType::DragEnter, x, y, data.clone()).await?;
       *self.drag_manager.drag_data.lock().await = Some(data);
     }
-    self.set_cursor_pos(x, y);
+    self.shared.pointer.moved(x, y);
     Ok(())
   }
 
@@ -421,7 +402,7 @@ impl CdpPage {
     if self.drag_manager.drag_data.lock().await.take().is_none() {
       return Ok(false);
     }
-    let (x, y) = self.last_cursor_pos.lock().ok().and_then(|g| *g).unwrap_or((0.0, 0.0));
+    let (x, y) = self.shared.pointer.at();
     let nothing = DragData {
       drag_operations_mask: 0xFFFF,
       ..DragData::default()
@@ -444,7 +425,7 @@ impl CdpPage {
     let drag_data = self.drag_manager.drag_data.lock().await.clone();
     if let Some(data) = drag_data {
       self.drag(DispatchDragType::DragOver, x, y, data).await?;
-      self.set_cursor_pos(x, y);
+      self.shared.pointer.moved(x, y);
       return Ok(());
     }
     let mask = self.drag_manager.pressed_buttons();
@@ -457,7 +438,7 @@ impl CdpPage {
         ..self.moved_to(x, y)
       };
       self.send_typed(&moved).await?;
-      self.set_cursor_pos(x, y);
+      self.shared.pointer.moved(x, y);
       return Ok(());
     }
     self.intercept_drag_caused_by_move(x, y, mask).await
@@ -509,7 +490,7 @@ impl CdpPage {
     // flight (`crInput.ts::RawMouseImpl.down`) — the browser considers
     // the button already held by the drag session.
     if self.drag_manager.drag_data.lock().await.is_some() {
-      self.set_cursor_pos(x, y);
+      self.shared.pointer.moved(x, y);
       return Ok(());
     }
     let [press, _] = click_events(x, y, self.keyboard.modifiers(), mouse_button(button), click_count);
@@ -518,7 +499,7 @@ impl CdpPage {
       ..press
     };
     self.send_typed(&press).await?;
-    self.set_cursor_pos(x, y);
+    self.shared.pointer.moved(x, y);
     Ok(())
   }
 
@@ -534,7 +515,7 @@ impl CdpPage {
     let drag_data = self.drag_manager.drag_data.lock().await.take();
     if let Some(data) = drag_data {
       self.drag(DispatchDragType::Drop, x, y, data).await?;
-      self.set_cursor_pos(x, y);
+      self.shared.pointer.moved(x, y);
       return Ok(());
     }
     let [_, release] = click_events(x, y, self.keyboard.modifiers(), mouse_button(button), click_count);
@@ -543,7 +524,7 @@ impl CdpPage {
       ..release
     };
     self.send_typed(&release).await?;
-    self.set_cursor_pos(x, y);
+    self.shared.pointer.moved(x, y);
     Ok(())
   }
 

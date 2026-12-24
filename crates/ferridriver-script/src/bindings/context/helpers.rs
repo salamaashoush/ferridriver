@@ -8,10 +8,7 @@ use super::BrowserContextJs;
 use crate::bindings::convert::{serde_from_js, throw_named, type_error};
 
 /// Pages as the objects that already stand for them.
-pub(super) fn page_array<'js>(
-  ctx: &Ctx<'js>,
-  pages: Vec<Arc<ferridriver::Page>>,
-) -> rquickjs::Result<rquickjs::Array<'js>> {
+pub(super) fn page_array<'js>(ctx: &Ctx<'js>, pages: Vec<ferridriver::Page>) -> rquickjs::Result<rquickjs::Array<'js>> {
   let array = rquickjs::Array::new(ctx.clone())?;
   for (index, page) in pages.into_iter().enumerate() {
     array.set(index, crate::bindings::identity::page_object(ctx, page)?)?;

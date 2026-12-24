@@ -27,7 +27,7 @@ pub trait PageAnnotations {
   ///
   /// Returns [`ferridriver::FerriError::Unsupported`] for a browser that draws nothing, or a protocol error.
   fn inspect_point_for_annotation(
-    self: &Arc<Self>,
+    &self,
     x: f64,
     y: f64,
   ) -> impl Future<Output = Result<Option<PointInspectResult>>> + Send;
@@ -39,7 +39,7 @@ pub trait PageAnnotations {
   ///
   /// Returns [`ferridriver::FerriError::Unsupported`] for a browser that draws nothing, or a protocol error.
   fn stage_annotation_pin(
-    self: &Arc<Self>,
+    &self,
     input: PinInput,
     options: &AnnotateOptions,
   ) -> impl Future<Output = Result<StagedPinView>> + Send;
@@ -62,7 +62,7 @@ pub trait PageAnnotations {
   ///
   /// Returns [`ferridriver::FerriError::InvalidArgument`] for an unknown pin or a malformed change.
   fn try_annotation_edits(
-    self: &Arc<Self>,
+    &self,
     pin_id: &str,
     edits: Vec<EditRequest>,
   ) -> impl Future<Output = Result<StagedPinView>> + Send;
@@ -72,7 +72,7 @@ pub trait PageAnnotations {
   /// # Errors
   ///
   /// Returns [`ferridriver::FerriError::Unsupported`] for a browser that draws nothing, or a protocol error.
-  fn set_annotation_freeze(self: &Arc<Self>, frozen: bool) -> impl Future<Output = Result<()>> + Send;
+  fn set_annotation_freeze(&self, frozen: bool) -> impl Future<Output = Result<()>> + Send;
 
   /// Record what is done on the page, or take what was just done, as a flow. Answers the staged
   /// flow of a request that makes one.
@@ -81,7 +81,7 @@ pub trait PageAnnotations {
   ///
   /// Returns an error if the page cannot be recorded or nothing was done.
   fn record_annotation_flow(
-    self: &Arc<Self>,
+    &self,
     request: FlowRequest,
     options: &AnnotateOptions,
   ) -> impl Future<Output = Result<Option<StagedPinView>>> + Send;
@@ -100,7 +100,7 @@ pub trait PageAnnotations {
   ///
   /// Returns an error if no pins are currently staged or finalization fails.
   fn submit_staged_annotations(
-    self: &Arc<Self>,
+    &self,
     options: &AnnotateOptions,
   ) -> impl Future<Output = Result<AnnotationBatch>> + Send;
 
@@ -112,7 +112,7 @@ pub trait PageAnnotations {
   /// Returns [`ferridriver::FerriError::InvalidArgument`] if `pins` is empty or
   /// [`ferridriver::FerriError::Unsupported`] for a browser that draws nothing.
   fn submit_annotations(
-    self: &Arc<Self>,
+    &self,
     pins: Vec<PinInput>,
     options: &AnnotateOptions,
   ) -> impl Future<Output = Result<AnnotationBatch>> + Send;
@@ -121,7 +121,7 @@ pub trait PageAnnotations {
   /// to this page's [`AnnotationHub`], returning an RAII [`ExternalSurfaceGuard`], an
   /// initial [`AnnotationHubEvent::Snapshot`], and a live broadcast event receiver.
   fn attach_annotation_surface(
-    self: &Arc<Self>,
+    &self,
   ) -> impl Future<
     Output = (
       ExternalSurfaceGuard,
@@ -138,7 +138,7 @@ pub trait PageAnnotations {
   ///
   /// Returns [`ferridriver::FerriError::Unsupported`] for a browser that draws nothing, or a timeout /
   /// cancellation error if the user cancels or does not submit in time.
-  fn annotate(self: &Arc<Self>, options: AnnotateOptions) -> impl Future<Output = Result<AnnotationBatch>> + Send;
+  fn annotate(&self, options: AnnotateOptions) -> impl Future<Output = Result<AnnotationBatch>> + Send;
 
   /// Mode A in two steps: ask for a batch, returning a [`CollectSession`] whose
   /// [`CollectSession::wait_for_submit`] can run without holding any outer session mutex.
@@ -149,7 +149,7 @@ pub trait PageAnnotations {
   ///
   /// Returns [`ferridriver::FerriError::Unsupported`] for a browser that draws nothing, or a protocol error.
   fn begin_annotate_collect(
-    self: &Arc<Self>,
+    &self,
     options: AnnotateOptions,
     on_batch: Option<BatchNotifyFn>,
   ) -> impl Future<Output = Result<CollectSession>> + Send;
@@ -160,7 +160,7 @@ pub trait PageAnnotations {
   ///
   /// Returns [`ferridriver::FerriError::Unsupported`] for a browser that draws nothing.
   fn begin_remote_annotate_collect(
-    self: &Arc<Self>,
+    &self,
     options: &AnnotateOptions,
   ) -> impl Future<Output = Result<CollectSession>> + Send;
 
@@ -173,7 +173,7 @@ pub trait PageAnnotations {
   ///
   /// Returns [`ferridriver::FerriError::Unsupported`] for a browser that draws nothing, or a protocol error.
   fn enable_annotations(
-    self: &Arc<Self>,
+    &self,
     options: AnnotateOptions,
     store: Option<Arc<AnnotationStore>>,
     on_batch: Option<BatchNotifyFn>,
@@ -213,7 +213,7 @@ pub trait PageAnnotations {
   ///
   /// Returns a CDP or screenshot error if page verification cannot execute.
   fn verify_annotations(
-    self: &Arc<Self>,
+    &self,
     batch: &AnnotationBatch,
     options: &VerifyOptions,
   ) -> impl Future<Output = Result<VerifyReport>> + Send;
@@ -230,11 +230,11 @@ impl PageAnnotations for Page {
     state.hub()
   }
 
-  async fn inspect_point_for_annotation(self: &Arc<Self>, x: f64, y: f64) -> Result<Option<PointInspectResult>> {
+  async fn inspect_point_for_annotation(&self, x: f64, y: f64) -> Result<Option<PointInspectResult>> {
     crate::location::inspect_point(self, x, y).await
   }
 
-  async fn stage_annotation_pin(self: &Arc<Self>, input: PinInput, options: &AnnotateOptions) -> Result<StagedPinView> {
+  async fn stage_annotation_pin(&self, input: PinInput, options: &AnnotateOptions) -> Result<StagedPinView> {
     let hub = self.annotation_hub().await;
     Box::pin(hub.stage_pin(self, input, options)).await
   }
@@ -244,18 +244,18 @@ impl PageAnnotations for Page {
     hub.update_pin(pin_id, patch).await
   }
 
-  async fn try_annotation_edits(self: &Arc<Self>, pin_id: &str, edits: Vec<EditRequest>) -> Result<StagedPinView> {
+  async fn try_annotation_edits(&self, pin_id: &str, edits: Vec<EditRequest>) -> Result<StagedPinView> {
     self.annotation_hub().await.try_edits(self, pin_id, edits).await
   }
 
-  async fn set_annotation_freeze(self: &Arc<Self>, frozen: bool) -> Result<()> {
+  async fn set_annotation_freeze(&self, frozen: bool) -> Result<()> {
     let guard_pointer = !self.has_annotation_hud().await;
     let hub = self.annotation_hub().await;
     hub.set_frozen(self, frozen, guard_pointer).await
   }
 
   async fn record_annotation_flow(
-    self: &Arc<Self>,
+    &self,
     request: FlowRequest,
     options: &AnnotateOptions,
   ) -> Result<Option<StagedPinView>> {
@@ -273,22 +273,18 @@ impl PageAnnotations for Page {
     hub.clear_staged().await;
   }
 
-  async fn submit_staged_annotations(self: &Arc<Self>, options: &AnnotateOptions) -> Result<AnnotationBatch> {
+  async fn submit_staged_annotations(&self, options: &AnnotateOptions) -> Result<AnnotationBatch> {
     let hub = self.annotation_hub().await;
     Box::pin(hub.submit_staged(self, options, None)).await
   }
 
-  async fn submit_annotations(
-    self: &Arc<Self>,
-    pins: Vec<PinInput>,
-    options: &AnnotateOptions,
-  ) -> Result<AnnotationBatch> {
+  async fn submit_annotations(&self, pins: Vec<PinInput>, options: &AnnotateOptions) -> Result<AnnotationBatch> {
     let hub = self.annotation_hub().await;
     Box::pin(hub.submit_one_shot(self, pins, options, None)).await
   }
 
   async fn attach_annotation_surface(
-    self: &Arc<Self>,
+    &self,
   ) -> (
     ExternalSurfaceGuard,
     AnnotationHubEvent,
@@ -303,25 +299,25 @@ impl PageAnnotations for Page {
     hub.attach_surface()
   }
 
-  async fn annotate(self: &Arc<Self>, options: AnnotateOptions) -> Result<AnnotationBatch> {
+  async fn annotate(&self, options: AnnotateOptions) -> Result<AnnotationBatch> {
     let session = self.begin_annotate_collect(options, None).await?;
     Box::pin(session.wait_for_submit()).await
   }
 
   async fn begin_annotate_collect(
-    self: &Arc<Self>,
+    &self,
     options: AnnotateOptions,
     on_batch: Option<BatchNotifyFn>,
   ) -> Result<CollectSession> {
     Box::pin(crate::begin_collect(self, options, on_batch)).await
   }
 
-  async fn begin_remote_annotate_collect(self: &Arc<Self>, options: &AnnotateOptions) -> Result<CollectSession> {
+  async fn begin_remote_annotate_collect(&self, options: &AnnotateOptions) -> Result<CollectSession> {
     crate::begin_remote_collect(self, options).await
   }
 
   async fn enable_annotations(
-    self: &Arc<Self>,
+    &self,
     options: AnnotateOptions,
     store: Option<Arc<AnnotationStore>>,
     on_batch: Option<BatchNotifyFn>,
@@ -372,11 +368,7 @@ impl PageAnnotations for Page {
     store.list()
   }
 
-  async fn verify_annotations(
-    self: &Arc<Self>,
-    batch: &AnnotationBatch,
-    options: &VerifyOptions,
-  ) -> Result<VerifyReport> {
+  async fn verify_annotations(&self, batch: &AnnotationBatch, options: &VerifyOptions) -> Result<VerifyReport> {
     let report = crate::verify_batch(self, batch, options).await?;
     let state = page_state(self);
     let state = state.lock().await;

@@ -90,7 +90,7 @@ async fn match_aria_snapshot_impl(page: &Page, meta: SnapshotMeta<'_>, expected:
 
   poll_until_test(page, &meta, page_ctx("toMatchAriaSnapshot", is_not), || {
     let expected = expected.clone();
-    let page_arc = std::sync::Arc::clone(&page_arc);
+    let page_arc = page_arc.clone();
     async move {
       // Page-scoped `to.match.aria` matches against `document.body`
       // (`injectedScript.ts::expect`), through the same template

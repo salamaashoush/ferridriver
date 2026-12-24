@@ -121,7 +121,7 @@ pub(crate) struct DialogState {
   /// `dialog.page()` is nullable because dialogs opening early during
   /// page initialization are reported without a page (see
   /// `client/dialog.ts`: `Page.fromNullable(initializer.page)`); the
-  /// Rust `Weak` upgrade returns `None` for that case as well as for a
+  /// upgrade returns `None` for that case as well as for a
   /// dropped page.
   page: crate::backend::ErasedWeakPage,
 }
@@ -138,7 +138,7 @@ impl Dialog {
       default_value,
       responder,
       None,
-      std::sync::Weak::new(),
+      crate::page::WeakPage::default(),
     )
   }
 
@@ -148,7 +148,7 @@ impl Dialog {
   /// [`DialogManager::dialog_will_close`] and [`Self::page`] resolves
   /// the page. Backend listeners use this form; ad-hoc constructions
   /// (placeholders, tests) use the unbound form. Pass
-  /// `std::sync::Weak::new()` for `page` when no page reference is
+  /// `WeakPage::default()` for `page` when no page reference is
   /// available (early-init dialogs), matching Playwright's nullable
   /// `dialog.page()`.
   #[must_use]
@@ -158,7 +158,7 @@ impl Dialog {
     default_value: String,
     responder: DialogResponder,
     manager: Option<DialogManager>,
-    page: std::sync::Weak<Page>,
+    page: crate::page::WeakPage,
   ) -> Self {
     Self {
       inner: Arc::new(DialogState {
@@ -178,7 +178,7 @@ impl Dialog {
   /// the dialog opened before a page was available. Playwright:
   /// `dialog.page(): Page | null` (`client/dialog.ts`).
   #[must_use]
-  pub fn page(&self) -> Option<Arc<Page>> {
+  pub fn page(&self) -> Option<Page> {
     self.inner.page.upgrade()
   }
 

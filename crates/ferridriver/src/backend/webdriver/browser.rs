@@ -538,7 +538,7 @@ mod tests {
       browser.pages().await.unwrap().remove(0),
     ));
     page
-      .inner
+      .inner()
       .goto(
         "https://example.com/requested",
         crate::backend::NavLifecycle::Load,

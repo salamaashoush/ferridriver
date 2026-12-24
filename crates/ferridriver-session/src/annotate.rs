@@ -8,7 +8,6 @@
 //! compositing, and verification engine with zero duplicated logic.
 
 use ferridriver_annotate::PageAnnotations as _;
-use std::sync::Arc;
 
 use ferridriver::{Browser, Page};
 use ferridriver_annotate::AnnotationStore;
@@ -202,7 +201,7 @@ pub(crate) async fn dispatch(
   })
 }
 
-async fn resolve_target_page(browser: &Browser, context: &str, target: Option<&str>) -> Outcome<Arc<Page>> {
+async fn resolve_target_page(browser: &Browser, context: &str, target: Option<&str>) -> Outcome<Page> {
   match target {
     Some(id) => page_with_target_id(browser, context, id)
       .await

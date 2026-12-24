@@ -31,14 +31,18 @@ impl BidiPage {
   ///
   /// Returns an error when the `input.performActions` command fails.
   pub async fn click_at_with(&self, x: f64, y: f64, args: &crate::backend::BackendClickArgs) -> Result<()> {
-    self.perform(input::click_with_args(x, y, args)).await
+    self
+      .perform(input::click_with_args(self.shared.pointer.at(), x, y, args))
+      .await
   }
 
   /// # Errors
   ///
   /// Returns an error when the `input.performActions` command fails.
   pub async fn hover_at_with(&self, x: f64, y: f64, args: &crate::backend::BackendHoverArgs) -> Result<()> {
-    self.perform(input::hover_with_args(x, y, *args)).await
+    self
+      .perform(input::hover_with_args(self.shared.pointer.at(), x, y, *args))
+      .await
   }
 
   /// Native tap via `input.performActions` with a `touch` pointer

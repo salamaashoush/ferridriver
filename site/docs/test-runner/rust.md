@@ -116,7 +116,7 @@ Built-in fixtures:
 
 | Parameter | Type | Scope |
 |---|---|---|
-| `page` | `&Page` / `Arc<Page>` | Test — fresh page per test |
+| `page` | `&Page` | Test — fresh page per test |
 | `context` | `&BrowserContext` / `Arc<BrowserContext>` | Test |
 | `request` | `&HttpClient` / `Arc<HttpClient>` | Test — picks up `baseURL` or a custom `base_url` fixture |
 | `test_info` | `&TestInfo` / `Arc<TestInfo>` | Test — retry index, output dir, attachments |

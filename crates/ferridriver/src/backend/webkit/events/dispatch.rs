@@ -21,7 +21,7 @@ use crate::context::DialogEvent;
 
 /// Build a [`ConsoleMessage`] from a `Console.messageAdded` payload
 /// and dispatch it through both the per-context log and the page's
-/// event emitter. Drops the event when no outer `Arc<Page>` is
+/// event emitter. Drops the event when no outer `Page` is
 /// reachable through `page_backref` — matches Playwright's
 /// `createHandle(context, arg)` guard.
 pub(super) type Routes = Arc<tokio::sync::RwLock<Vec<crate::route::RegisteredRoute>>>;
@@ -333,7 +333,7 @@ pub(super) async fn dispatch_dialog(
   opening: JavascriptDialogOpeningEvent,
   dialog_manager: &crate::dialog::DialogManager,
   dialog_log: &Arc<RwLock<Vec<DialogEvent>>>,
-  page: std::sync::Weak<crate::page::Page>,
+  page: crate::page::WeakPage,
 ) {
   let dialog_type_str = opening.r#type;
   let message = opening.message;

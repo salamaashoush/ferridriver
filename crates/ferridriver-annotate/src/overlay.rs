@@ -1,7 +1,7 @@
 //! The mounted HUD as core sees it: something to get out of the way of input and captures.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, PoisonError, RwLock, Weak};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use ferridriver::backend::AnyPage;
 use ferridriver::extension::PageOverlay;
@@ -19,7 +19,7 @@ const YIELD_REFRESH_MS: u64 = 300;
 
 pub(crate) struct HudOverlay {
   /// Weak: the page holds the overlay.
-  page: Weak<Page>,
+  page: ferridriver::page::WeakPage,
   /// `backendNodeId`s of the HUD's host elements, by frame.
   hosts: RwLock<FxHashMap<String, i64>>,
   active: AtomicBool,
@@ -29,9 +29,9 @@ pub(crate) struct HudOverlay {
 }
 
 impl HudOverlay {
-  pub(crate) fn new(page: &Arc<Page>) -> Self {
+  pub(crate) fn new(page: &Page) -> Self {
     Self {
-      page: Arc::downgrade(page),
+      page: page.downgrade(),
       hosts: RwLock::default(),
       active: AtomicBool::new(false),
       hide_depth: AtomicUsize::new(0),

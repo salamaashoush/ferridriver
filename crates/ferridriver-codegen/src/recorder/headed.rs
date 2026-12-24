@@ -32,7 +32,7 @@ impl HeadedRecorder {
     Self { options }
   }
 
-  async fn open_page(&self) -> Result<(ferridriver::Browser, Arc<Page>)> {
+  async fn open_page(&self) -> Result<(ferridriver::Browser, Page)> {
     let browser = chromium()
       .launch()
       .options(LaunchOptions {
@@ -153,7 +153,7 @@ impl HeadedRecorder {
 
 /// Wait for the page to close or the process to be asked to stop. `true`
 /// when the page closed.
-async fn wait_for_stop(page: &Arc<Page>) -> Result<bool> {
+async fn wait_for_stop(page: &Page) -> Result<bool> {
   #[cfg(unix)]
   {
     use tokio::signal::unix::{SignalKind, signal};

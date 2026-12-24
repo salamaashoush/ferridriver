@@ -26,7 +26,7 @@ pub trait PageOverlay: Send + Sync {
 
 /// What a feature does to each page of a context before anyone is told of it. Made with
 /// [`ContextRef::greet_pages`](crate::context::ContextRef::greet_pages).
-pub type PageGreeter = Arc<dyn Fn(Arc<crate::page::Page>) -> BoxFuture<'static, ()> + Send + Sync>;
+pub type PageGreeter = Arc<dyn Fn(crate::page::Page) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// Longest a page is kept back for its greeters. One that opened a dialog answers nobody until
 /// the dialog is dealt with, which takes somebody who knows of the page.
@@ -54,12 +54,12 @@ impl PageGreeters {
     }
   }
 
-  pub(crate) async fn greet(&self, context: &str, page: &Arc<crate::page::Page>) {
+  pub(crate) async fn greet(&self, context: &str, page: &crate::page::Page) {
     let greeters = self.lock().get(context).cloned().unwrap_or_default();
     if greeters.is_empty() {
       return;
     }
-    let greetings = futures::future::join_all(greeters.iter().map(|greet| tokio::spawn(greet(Arc::clone(page)))));
+    let greetings = futures::future::join_all(greeters.iter().map(|greet| tokio::spawn(greet(page.clone()))));
     if tokio::time::timeout(GREETING_LIMIT, greetings).await.is_err() {
       tracing::debug!("a new page is still being prepared; announcing it");
     }

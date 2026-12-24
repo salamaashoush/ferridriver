@@ -189,24 +189,24 @@ impl AnyPage {
     }
   }
 
-  /// Populate the weak back-reference to the outer `Arc<Page>`.
+  /// Populate the weak back-reference to the outer `Page`.
   /// Called by [`crate::page::Page::new`] / `Page::with_context`
-  /// every time a new `Arc<Page>` is constructed — callers like the
+  /// every time a new `Page` is constructed — callers like the
   /// MCP server wrap the same backend page fresh on every tool
   /// invocation, so successive calls register their wrapper without
   /// invalidating older wrappers that remain alive.
-  pub fn set_page_backref(&self, weak: std::sync::Weak<crate::page::Page>) {
+  pub fn set_page_backref(&self, weak: crate::page::WeakPage) {
     self.shared().page_backref.set(weak);
   }
 
-  /// Upgrade the page back-reference to the public wrapper `Arc<Page>`,
+  /// Upgrade the page back-reference to the public wrapper `Page`,
   /// if one is currently alive. Used by the per-page → per-context
   /// event bridge to deliver a `Page` to context-level
   /// `'pageclose'`/`'pageload'` and to resolve a `Frame` for the
   /// frame-lifecycle mirror events. Returns `None` if every wrapper has
   /// been dropped (matches Playwright's weak `createHandle` guard).
   #[must_use]
-  pub fn upgrade_page_backref(&self) -> Option<std::sync::Arc<crate::page::Page>> {
+  pub fn upgrade_page_backref(&self) -> Option<crate::page::Page> {
     self.page_backref_handle().upgrade()
   }
 
@@ -272,7 +272,7 @@ impl AnyPage {
     }
   }
 
-  /// Backend-owned frame cache shared across `Arc<crate::page::Page>`
+  /// Backend-owned frame cache shared across `crate::page::Page`
   /// wrappers. MCP tool handlers construct a fresh wrapper per call,
   /// so storing the cache on the wrapper would reset it between
   /// `navigate` and the next `run_script` — losing the subframe
@@ -854,14 +854,16 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `click_at`.
   pub async fn click_at(&self, x: f64, y: f64) -> Result<()> {
-    page_dispatch!(self, click_at(x, y))
+    let moved: Result<()> = page_dispatch!(self, click_at(x, y));
+    self.moved_to(moved, x, y)
   }
 
   /// # Errors
   ///
   /// Forwards the error of the active backend's `click_at_opts`.
   pub async fn click_at_opts(&self, x: f64, y: f64, button: &str, click_count: u32) -> Result<()> {
-    page_dispatch!(self, click_at_opts(x, y, button, click_count))
+    let moved: Result<()> = page_dispatch!(self, click_at_opts(x, y, button, click_count));
+    self.moved_to(moved, x, y)
   }
 
   /// Dispatch a click at page-level coordinates `(x, y)` with the full
@@ -874,7 +876,8 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `click_at_with`.
   pub async fn click_at_with(&self, x: f64, y: f64, args: &BackendClickArgs) -> Result<()> {
-    page_dispatch!(self, click_at_with(x, y, args))
+    let moved: Result<()> = page_dispatch!(self, click_at_with(x, y, args));
+    self.moved_to(moved, x, y)
   }
 
   /// Dispatch a hover (no press/release) at `(x, y)` with `steps`
@@ -884,7 +887,8 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `hover_at_with`.
   pub async fn hover_at_with(&self, x: f64, y: f64, args: &BackendHoverArgs) -> Result<()> {
-    page_dispatch!(self, hover_at_with(x, y, args))
+    let moved: Result<()> = page_dispatch!(self, hover_at_with(x, y, args));
+    self.moved_to(moved, x, y)
   }
 
   /// Dispatch a native tap at `(x, y)` — CDP `Input.dispatchTouchEvent`
@@ -906,6 +910,14 @@ impl AnyPage {
       Self::Cdp(page) => page.visual_viewport_offset().await,
       _ => Ok((0.0, 0.0)),
     }
+  }
+
+  /// Note where a mouse action that worked has left the pointer.
+  fn moved_to(&self, moved: Result<()>, x: f64, y: f64) -> Result<()> {
+    if moved.is_ok() {
+      self.shared().pointer.moved(x, y);
+    }
+    moved
   }
 
   pub(crate) fn keyboard(&self) -> &keyboard::KeyboardState {
@@ -938,14 +950,16 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `move_mouse`.
   pub async fn move_mouse(&self, x: f64, y: f64) -> Result<()> {
-    page_dispatch!(self, move_mouse(x, y))
+    let moved: Result<()> = page_dispatch!(self, move_mouse(x, y));
+    self.moved_to(moved, x, y)
   }
 
   /// # Errors
   ///
   /// Forwards the error of the active backend's `move_mouse_smooth`.
   pub async fn move_mouse_smooth(&self, from_x: f64, from_y: f64, to_x: f64, to_y: f64, steps: u32) -> Result<()> {
-    page_dispatch!(self, move_mouse_smooth(from_x, from_y, to_x, to_y, steps))
+    let moved: Result<()> = page_dispatch!(self, move_mouse_smooth(from_x, from_y, to_x, to_y, steps));
+    self.moved_to(moved, to_x, to_y)
   }
 
   /// Dispatch a wheel event at `(x, y)`, the pointer's position: the
@@ -962,14 +976,16 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `mouse_down`.
   pub async fn mouse_down(&self, x: f64, y: f64, button: &str, click_count: u32) -> Result<()> {
-    page_dispatch!(self, mouse_down(x, y, button, click_count))
+    let moved: Result<()> = page_dispatch!(self, mouse_down(x, y, button, click_count));
+    self.moved_to(moved, x, y)
   }
 
   /// # Errors
   ///
   /// Forwards the error of the active backend's `mouse_up`.
   pub async fn mouse_up(&self, x: f64, y: f64, button: &str, click_count: u32) -> Result<()> {
-    page_dispatch!(self, mouse_up(x, y, button, click_count))
+    let moved: Result<()> = page_dispatch!(self, mouse_up(x, y, button, click_count));
+    self.moved_to(moved, x, y)
   }
 
   /// Insert text at the focus without emitting keyboard events (only

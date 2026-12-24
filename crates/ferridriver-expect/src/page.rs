@@ -4,7 +4,6 @@
 
 use std::borrow::Borrow;
 use std::fmt::Write as _;
-use std::sync::Arc;
 use std::time::Duration;
 
 use ferridriver::Page;
@@ -72,7 +71,7 @@ impl<P: AsSubject<Page>> Expect<P> {
 /// How an audit matcher reports.
 #[derive(Clone, Copy)]
 pub(crate) struct AuditCall<'a> {
-  pub page: &'a Arc<Page>,
+  pub page: &'a Page,
   pub method: &'static str,
   pub is_not: bool,
   is_soft: bool,
@@ -114,7 +113,7 @@ impl AuditCall<'_> {
   }
 }
 
-impl<P: Borrow<Arc<Page>>> Expect<P> {
+impl<P: Borrow<Page>> Expect<P> {
   pub(crate) fn audit_call(&self, method: &'static str) -> AuditCall<'_> {
     AuditCall {
       page: self.subject.borrow(),

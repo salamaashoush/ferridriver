@@ -33,14 +33,14 @@ pub(crate) type PageWaitForEventResult = napi::bindgen_prelude::Either11<
 
 /// Lift a core [`PageEvent`] into the live-object union listeners
 /// receive. Mirrors Playwright's listener argument per event type.
-fn live_event_arg(page: &Arc<ferridriver::Page>, ev: ferridriver::events::PageEvent) -> PageWaitForEventResult {
+fn live_event_arg(page: &ferridriver::Page, ev: ferridriver::events::PageEvent) -> PageWaitForEventResult {
   use ferridriver::events::PageEvent;
   use napi::bindgen_prelude::Either11;
   match ev {
     PageEvent::Request(r) | PageEvent::RequestFinished(r) | PageEvent::RequestFailed(r) => {
-      Either11::A(crate::network::Request::from_core_with_page(r, Arc::clone(page)))
+      Either11::A(crate::network::Request::from_core_with_page(r, page.clone()))
     },
-    PageEvent::Response(r) => Either11::B(crate::network::Response::from_core_with_page(r, Arc::clone(page))),
+    PageEvent::Response(r) => Either11::B(crate::network::Response::from_core_with_page(r, page.clone())),
     PageEvent::WebSocket(ws) => Either11::C(crate::network::WebSocket::from_core(ws)),
     PageEvent::Dialog(d) | PageEvent::DialogClosed(d) => Either11::D(crate::identity::DialogObject(d)),
     PageEvent::FileChooser(fc) => Either11::E(crate::file_chooser::FileChooser::from_core(fc)),
@@ -56,7 +56,7 @@ fn live_event_arg(page: &Arc<ferridriver::Page>, ev: ferridriver::events::PageEv
     },
     PageEvent::FrameDetached { frame_id } => Either11::I(crate::identity::FrameObject(page.frame_for_id(&frame_id))),
     PageEvent::Load | PageEvent::DomContentLoaded | PageEvent::Close | PageEvent::Crash => {
-      Either11::J(crate::identity::PageObject(Arc::clone(page)))
+      Either11::J(crate::identity::PageObject(page.clone()))
     },
     PageEvent::Popup(popup) => Either11::J(crate::identity::PageObject(popup)),
     PageEvent::Worker(worker) => Either11::K(crate::identity::WorkerObject(worker)),
@@ -209,7 +209,7 @@ where
 /// `waitForRequest` / `waitForResponse`: the first thing `pick` finds that
 /// the URL matcher or the predicate takes.
 pub(super) fn wait_for_exchange<T, A>(
-  page: &Arc<ferridriver::Page>,
+  page: &ferridriver::Page,
   env: napi::Env,
   awaited: &'static str,
   url: napi::bindgen_prelude::Either3<
@@ -220,7 +220,7 @@ pub(super) fn wait_for_exchange<T, A>(
   timeout_ms: Option<f64>,
   pick: fn(ferridriver::events::PageEvent) -> Option<T>,
   url_of: fn(&T) -> &str,
-  lift: fn(T, Arc<ferridriver::Page>) -> A,
+  lift: fn(T, ferridriver::Page) -> A,
 ) -> Result<napi::bindgen_prelude::AsyncBlock<A>>
 where
   T: Clone + Send + Sync + 'static,
@@ -233,7 +233,7 @@ where
   }
   let mut events = page.events().subscribe();
   let timeout = timeout_ms.map_or_else(|| page.default_timeout(), crate::types::f64_to_u64);
-  let page = Arc::clone(page);
+  let page = page.clone();
   let wanted = match url {
     Either3::A(glob) => Wanted::Url(MatcherSpec::Glob(glob)),
     Either3::B(regex) => Wanted::Url(MatcherSpec::Regex {
@@ -254,7 +254,7 @@ where
         let page = &page;
         let asking = |event| async move {
           let Some(found) = pick(event) else { return Ok(None) };
-          let accepted = accepts(predicate, lift(found.clone(), Arc::clone(page))).await?;
+          let accepted = accepts(predicate, lift(found.clone(), page.clone())).await?;
           Ok::<_, napi::Error>(accepted.then_some(found))
         };
         events.first_accepted(awaited, timeout, asking).await
@@ -283,7 +283,7 @@ impl Page {
       .weak::<true>()
       .max_queue_size::<0>()
       .build()?;
-    let page = Arc::clone(&self.inner);
+    let page = self.inner.clone();
     let callback = move |ev: ferridriver::events::PageEvent| {
       tsfn.call(
         live_event_arg(&page, ev),
@@ -353,7 +353,7 @@ impl Page {
     }
     let timeout = timeout_ms.map_or_else(|| self.inner.default_timeout(), crate::types::f64_to_u64);
     let event_lc = event.to_ascii_lowercase();
-    let page = Arc::clone(&self.inner);
+    let page = self.inner.clone();
 
     // `dialog` / `filechooser` / `download` bypass the broadcast when
     // there is no predicate — they register a one-shot handler on the

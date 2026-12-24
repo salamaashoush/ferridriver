@@ -169,12 +169,14 @@ fn keyboard(actions: Vec<KeySourceAction>) -> Vec<SourceActions> {
   })]
 }
 
-/// The way to `(x, y)` in `steps` moves. A move that takes time gets more
+/// The way from one point to `(x, y)` in `steps` moves. A move that takes time gets more
 /// moves in between from Firefox, one a frame.
-fn approach(x: f64, y: f64, steps: u32) -> Vec<PointerSourceAction> {
+fn approach(from: (f64, f64), x: f64, y: f64, steps: u32) -> Vec<PointerSourceAction> {
   let steps = steps.max(1);
-  let part = |step: u32| f64::from(step) / f64::from(steps);
-  let before = (1..steps).map(|step| move_to(x * part(step), y * part(step)));
+  let before = (1..steps).map(|step| {
+    let part = f64::from(step) / f64::from(steps);
+    move_to(from.0 + (x - from.0) * part, from.1 + (y - from.1) * part)
+  });
   before.chain([move_to(x, y)]).collect()
 }
 
@@ -197,10 +199,15 @@ pub fn click_button(x: f64, y: f64, button: u32, count: u32) -> Vec<SourceAction
 /// A click honouring all of `BackendClickArgs`, after Playwright's
 /// `bidi/bidiInput.ts`.
 #[must_use]
-pub fn click_with_args(x: f64, y: f64, args: &crate::backend::BackendClickArgs) -> Vec<SourceActions> {
+pub fn click_with_args(
+  from: (f64, f64),
+  x: f64,
+  y: f64,
+  args: &crate::backend::BackendClickArgs,
+) -> Vec<SourceActions> {
   let button = u32::from(args.button.as_bidi());
   let delay = (args.delay_ms > 0).then(|| pause(args.delay_ms));
-  let mut actions = approach(x, y, args.steps);
+  let mut actions = approach(from, x, y, args.steps);
   for n in 1..=args.click_count {
     actions.push(press(button));
     actions.extend(delay.clone());
@@ -213,8 +220,8 @@ pub fn click_with_args(x: f64, y: f64, args: &crate::backend::BackendClickArgs) 
 /// Only the way to a point. Held modifiers live on the separate key source:
 /// an action has no field for them.
 #[must_use]
-pub fn hover_with_args(x: f64, y: f64, args: crate::backend::BackendHoverArgs) -> Vec<SourceActions> {
-  mouse(approach(x, y, args.steps))
+pub fn hover_with_args(from: (f64, f64), x: f64, y: f64, args: crate::backend::BackendHoverArgs) -> Vec<SourceActions> {
+  mouse(approach(from, x, y, args.steps))
 }
 
 /// A finger that touches a point. The browser adds the mouse events a tap
@@ -232,12 +239,7 @@ pub fn pointer_move(x: f64, y: f64) -> Vec<SourceActions> {
 /// A move from one point to another in `steps`.
 #[must_use]
 pub fn pointer_move_smooth(from_x: f64, from_y: f64, to_x: f64, to_y: f64, steps: u32) -> Vec<SourceActions> {
-  let steps = steps.max(1);
-  let step = |i: u32| {
-    let t = f64::from(i) / f64::from(steps);
-    move_to(from_x + (to_x - from_x) * t, from_y + (to_y - from_y) * t)
-  };
-  mouse((1..=steps).map(step).collect())
+  mouse(approach((from_x, from_y), to_x, to_y, steps))
 }
 
 #[must_use]

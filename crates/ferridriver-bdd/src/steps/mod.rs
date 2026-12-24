@@ -34,7 +34,7 @@ pub(crate) fn target_frame(
 ) -> Result<ferridriver::frame::Frame, crate::step::StepError> {
   let page = world.page()?;
   if let Some(active) = world.get_state::<ActiveFrame>()
-    && std::sync::Arc::ptr_eq(active.0.page_arc(), page)
+    && active.0.page() == page
     && !active.0.is_main_frame()
   {
     return Ok(active.0.clone());

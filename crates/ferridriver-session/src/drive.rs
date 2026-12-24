@@ -39,7 +39,7 @@ pub(crate) fn parse<T: serde::de::DeserializeOwned>(verb: &str, args: serde_json
   serde_json::from_value(args).map_err(|e| format!("malformed {verb} request: {e}"))
 }
 
-pub(crate) async fn page(browser: &Browser, context: &str) -> Outcome<Arc<Page>> {
+pub(crate) async fn page(browser: &Browser, context: &str) -> Outcome<Page> {
   page_for(browser, context)
     .await
     .map_err(|e| format!("opening a page for context '{context}': {e}"))
@@ -162,7 +162,7 @@ impl Selections {
 
 /// The open pages of the context `key` names, in the order they opened,
 /// and the one selected.
-pub(crate) async fn open_pages(browser: &Browser, key: &str) -> Outcome<(Vec<Arc<Page>>, Option<usize>)> {
+pub(crate) async fn open_pages(browser: &Browser, key: &str) -> Outcome<(Vec<Page>, Option<usize>)> {
   let (pages, selected) = browser
     .state()
     .write()
@@ -181,7 +181,7 @@ pub(crate) async fn open_pages(browser: &Browser, key: &str) -> Outcome<(Vec<Arc
 
 /// What a viewer is told about `pages`. The title is read from the
 /// backend page, so the read never shows in a traced run's actions.
-pub(crate) async fn entries(pages: &[Arc<Page>], selected: Option<usize>) -> Vec<PageEntry> {
+pub(crate) async fn entries(pages: &[Page], selected: Option<usize>) -> Vec<PageEntry> {
   let mut entries = Vec::with_capacity(pages.len());
   for (index, page) in pages.iter().enumerate() {
     entries.push(PageEntry {
@@ -228,7 +228,7 @@ struct PagesWatch {
   context: ferridriver::context::ContextRef,
   listeners: Vec<ferridriver::events::ListenerId>,
   changed: tokio::sync::mpsc::UnboundedReceiver<()>,
-  held: Vec<Arc<Page>>,
+  held: Vec<Page>,
 }
 
 impl PagesWatch {
@@ -271,7 +271,7 @@ impl PagesWatch {
     while self.changed.try_recv().is_ok() {}
   }
 
-  fn hold(&mut self, pages: &[Arc<Page>]) {
+  fn hold(&mut self, pages: &[Page]) {
     self.held = pages.to_vec();
   }
 }
@@ -317,13 +317,13 @@ fn frame_millis(seconds: f64) -> u64 {
 
 /// The frames of one page.
 struct Cast {
-  page: Arc<Page>,
+  page: Page,
   frames: ferridriver::page::ScreencastFrames,
   viewport: (u32, u32),
 }
 
 impl Cast {
-  async fn start(page: Arc<Page>, quality: u8, max_width: Option<u32>, max_height: Option<u32>) -> Outcome<Self> {
+  async fn start(page: Page, quality: u8, max_width: Option<u32>, max_height: Option<u32>) -> Outcome<Self> {
     let (viewport_width, viewport_height) = viewport(&page).await;
     let frames = page
       .screencast_frames(
@@ -365,8 +365,8 @@ impl Cast {
 
 /// What a screencast does about the page list it just read.
 struct Watched {
-  pages: Vec<Arc<Page>>,
-  selected: Option<Arc<Page>>,
+  pages: Vec<Page>,
+  selected: Option<Page>,
 }
 
 /// Read the page list, tell the client when it differs from the last one
@@ -444,12 +444,12 @@ async fn start_cast_or_follow(
   events: &EventSink,
   watch: &mut PagesWatch,
   told: &mut Option<Vec<PageEntry>>,
-  mut next: Arc<Page>,
+  mut next: Page,
   quality: u8,
   view: ScreencastView,
-) -> Outcome<Option<(Arc<Page>, Cast)>> {
+) -> Outcome<Option<(Page, Cast)>> {
   loop {
-    match Cast::start(Arc::clone(&next), quality, view.max_width, view.max_height).await {
+    match Cast::start(next.clone(), quality, view.max_width, view.max_height).await {
       Ok(started) => return Ok(Some((next, started))),
       Err(_) if next.is_closed() => {
         let watched = watch_pages(browser, key, events, told).await?;
@@ -492,11 +492,11 @@ pub(crate) fn screencast_resize(
 }
 
 fn spawn_settle_capture(
-  active_page: &Arc<Page>,
+  active_page: &Page,
   fallback_vp: (u32, u32),
   expected_seq: u64,
 ) -> tokio::task::JoinHandle<SettleResult> {
-  let capture_page = Arc::clone(active_page);
+  let capture_page = active_page.clone();
   tokio::spawn(async move {
     let capture = ScreenshotCapture {
       format: ImageFormat::Png,
@@ -524,7 +524,7 @@ struct ScreencastRunner<'a> {
   watch: PagesWatch,
   told: Option<Vec<PageEntry>>,
   view: ScreencastView,
-  active_page: Arc<Page>,
+  active_page: Page,
   cast: Option<Cast>,
   casting: bool,
   resize_deadline: Option<tokio::time::Instant>,
@@ -536,7 +536,7 @@ struct ScreencastRunner<'a> {
 }
 
 impl ScreencastRunner<'_> {
-  async fn restart_cast(&mut self, target: Arc<Page>) -> Outcome<bool> {
+  async fn restart_cast(&mut self, target: Page) -> Outcome<bool> {
     if let Some(old) = self.cast.take() {
       old.frames.stop().await;
     }
@@ -577,7 +577,7 @@ impl ScreencastRunner<'_> {
       self.settle_deadline = Some((tokio::time::Instant::now() + self.settle_delay, produced.seq));
     }
     if self.request.adaptive && produced.tier_changed && !self.view.paused {
-      return self.restart_cast(Arc::clone(&self.active_page)).await;
+      return self.restart_cast(self.active_page.clone()).await;
     }
     Ok(true)
   }
@@ -590,7 +590,7 @@ impl ScreencastRunner<'_> {
       return Ok(true);
     }
     if self.request.adaptive {
-      if self.pacer.recover_if_uncongested() && !self.restart_cast(Arc::clone(&self.active_page)).await? {
+      if self.pacer.recover_if_uncongested() && !self.restart_cast(self.active_page.clone()).await? {
         return Ok(false);
       }
       if self.pacer.is_congested() {
@@ -640,7 +640,7 @@ impl ScreencastRunner<'_> {
       Ok(true)
     } else if was_paused {
       self.resize_deadline = None;
-      self.restart_cast(Arc::clone(&self.active_page)).await
+      self.restart_cast(self.active_page.clone()).await
     } else {
       self.resize_deadline = Some(tokio::time::Instant::now() + RESIZE_DEBOUNCE);
       Ok(true)
@@ -662,7 +662,7 @@ impl ScreencastRunner<'_> {
     }
     cancel_settle(&mut self.settle_deadline, &mut self.settle_task);
     self.resize_deadline = None;
-    self.active_page = Arc::clone(&next);
+    self.active_page = next.clone();
     if self.view.paused {
       if let Some(old) = self.cast.take() {
         old.frames.stop().await;
@@ -691,7 +691,7 @@ impl<'a> ScreencastRunner<'a> {
       None
     } else {
       let quality = effective_quality(&request, view, pacer.quality_tier());
-      Some(Cast::start(Arc::clone(&active_page), quality, view.max_width, view.max_height).await?)
+      Some(Cast::start(active_page.clone(), quality, view.max_width, view.max_height).await?)
     };
     let watched = watch_pages(browser, &key, events, &mut told).await?;
     watch.hold(&watched.pages);
@@ -769,7 +769,7 @@ pub(crate) async fn screencast(
         runner.resize_deadline = None;
         if !runner.view.paused {
           cancel_settle(&mut runner.settle_deadline, &mut runner.settle_task);
-          if !runner.restart_cast(Arc::clone(&runner.active_page)).await? {
+          if !runner.restart_cast(runner.active_page.clone()).await? {
             break;
           }
         }

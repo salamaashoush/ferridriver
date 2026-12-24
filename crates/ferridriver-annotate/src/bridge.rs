@@ -269,7 +269,7 @@ impl AnnotateHudHandle {
 /// the HUDs of all frames in the same state.
 struct Controller {
   world: PrivateWorld,
-  page: Arc<Page>,
+  page: Page,
   hud: HudBootstrap,
   script: u64,
   overlay: Arc<HudOverlay>,
@@ -288,7 +288,7 @@ struct Controller {
 ///
 /// Returns the error of a page that takes no scripts.
 pub(crate) async fn start_hud(
-  page: &Arc<Page>,
+  page: &Page,
   mode: HudMode,
   prompt: Option<String>,
 ) -> Result<(AnnotateHudHandle, mpsc::UnboundedReceiver<HudEvent>)> {
@@ -310,7 +310,7 @@ pub(crate) async fn start_hud(
   let (event_tx, event_rx) = mpsc::unbounded_channel();
   let controller = Controller {
     world,
-    page: Arc::clone(page),
+    page: page.clone(),
     hud,
     script,
     overlay,
@@ -458,7 +458,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// The element the person picked for a pin. The HUD holds a reference to it, which stays right
 /// after they walked to a parent, scrolled, or the note composer covered the point.
-pub(crate) async fn resolve_pin(page: &Arc<Page>, pin: &RawPinEvent) -> Result<Option<PinNode>> {
+pub(crate) async fn resolve_pin(page: &Page, pin: &RawPinEvent) -> Result<Option<PinNode>> {
   let world = PrivateWorld::of(page).await?;
   let Some(node) = hold_picked(&world, pin, 0).await? else {
     return Ok(None);
@@ -473,7 +473,7 @@ pub(crate) async fn resolve_pin(page: &Arc<Page>, pin: &RawPinEvent) -> Result<O
 }
 
 /// The further elements a pin is about, in the order they were picked.
-pub(crate) async fn resolve_related(page: &Arc<Page>, pin: &RawPinEvent) -> Vec<PinNode> {
+pub(crate) async fn resolve_related(page: &Page, pin: &RawPinEvent) -> Vec<PinNode> {
   let mut nodes = Vec::new();
   let Ok(world) = PrivateWorld::of(page).await else {
     return nodes;

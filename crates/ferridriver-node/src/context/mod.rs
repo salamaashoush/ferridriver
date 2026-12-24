@@ -129,7 +129,7 @@ impl BrowserContext {
     env: napi::Env,
     page: napi::bindgen_prelude::Reference<crate::page::Page>,
   ) -> Result<napi::bindgen_prelude::AsyncBlock<crate::cdp_session::CDPSession>> {
-    let core_page = page.inner_arc();
+    let core_page = page.inner.clone();
     let inner = self.inner.clone();
     napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
       let session = inner.new_cdp_session(&core_page).await.into_napi()?;

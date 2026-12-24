@@ -85,8 +85,8 @@ pub(crate) async fn run(host: Option<String>, port: Option<u16>, actions: Vec<Ac
             ..Default::default()
           })
           .await?;
-        let pages = context.pages();
-        let page = std::sync::Arc::clone(pages.first().context("the launched browser has no page")?);
+        let page = context.pages().into_iter().next();
+        let page = page.context("the launched browser has no page")?;
         page.goto(&url).await?;
         let value = page.inner().evaluate(&expression).await?;
         let listed = context.pages().len();

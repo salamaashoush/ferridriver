@@ -7,8 +7,6 @@
 //! properties. Each method evaluates against the live storage object on
 //! the page's main frame in core.
 
-use std::sync::Arc;
-
 use ferridriver::Page;
 use ferridriver::options::WebStorageKind;
 use rquickjs::JsLifetime;
@@ -20,14 +18,14 @@ use crate::bindings::convert::{FerriResultCtxExt, serde_to_js};
 #[rquickjs::class(rename = "WebStorage")]
 pub struct WebStorageJs {
   #[qjs(skip_trace)]
-  page: Arc<Page>,
+  page: Page,
   #[qjs(skip_trace)]
   kind: WebStorageKind,
 }
 
 impl WebStorageJs {
   #[must_use]
-  pub fn new(page: Arc<Page>, kind: WebStorageKind) -> Self {
+  pub fn new(page: Page, kind: WebStorageKind) -> Self {
     Self { page, kind }
   }
 }

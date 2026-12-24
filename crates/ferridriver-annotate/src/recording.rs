@@ -160,7 +160,7 @@ impl FlowRecorder {
   ///
   /// Returns an error for a page without a context, one that somebody else records already, or one
   /// that takes no scripts.
-  pub(crate) async fn of(page: &Arc<Page>) -> Result<Arc<Self>> {
+  pub(crate) async fn of(page: &Page) -> Result<Arc<Self>> {
     // One at a time: two tabs opening together must not both start one.
     static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _starting = STARTING.lock().await;
@@ -445,7 +445,7 @@ async fn watch_actions(
             .rev()
             .find(|kept| kept.action.page == name)
             .and_then(|kept| Some(kept.after.as_ref()?.url.clone()))
-            .or_else(|| page.as_ref().map(|page| page.url()))
+            .or_else(|| page.as_ref().map(ferridriver::Page::url))
             .unwrap_or_default();
           let number = memory.keep(action, replaces_index, from);
           // The opening of a popup is added to an action already looked at.
@@ -476,12 +476,7 @@ async fn watch_actions(
 }
 
 /// Look at what an action led to. A look during which the next action came is worth nothing.
-async fn see(
-  memory: &Mutex<Memory>,
-  page: &Arc<Page>,
-  unseen: &Unseen,
-  events: &mpsc::UnboundedReceiver<RecorderEvent>,
-) {
+async fn see(memory: &Mutex<Memory>, page: &Page, unseen: &Unseen, events: &mpsc::UnboundedReceiver<RecorderEvent>) {
   let mut outcome = look(page, unseen.done_ms).await;
   let recording = lock(memory).open.is_some();
   let picture = if recording {

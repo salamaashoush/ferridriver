@@ -353,7 +353,7 @@ impl ContextRef {
 
   /// Install every registered context-level init script onto a fresh
   /// page.
-  pub(super) async fn apply_context_init_scripts(&self, page: &Arc<Page>) -> Result<()> {
+  pub(super) async fn apply_context_init_scripts(&self, page: &Page) -> Result<()> {
     let scripts: Vec<_> = {
       let registry = Arc::clone(&self.state.read().await.context_init_scripts);
       let guard = registry.read().await;
@@ -719,7 +719,7 @@ impl ContextRef {
   /// Install every registered context-level route onto a fresh page.
   /// Clones share the registry entry's `times` budget; entries whose
   /// budget is already exhausted are pruned instead of copied.
-  pub(super) async fn apply_context_routes(&self, page: &Arc<Page>) -> Result<()> {
+  pub(super) async fn apply_context_routes(&self, page: &Page) -> Result<()> {
     let routes = {
       let registry = self.state.read().await.context_routes_handle();
       let mut guard = registry.write().await;

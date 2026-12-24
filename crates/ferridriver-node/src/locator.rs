@@ -108,7 +108,7 @@ impl Locator {
   /// Playwright: `locator.page(): Page`.
   #[napi(ts_return_type = "Page")]
   pub fn page(&self) -> crate::identity::PageObject {
-    crate::identity::PageObject(std::sync::Arc::clone(self.inner.page()))
+    crate::identity::PageObject(self.inner.page().clone())
   }
 
   /// Playwright: `locator.describe(description: string): Locator`.

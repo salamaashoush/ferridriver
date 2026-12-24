@@ -13,7 +13,7 @@ use ferridriver_test::expect::expect_poll;
 
 use super::ActiveFrame;
 
-fn find_frame(page: &Arc<ferridriver::Page>, name_or_url: &str) -> Option<Frame> {
+fn find_frame(page: &ferridriver::Page, name_or_url: &str) -> Option<Frame> {
   page
     .frame(name_or_url)
     .or_else(|| page.frame(ferridriver::options::FrameSelector::by_url(name_or_url.to_string())))
@@ -24,14 +24,14 @@ async fn switch_to_frame(world: &mut BrowserWorld, name_or_url: String) {
   // Frames arrive asynchronously via FrameAttached/Navigated events — poll
   // until the iframe finishes attaching/loading rather than failing on a
   // single `sync_frames()` snapshot.
-  let page = Arc::clone(world.page()?);
+  let page = world.page()?.clone();
   let found = Arc::new(Mutex::new(None::<Frame>));
 
-  let p = Arc::clone(&page);
+  let p = page.clone();
   let target = name_or_url.clone();
   let slot = Arc::clone(&found);
   expect_poll(move || {
-    let p = Arc::clone(&p);
+    let p = p.clone();
     let target = target.clone();
     let slot = Arc::clone(&slot);
     async move {
@@ -64,10 +64,10 @@ async fn switch_to_main_frame(world: &mut BrowserWorld) {
 
 #[then("I should see {int} frame(s)")]
 async fn should_see_frame_count(world: &mut BrowserWorld, expected: i64) {
-  let page = Arc::clone(world.page()?);
+  let page = world.page()?.clone();
   let expected_count = super::non_negative(expected, "a frame count")?;
   expect_poll(|| {
-    let p = Arc::clone(&page);
+    let p = page.clone();
     async move {
       p.sync_frames().await.ok();
       p.frames().len()
@@ -80,10 +80,10 @@ async fn should_see_frame_count(world: &mut BrowserWorld, expected: i64) {
 
 #[then("the frame {string} should exist")]
 async fn frame_should_exist(world: &mut BrowserWorld, name_or_url: String) {
-  let page = Arc::clone(world.page()?);
+  let page = world.page()?.clone();
   let name = name_or_url.clone();
   expect_poll(|| {
-    let p = Arc::clone(&page);
+    let p = page.clone();
     let n = name.clone();
     async move {
       p.sync_frames().await.ok();

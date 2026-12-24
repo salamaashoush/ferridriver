@@ -341,7 +341,7 @@ async fn press(endpoint: &str, key: &str, target: Option<&str>) -> anyhow::Resul
 
 /// The id a viewer knows the page by: the CDP target id on Chromium, read
 /// from the protocol itself rather than from ferridriver.
-async fn target_id(page: &std::sync::Arc<ferridriver::Page>, cdp: bool) -> anyhow::Result<String> {
+async fn target_id(page: &ferridriver::Page, cdp: bool) -> anyhow::Result<String> {
   if !cdp {
     return Ok(page.main_frame().id().to_string());
   }

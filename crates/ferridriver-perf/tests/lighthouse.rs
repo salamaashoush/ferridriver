@@ -221,7 +221,7 @@ fn serve() -> Result<String, String> {
 /// Open a fixture page in a real Chromium and hand it to `read`.
 fn on_page<T, F>(page_name: &str, read: F) -> Result<T, String>
 where
-  F: AsyncFnOnce(&std::sync::Arc<ferridriver::Page>) -> Result<T, String>,
+  F: AsyncFnOnce(&ferridriver::Page) -> Result<T, String>,
 {
   let url = format!("{}/{page_name}", serve()?);
   tokio::runtime::Builder::new_multi_thread()

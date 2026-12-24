@@ -86,7 +86,7 @@ pub struct MountOptions {
 /// Returns a [`TestFailure`] when the mount script throws in the page:
 /// no `#root` or `#app` element, or no adapter defining `__ferriMount`.
 pub async fn mount(
-  page: &std::sync::Arc<ferridriver::Page>,
+  page: &ferridriver::Page,
   _base_url: &str,
   component: &ComponentRef,
   options: &MountOptions,
@@ -129,7 +129,7 @@ pub async fn mount(
 /// # Errors
 ///
 /// Returns a [`TestFailure`] when the unmount script cannot be evaluated.
-pub async fn unmount(page: &std::sync::Arc<ferridriver::Page>) -> Result<(), TestFailure> {
+pub async fn unmount(page: &ferridriver::Page) -> Result<(), TestFailure> {
   page
     .evaluate(
       "() => { if (window.__ferriUnmount) window.__ferriUnmount(); }",

@@ -1,12 +1,10 @@
 //! Gathers what the page quality audits look at from a live page.
 
-use std::sync::Arc;
-
 use ferridriver::error::Result;
 use ferridriver::page::Page;
 
 pub(crate) async fn check_page_quality_impl(
-  page: &Arc<Page>,
+  page: &Page,
   options: crate::PageQualityOptions,
 ) -> Result<crate::PageQualityReport> {
   let needs_robots = options.needs_robots_txt();
@@ -116,7 +114,7 @@ pub(crate) async fn check_page_quality_impl(
 /// type from the initiator and would answer differently there, while
 /// the navigation flag is set from the protocol's own signal on every
 /// backend.
-async fn main_document(page: &Arc<Page>, url: &str) -> Option<crate::MainDocument> {
+async fn main_document(page: &Page, url: &str) -> Option<crate::MainDocument> {
   let guid = page.inner().page_guid();
   if let Some(ctx) = page.context()
     && let Some(doc) = main_document_from_requests(&ctx.logged_requests().await, &guid, url, true).await
@@ -138,7 +136,7 @@ async fn main_document(page: &Arc<Page>, url: &str) -> Option<crate::MainDocumen
 /// Every failure answers `None`, meaning "no rules", because that is
 /// what a site without a `robots.txt` means and what Lighthouse's own
 /// gatherer returns when the fetch throws.
-async fn fetch_robots_txt(page: &Arc<Page>, document_url: &str) -> Option<crate::RobotsTxt> {
+async fn fetch_robots_txt(page: &Page, document_url: &str) -> Option<crate::RobotsTxt> {
   let robots_url = crate::robots_txt_url(document_url)?;
   let source = format!(
     r"

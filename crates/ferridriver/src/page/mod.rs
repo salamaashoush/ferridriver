@@ -40,9 +40,6 @@ const UNSET_TIMEOUT: u64 = u64::MAX;
 /// Playwright's floor when nothing in the chain sets a timeout.
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
-/// High-level page API, mirrors Playwright's Page interface.
-/// Always constructed behind `Arc<Page>` — locators, frames, and consumers
-/// hold Arc refs. No cloning of the Page struct itself.
 /// One `locator.highlight()` in force.
 #[derive(Debug, Clone)]
 struct HighlightEntry {
@@ -57,8 +54,39 @@ pub(crate) struct ScreenshotTurn<'a> {
   _front: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
+/// A tab, as Playwright's `Page`. A handle: a clone is the same page, and two
+/// are equal when they are.
+#[derive(Clone)]
 pub struct Page {
-  pub(crate) inner: AnyPage,
+  shared: Arc<PageShared>,
+}
+
+impl PartialEq for Page {
+  fn eq(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.shared, &other.shared)
+  }
+}
+
+impl Eq for Page {}
+
+/// A [`Page`] that does not keep it alive.
+#[derive(Clone, Default)]
+pub struct WeakPage(std::sync::Weak<PageShared>);
+
+impl WeakPage {
+  /// The page, unless every handle to it is gone.
+  #[must_use]
+  pub fn upgrade(&self) -> Option<Page> {
+    self.0.upgrade().map(|shared| Page { shared })
+  }
+
+  pub(crate) fn into_shared(self) -> std::sync::Weak<PageShared> {
+    self.0
+  }
+}
+
+pub(crate) struct PageShared {
+  inner: AnyPage,
   default_timeout: AtomicU64,
   /// Per Playwright: split from `default_timeout`. Navigation-family APIs
   /// (`goto`, `reload`, `go_back`, `go_forward`, `wait_for_url`) use this
@@ -74,7 +102,6 @@ pub struct Page {
   /// highlight survives the frame re-rendering or navigating.
   highlights: Mutex<Vec<HighlightEntry>>,
   highlight_timer: std::sync::atomic::AtomicBool,
-  mouse_position: Mutex<(f64, f64)>,
   /// Emulated viewport, tracked client-side like Playwright's
   /// `Page._viewportSize` so [`Self::viewport_size`] is a sync accessor
   /// (`page.viewportSize(): null | { width, height }` never queries the
@@ -104,7 +131,7 @@ pub struct Page {
   /// `parentFrame`, `childFrames`, `name`, `url`, `isDetached`) never
   /// await. ferridriver does the same. The actual storage lives on the
   /// backend (`AnyPage::frame_cache()`) so it outlives short-lived
-  /// `Arc<Page>` wrappers — see `Page::seed_frame_cache` for the
+  /// `Page` wrappers — see `Page::seed_frame_cache` for the
   /// idempotent listener that keeps it fresh.
   frame_cache: Arc<Mutex<FrameCache>>,
   /// Live [`crate::video::Video`] handle when this page was opened
@@ -144,21 +171,29 @@ fn aria_snapshot_params(opts: &crate::options::AriaSnapshotOptions) -> serde_jso
 
 impl Page {
   #[must_use]
-  pub fn webmcp(self: &Arc<Self>) -> crate::web_mcp::WebMcp {
+  pub fn webmcp(&self) -> crate::web_mcp::WebMcp {
     self.main_frame().webmcp()
   }
 
   /// Interactive locator picker injected by [`Page::pick_locator`].
   const PICKER_JS: &'static str = include_str!("../picker.js");
 
-  /// Construct a Page (no `BrowserContext`). Synchronous — only
-  /// spawns the frame-cache listener; the eager `Page.getFrameTree`
-  /// RTT was dropped (see `PERF_AUDIT` §M.4). The backend builds the
+  /// A page without a context. Synchronous: the backend builds the frame
   /// cache around the main frame's id, and frame events keep it fresh.
   #[must_use]
-  pub fn new(inner: AnyPage) -> Arc<Self> {
+  pub fn new(inner: AnyPage) -> Self {
+    Self::over(inner, None)
+  }
+
+  /// A page of `context`.
+  #[must_use]
+  pub fn with_context(inner: AnyPage, context: crate::context::ContextRef) -> Self {
+    Self::over(inner, Some(context))
+  }
+
+  fn over(inner: AnyPage, context_ref: Option<crate::context::ContextRef>) -> Self {
     let frame_cache = Arc::clone(inner.frame_cache());
-    let page = Arc::new(Self {
+    let shared = Arc::new(PageShared {
       inner,
       default_timeout: AtomicU64::new(UNSET_TIMEOUT),
       default_navigation_timeout: AtomicU64::new(UNSET_TIMEOUT),
@@ -166,11 +201,10 @@ impl Page {
       screenshot_queue: AsyncMutex::new(()),
       highlights: Mutex::new(Vec::new()),
       highlight_timer: std::sync::atomic::AtomicBool::new(false),
-      mouse_position: Mutex::new((0.0, 0.0)),
       viewport: Mutex::new(None),
       strict_selectors: std::sync::atomic::AtomicBool::new(false),
       locate_only_visible: std::sync::atomic::AtomicBool::new(false),
-      context_ref: None,
+      context_ref,
       close_reason: Mutex::new(None),
       frame_cache,
       video: Mutex::new(None),
@@ -183,55 +217,35 @@ impl Page {
       has_heal_hook: std::sync::atomic::AtomicBool::new(false),
       heal_events: Mutex::new(Vec::new()),
     });
+    let page = Self { shared };
     // Wire the backend's weak back-reference before the frame cache
-    // starts seeding — the file-chooser listener (spawned in
+    // starts seeding: the file-chooser listener (spawned in
     // `attach_listeners`) reads this slot per event and silently
     // drops events that arrive before the page is addressable.
-    page.inner.set_page_backref(Arc::downgrade(&page));
+    page.shared.inner.set_page_backref(page.downgrade());
     page.seed_frame_cache();
     page
   }
 
-  /// Construct a Page bound to a `BrowserContext`. Same init
-  /// contract as [`Self::new`].
+  /// A handle that does not keep the page alive.
   #[must_use]
-  pub fn with_context(inner: AnyPage, context: crate::context::ContextRef) -> Arc<Self> {
-    let frame_cache = Arc::clone(inner.frame_cache());
-    let page = Arc::new(Self {
-      inner,
-      default_timeout: AtomicU64::new(UNSET_TIMEOUT),
-      default_navigation_timeout: AtomicU64::new(UNSET_TIMEOUT),
-      snapshot_tracker: Arc::new(AsyncMutex::new(snapshot::SnapshotTracker::new())),
-      screenshot_queue: AsyncMutex::new(()),
-      highlights: Mutex::new(Vec::new()),
-      highlight_timer: std::sync::atomic::AtomicBool::new(false),
-      mouse_position: Mutex::new((0.0, 0.0)),
-      viewport: Mutex::new(None),
-      strict_selectors: std::sync::atomic::AtomicBool::new(false),
-      locate_only_visible: std::sync::atomic::AtomicBool::new(false),
-      context_ref: Some(context),
-      close_reason: Mutex::new(None),
-      frame_cache,
-      video: Mutex::new(None),
-      locator_handlers: crate::locator_handler::LocatorHandlerRegistry::default(),
-      coverage_state: AsyncMutex::new(crate::coverage::CoverageState::default()),
-      screencast_state: AsyncMutex::new(crate::screencast::ScreencastState::default()),
-      secret_filled_selectors: Mutex::new(Vec::new()),
-      auto_mask_secrets: std::sync::atomic::AtomicU8::new(0),
-      heal_hook: Mutex::new(None),
-      has_heal_hook: std::sync::atomic::AtomicBool::new(false),
-      heal_events: Mutex::new(Vec::new()),
-    });
-    page.inner.set_page_backref(Arc::downgrade(&page));
-    page.seed_frame_cache();
-    page
+  pub fn downgrade(&self) -> WeakPage {
+    WeakPage(Arc::downgrade(&self.shared))
+  }
+
+  pub(crate) fn shared(&self) -> &Arc<PageShared> {
+    &self.shared
+  }
+
+  pub(crate) fn from_shared(shared: Arc<PageShared>) -> Self {
+    Self { shared }
   }
 
   // ── Frame cache plumbing (Playwright-parity sync frame accessors) ─────
 
   /// Read from the Page's frame cache under the shared lock.
   pub(crate) fn with_frame_cache<R>(&self, f: impl FnOnce(&FrameCache) -> R) -> R {
-    match self.frame_cache.lock() {
+    match self.shared.frame_cache.lock() {
       Ok(g) => f(&g),
       Err(poisoned) => f(&poisoned.into_inner()),
     }
@@ -239,15 +253,16 @@ impl Page {
 
   /// Replace what the cache holds with the frame tree a backend reported.
   pub(crate) fn reseed_frames(&self, infos: Vec<crate::backend::FrameInfo>) {
-    if let Ok(mut cache) = self.frame_cache.lock() {
+    if let Ok(mut cache) = self.shared.frame_cache.lock() {
       cache.seed(infos);
     }
   }
 
   /// Update frame state before public event delivery. The backend latch
   /// keeps wrappers of the same page from installing duplicate observers.
-  fn seed_frame_cache(self: &Arc<Self>) {
+  fn seed_frame_cache(&self) {
     if self
+      .shared
       .inner
       .frame_listener_started()
       .swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -255,20 +270,24 @@ impl Page {
       return;
     }
     let observer = page_state_observer(
-      self.inner.kind(),
-      Arc::clone(&self.frame_cache),
-      Arc::clone(self.inner.observed()),
-      self.inner.network_idle().cloned(),
+      self.shared.inner.kind(),
+      Arc::clone(&self.shared.frame_cache),
+      Arc::clone(self.shared.inner.observed()),
+      self.shared.inner.network_idle().cloned(),
     );
     // Frame and observation state must be current before public event delivery.
-    let installed = self.inner.events().set_state_observer(Arc::new(observer));
+    let installed = self.shared.inner.events().set_state_observer(Arc::new(observer));
     debug_assert!(installed, "a backend page installs its state observer once");
-    let mut rx = self.inner.events().subscribe();
+    let mut rx = self.shared.inner.events().subscribe();
     // Trace identity captured at spawn: console / page-lifecycle events
     // mirror into the context's live trace (when one is recording).
-    let trace_composite = self.context_ref.as_ref().map(super::context::ContextRef::composite);
-    let trace_page_id = crate::trace::trace_page_id(&self.inner);
-    let trace_inner = self.inner.clone();
+    let trace_composite = self
+      .shared
+      .context_ref
+      .as_ref()
+      .map(super::context::ContextRef::composite);
+    let trace_page_id = crate::trace::trace_page_id(&self.shared.inner);
+    let trace_inner = self.shared.inner.clone();
     tokio::spawn(async move {
       while let Some(event) = rx.recv().await {
         // Cheap probe (RwLock read + map hit) — only pays when tracing.
@@ -305,8 +324,9 @@ impl Page {
   ///
   /// Returns an error if the backend's `get_frame_tree()` call fails.
   pub async fn sync_frames(&self) -> Result<()> {
-    let infos = self.inner.get_frame_tree().await?;
+    let infos = self.shared.inner.get_frame_tree().await?;
     self
+      .shared
       .frame_cache
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -317,7 +337,7 @@ impl Page {
   /// Get the `BrowserContext` this page belongs to (matches Playwright's `page.context()`).
   #[must_use]
   pub fn context(&self) -> Option<&crate::context::ContextRef> {
-    self.context_ref.as_ref()
+    self.shared.context_ref.as_ref()
   }
 
   /// The context-bound HTTP client backing Playwright's `page.request`
@@ -338,11 +358,11 @@ impl Page {
   /// Any wrapper of the popup answers, with a live wrapper of the opener,
   /// or a new one when every wrapper of it has been dropped.
   #[must_use]
-  pub fn opener(&self) -> Option<Arc<Page>> {
-    let slot = self.inner.page_backref_handle().opener()?;
+  pub fn opener(&self) -> Option<Page> {
+    let slot = self.shared.inner.page_backref_handle().opener()?;
     let opener = slot
       .upgrade()
-      .or_else(|| self.context_ref.as_ref()?.page_sharing(&slot))?;
+      .or_else(|| self.shared.context_ref.as_ref()?.page_sharing(&slot))?;
     (!opener.is_closed()).then_some(opener)
   }
 
@@ -350,6 +370,7 @@ impl Page {
   /// right after the popup's wrapper is built.
   pub(crate) fn set_opener(&self, opener: &AnyPage) {
     self
+      .shared
       .inner
       .page_backref_handle()
       .set_opener(opener.page_backref_handle());
@@ -360,7 +381,7 @@ impl Page {
   /// `None` for a page constructed without a context handle.
   #[must_use]
   pub fn clock(&self) -> Option<crate::clock::Clock> {
-    self.context_ref.as_ref().map(super::context::ContextRef::clock)
+    self.shared.context_ref.as_ref().map(super::context::ContextRef::clock)
   }
 
   /// Open a trace action span for a page-level API call when this
@@ -369,7 +390,11 @@ impl Page {
   pub(crate) fn trace_span(&self, method: &str, params: serde_json::Value) -> Option<crate::trace::ActionSpan> {
     // A context-less page can still be observed (`run --trace`); only the
     // zip recorder is keyed by composite.
-    let composite = self.context_ref.as_ref().map(super::context::ContextRef::composite);
+    let composite = self
+      .shared
+      .context_ref
+      .as_ref()
+      .map(super::context::ContextRef::composite);
     crate::trace::begin_action(
       composite.as_deref(),
       "Page",
@@ -522,7 +547,11 @@ impl Page {
   ) -> impl std::future::Future<Output = Result<T>> + 'a {
     Box::pin(async move {
       let span = if crate::trace::call_origins_wanted() {
-        let composite = self.context_ref.as_ref().map(super::context::ContextRef::composite);
+        let composite = self
+          .shared
+          .context_ref
+          .as_ref()
+          .map(super::context::ContextRef::composite);
         let span = crate::trace::begin_action(
           composite.as_deref(),
           class,
@@ -550,7 +579,7 @@ impl Page {
     if !slows_down(class, method) {
       return;
     }
-    let Some(context) = self.context_ref.as_ref() else {
+    let Some(context) = self.shared.context_ref.as_ref() else {
       return;
     };
     let slow_mo = context.state.read().await.slow_mo;
@@ -576,7 +605,7 @@ impl Page {
   }
 
   fn active_trace_recorder(&self) -> Option<std::sync::Arc<crate::trace::TraceRecorder>> {
-    let composite = self.context_ref.as_ref()?.composite();
+    let composite = self.shared.context_ref.as_ref()?.composite();
     crate::trace::recorder_for(&composite)
   }
 
@@ -606,25 +635,26 @@ impl Page {
   /// Access the underlying backend page (escape hatch).
   #[must_use]
   pub fn inner(&self) -> &AnyPage {
-    &self.inner
+    &self.shared.inner
   }
 
   /// State and overlay other crates attached to this page.
   #[must_use]
   pub fn extensions(&self) -> &crate::extension::PageExtensions {
-    self.inner.shared().extensions()
+    self.shared.inner.shared().extensions()
   }
 
   /// Set the default timeout for all operations (milliseconds).
   pub fn set_default_timeout(&self, ms: u64) {
-    self.default_timeout.store(ms, Ordering::Relaxed);
+    self.shared.default_timeout.store(ms, Ordering::Relaxed);
   }
 
   /// Get the default timeout (milliseconds).
   #[must_use]
   pub fn default_timeout(&self) -> u64 {
-    match self.default_timeout.load(Ordering::Relaxed) {
+    match self.shared.default_timeout.load(Ordering::Relaxed) {
       UNSET_TIMEOUT => self
+        .shared
         .context_ref
         .as_ref()
         .map(crate::context::ContextRef::default_timeout)
@@ -641,7 +671,7 @@ impl Page {
   /// navigation calls only. Passing `0` means "no timeout" (Playwright
   /// parity).
   pub fn set_default_navigation_timeout(&self, ms: u64) {
-    self.default_navigation_timeout.store(ms, Ordering::Relaxed);
+    self.shared.default_navigation_timeout.store(ms, Ordering::Relaxed);
   }
 
   /// Current effective navigation timeout (milliseconds). If
@@ -649,15 +679,15 @@ impl Page {
   /// same value as [`Self::default_timeout`].
   #[must_use]
   pub fn default_navigation_timeout(&self) -> u64 {
-    let page_nav = self.default_navigation_timeout.load(Ordering::Relaxed);
+    let page_nav = self.shared.default_navigation_timeout.load(Ordering::Relaxed);
     if page_nav != UNSET_TIMEOUT {
       return page_nav;
     }
-    let page_default = self.default_timeout.load(Ordering::Relaxed);
+    let page_default = self.shared.default_timeout.load(Ordering::Relaxed);
     if page_default != UNSET_TIMEOUT {
       return page_default;
     }
-    let context = self.context_ref.as_ref();
+    let context = self.shared.context_ref.as_ref();
     context
       .map(crate::context::ContextRef::default_navigation_timeout)
       .filter(|ms| *ms != 0)
@@ -675,35 +705,48 @@ impl Page {
   /// the browser). `None` when no viewport emulation is applied.
   #[must_use]
   pub fn viewport_size(&self) -> Option<(i64, i64)> {
-    *self.viewport.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    *self
+      .shared
+      .viewport
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
   }
 
   /// Seed the tracked viewport with the emulation the page was created
   /// under (see [`crate::context::ContextRef::new_page`]'s
   /// `effective_viewport`).
   pub(crate) fn set_cached_viewport(&self, viewport: Option<(i64, i64)>) {
-    *self.viewport.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = viewport;
+    *self
+      .shared
+      .viewport
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner) = viewport;
   }
 
   /// Whether selector-taking methods on this page resolve strictly.
   /// Locator APIs ignore this and are always strict.
   #[must_use]
   pub fn strict_selectors(&self) -> bool {
-    self.strict_selectors.load(std::sync::atomic::Ordering::Relaxed)
+    self.shared.strict_selectors.load(std::sync::atomic::Ordering::Relaxed)
   }
 
   pub(crate) fn locate_only_visible(&self) -> bool {
-    self.locate_only_visible.load(std::sync::atomic::Ordering::Relaxed)
+    self
+      .shared
+      .locate_only_visible
+      .load(std::sync::atomic::Ordering::Relaxed)
   }
 
   pub(crate) fn set_locate_only_visible(&self, only_visible: bool) {
     self
+      .shared
       .locate_only_visible
       .store(only_visible, std::sync::atomic::Ordering::Relaxed);
   }
 
   pub(crate) fn set_strict_selectors(&self, strict: bool) {
     self
+      .shared
       .strict_selectors
       .store(strict, std::sync::atomic::Ordering::Relaxed);
   }
@@ -718,6 +761,7 @@ impl Page {
       return;
     }
     let mut guard = self
+      .shared
       .secret_filled_selectors
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -731,6 +775,7 @@ impl Page {
   #[must_use]
   pub fn secret_filled_selectors(&self) -> Vec<String> {
     self
+      .shared
       .secret_filled_selectors
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -741,6 +786,7 @@ impl Page {
   /// cross-document navigation).
   pub fn clear_secret_filled_selectors(&self) {
     self
+      .shared
       .secret_filled_selectors
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -751,6 +797,7 @@ impl Page {
   /// secret-filled selectors during `page.screenshot(...)`.
   pub fn set_auto_mask_secrets(&self, enabled: bool) {
     self
+      .shared
       .auto_mask_secrets
       .store(if enabled { 1 } else { 2 }, Ordering::Relaxed);
   }
@@ -760,10 +807,11 @@ impl Page {
   /// on the context, or after any secret/TOTP fill unless explicitly disabled).
   #[must_use]
   pub fn auto_mask_secrets(&self) -> bool {
-    match self.auto_mask_secrets.load(Ordering::Relaxed) {
+    match self.shared.auto_mask_secrets.load(Ordering::Relaxed) {
       1 => true,
       2 => false,
       _ => !self
+        .shared
         .secret_filled_selectors
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -792,14 +840,18 @@ impl Page {
   /// Attach or clear a runtime [`crate::heal::HealHook`] on this page.
   pub fn set_heal_hook(&self, hook: Option<Arc<dyn crate::heal::HealHook>>) {
     let has_hook = hook.is_some();
-    *self.heal_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
-    self.has_heal_hook.store(has_hook, Ordering::Release);
+    *self
+      .shared
+      .heal_hook
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    self.shared.has_heal_hook.store(has_hook, Ordering::Release);
   }
 
   /// Lock-free check for whether a runtime [`crate::heal::HealHook`] is active.
   #[must_use]
   pub fn has_heal_hook(&self) -> bool {
-    self.has_heal_hook.load(Ordering::Acquire)
+    self.shared.has_heal_hook.load(Ordering::Acquire)
   }
 
   /// Retrieve the active runtime [`crate::heal::HealHook`], if any.
@@ -809,6 +861,7 @@ impl Page {
       return None;
     }
     self
+      .shared
       .heal_hook
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -820,6 +873,7 @@ impl Page {
   pub(crate) fn record_heal_event(&self, event: crate::heal::HealEvent) {
     const MAX_HEAL_EVENTS: usize = 256;
     let mut guard = self
+      .shared
       .heal_events
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -834,6 +888,7 @@ impl Page {
   #[must_use]
   pub fn heal_events(&self) -> Vec<crate::heal::HealEvent> {
     self
+      .shared
       .heal_events
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -843,6 +898,7 @@ impl Page {
   /// Clear recorded [`crate::heal::HealEvent`]s on this page.
   pub fn clear_heal_events(&self) {
     self
+      .shared
       .heal_events
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -851,7 +907,7 @@ impl Page {
 
   /// Retrieve the owning context's [`crate::action_gate::ActionGate`], if any.
   pub async fn action_gate(&self) -> Option<Arc<dyn crate::action_gate::ActionGate>> {
-    match self.context_ref.as_ref() {
+    match self.shared.context_ref.as_ref() {
       Some(ctx) => ctx.action_gate().await,
       None => None,
     }
@@ -859,7 +915,7 @@ impl Page {
 
   /// Retrieve the owning context's [`crate::navigation_policy::NavigationPolicy`], if any.
   pub async fn navigation_policy(&self) -> Option<crate::navigation_policy::NavigationPolicy> {
-    match self.context_ref.as_ref() {
+    match self.shared.context_ref.as_ref() {
       Some(ctx) => ctx.navigation_policy().await,
       None => None,
     }
@@ -899,22 +955,22 @@ impl Page {
       // Poisoned mutex is recoverable here — the stored reason is just
       // metadata for downstream `TargetClosed` errors, not a correctness-
       // critical invariant.
-      if let Ok(mut guard) = self.close_reason.lock() {
+      if let Ok(mut guard) = self.shared.close_reason.lock() {
         *guard = Some(reason);
       }
     }
     let asks_first = opts.run_before_unload == Some(true);
-    self.inner.close_page(opts).await?;
+    self.shared.inner.close_page(opts).await?;
     // A page that asks its user first may stay open. If it goes, the browser
     // says so, as when the page closes itself.
     if asks_first && !self.is_closed() {
       return Ok(());
     }
     // The backend has announced it; whoever listens hears before we return.
-    self.inner.events().flush().await;
+    self.shared.inner.events().flush().await;
 
     // Remove closed page from context's page list so context.pages() stays accurate.
-    if let Some(ctx) = &self.context_ref {
+    if let Some(ctx) = &self.shared.context_ref {
       let close_context = {
         let mut state = ctx.state.write().await;
         let context_pages = state.context_pages.clone();
@@ -941,13 +997,13 @@ impl Page {
   /// `TargetClosed` errors emitted after close.
   #[must_use]
   pub fn close_reason(&self) -> Option<String> {
-    self.close_reason.lock().ok().and_then(|g| g.clone())
+    self.shared.close_reason.lock().ok().and_then(|g| g.clone())
   }
 
   /// Check if this page has been closed.
   #[must_use]
   pub fn is_closed(&self) -> bool {
-    self.inner.is_closed()
+    self.shared.inner.is_closed()
   }
 
   /// Video handle for this page when recording is enabled on the
@@ -960,7 +1016,7 @@ impl Page {
   /// yields a handle.
   #[must_use]
   pub fn video(&self) -> Option<Arc<crate::video::Video>> {
-    self.video.lock().ok().and_then(|g| g.clone())
+    self.shared.video.lock().ok().and_then(|g| g.clone())
   }
 
   /// Attach a [`crate::video::Video`] handle. Called by
@@ -969,7 +1025,7 @@ impl Page {
   /// mutex poisoning (non-correctness-critical; the handle simply
   /// won't be exposed).
   pub(crate) fn attach_video(&self, video: Arc<crate::video::Video>) {
-    if let Ok(mut guard) = self.video.lock() {
+    if let Ok(mut guard) = self.shared.video.lock() {
       *guard = Some(video);
     }
   }
@@ -999,12 +1055,12 @@ impl Page {
   /// Playwright 1.64 `page.screencast` controller for video recording, live
   /// frame streaming, action decorations, and page overlays.
   #[must_use]
-  pub fn screencast(self: &Arc<Self>) -> crate::screencast::Screencast {
-    crate::screencast::Screencast::new(Arc::clone(self))
+  pub fn screencast(&self) -> crate::screencast::Screencast {
+    crate::screencast::Screencast::new(self.clone())
   }
 
   pub(crate) fn screencast_state(&self) -> &AsyncMutex<crate::screencast::ScreencastState> {
-    &self.screencast_state
+    &self.shared.screencast_state
   }
 
   /// Start streaming screencast frames. Returns a channel of
@@ -1023,7 +1079,12 @@ impl Page {
     max_height: u32,
   ) -> Result<tokio::sync::mpsc::UnboundedReceiver<(Vec<u8>, f64)>> {
     let params = crate::backend::screencast::ScreencastParams::new(quality, max_width, max_height);
-    let mut frames = self.inner.screencast_hub()?.start_user(&self.inner, params).await?;
+    let mut frames = self
+      .shared
+      .inner
+      .screencast_hub()?
+      .start_user(&self.shared.inner, params)
+      .await?;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
       while let Some(frame) = frames.recv().await {
@@ -1041,7 +1102,7 @@ impl Page {
   ///
   /// Returns an error if the backend has no screencast.
   pub async fn stop_screencast(&self) -> Result<()> {
-    self.inner.screencast_hub()?.stop_user(&self.inner).await;
+    self.shared.inner.screencast_hub()?.stop_user(&self.shared.inner).await;
     Ok(())
   }
 
@@ -1059,7 +1120,7 @@ impl Page {
   /// Returns an error if the backend cannot screencast.
   pub async fn screencast_frames(&self, quality: u8, max_width: u32, max_height: u32) -> Result<ScreencastFrames> {
     let params = crate::backend::screencast::ScreencastParams::new(quality, max_width, max_height);
-    let (subscription, frames) = self.inner.subscribe_screencast(params).await?;
+    let (subscription, frames) = self.shared.inner.subscribe_screencast(params).await?;
     Ok(ScreencastFrames {
       subscription: Some(subscription),
       frames,

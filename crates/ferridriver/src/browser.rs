@@ -791,7 +791,7 @@ impl Browser {
   pub async fn reset_default_context(
     &self,
     options: crate::options::BrowserContextOptions,
-  ) -> crate::error::Result<(ContextRef, Arc<crate::Page>)> {
+  ) -> crate::error::Result<(ContextRef, crate::Page)> {
     let previous = self.default_context();
     Box::pin(crate::state::BrowserState::ensure_instance_shared(
       &self.inner.state,
@@ -1042,7 +1042,7 @@ impl Browser {
   ///
   /// Returns an error if page creation fails.
   #[track_caller]
-  pub fn new_page(&self) -> crate::action::Action<'static, crate::options::NewPageOptions, Arc<Page>> {
+  pub fn new_page(&self) -> crate::action::Action<'static, crate::options::NewPageOptions, Page> {
     let context = self.default_context();
     crate::action::Action::new(move |options| Box::pin(async move { context.new_page().options(options).await }))
   }
@@ -1056,7 +1056,7 @@ impl Browser {
   /// # Errors
   ///
   /// Returns an error if the context or its page cannot be created.
-  pub async fn new_page_in_own_context(&self, options: crate::options::BrowserContextOptions) -> Result<Arc<Page>> {
+  pub async fn new_page_in_own_context(&self, options: crate::options::BrowserContextOptions) -> Result<Page> {
     let context = self.new_context().options(options).await?;
     let page = match context.new_page().await {
       Ok(page) => page,
@@ -1079,7 +1079,7 @@ impl Browser {
   /// # Errors
   ///
   /// Returns an error if page creation or navigation fails.
-  pub async fn new_page_with_url(&self, url: &str) -> Result<Arc<Page>> {
+  pub async fn new_page_with_url(&self, url: &str) -> Result<Page> {
     let page = self.new_page().await?;
     if let Err(error) = page.goto_impl(url, None).await {
       if let Err(cleanup) = page.close().await {
@@ -1099,7 +1099,7 @@ impl Browser {
   ///
   /// Returns an error if page creation or retrieval fails.
   ///
-  pub async fn page(&self) -> Result<Arc<Page>> {
+  pub async fn page(&self) -> Result<Page> {
     let ctx = self.default_context();
     let mut pages = ctx.discover_pages().await.unwrap_or_default();
     if pages.is_empty() {

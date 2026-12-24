@@ -10,7 +10,7 @@
 //! intermediate representation directly to user-facing API (Rule 3) —
 //! `ConsoleMessage` instead carries a live `Vec<JSHandle>` for `args()`,
 //! a `{url, line, column}` `ConsoleMessageLocation`, the owning
-//! `Arc<Page>` (weak), and a timestamp.
+//! `Page` (weak), and a timestamp.
 //!
 //! Usage:
 //!
@@ -121,7 +121,7 @@ impl ConsoleMessage {
   /// `page.on("console", cb)` / `page.waitForEvent("console")`.
   #[must_use]
   pub fn new(
-    page: &Arc<Page>,
+    page: &Page,
     type_str: impl Into<String>,
     text: Option<String>,
     args: Vec<JSHandle>,
@@ -135,7 +135,7 @@ impl ConsoleMessage {
   /// `Runtime.consoleAPICalled` `stackTrace.callFrames`).
   #[must_use]
   pub fn new_with_stack_trace(
-    page: &Arc<Page>,
+    page: &Page,
     type_str: impl Into<String>,
     text: Option<String>,
     args: Vec<JSHandle>,
@@ -152,7 +152,7 @@ impl ConsoleMessage {
         location,
         stack_trace,
         timestamp,
-        page: crate::backend::ErasedWeakPage::from_arc(page),
+        page: crate::backend::ErasedWeakPage::from_page(page),
         worker: None,
         previews: Vec::new(),
       }),
@@ -160,10 +160,10 @@ impl ConsoleMessage {
   }
 
   /// The message for `call`, made in `page` or in one of its workers.
-  pub(crate) fn on_page(page: &Arc<Page>, worker: Option<crate::worker::Worker>, call: ConsoleCall) -> Self {
+  pub(crate) fn on_page(page: &Page, worker: Option<crate::worker::Worker>, call: ConsoleCall) -> Self {
     let handle = |backing, is_node| match &worker {
       Some(worker) => JSHandle::from_worker_backing(worker.clone(), backing),
-      None => JSHandle::from_backing(Arc::clone(page), backing, is_node),
+      None => JSHandle::from_backing(page.clone(), backing, is_node),
     };
     let (args, previews) = call
       .args
@@ -178,7 +178,7 @@ impl ConsoleMessage {
       call.timestamp,
       call.stack_trace,
     );
-    message.page = crate::backend::ErasedWeakPage::from_arc(page);
+    message.page = crate::backend::ErasedWeakPage::from_page(page);
     message.previews = previews;
     message.worker = worker;
     Self {
@@ -329,7 +329,7 @@ impl ConsoleMessage {
   /// Owning page (weak). Returns `None` if the page has been dropped.
   /// Playwright: `ConsoleMessage.page(): Page | null`.
   #[must_use]
-  pub fn page(&self) -> Option<Arc<Page>> {
+  pub fn page(&self) -> Option<Page> {
     self.inner.page.upgrade()
   }
 

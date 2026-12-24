@@ -540,7 +540,7 @@ enum FixturePassMode {
 enum ParamBinding {
   /// `ctx: TestContext` — dynamic fixture access.
   Context,
-  /// `page: Arc<Page>` or `page: &Page` — resolves the fixture by name.
+  /// `page: Page` or `page: &Page` — resolves the fixture by name.
   Fixture {
     /// The type the fixture's value has.
     inner: Box<Type>,
@@ -802,21 +802,10 @@ fn fixture_binding_stmts(params: &[BoundParam]) -> (Vec<proc_macro2::TokenStream
       } => {
         names.push(name.clone());
         let arc_ident = format_ident!("__ferri_arc_{}", idx);
-        // `ferridriver::Page` exposes its primary navigation/locator methods with
-        // `self: &Arc<Self>` receivers; binding `&Arc<Page>` lets `page: &Page`
-        // call `page.goto(...)` / `page.locator(...)`, pass to `&Page` helpers via
-        // deref coercion, AND work in `expect(page)` / `expect(&page)`.
-        if builtin_fixture_name_for_type(inner) == Some("page") {
-          stmts.push(quote! {
-            let #arc_ident: ::std::sync::Arc<#inner> = __ferri_ctx.get::<#inner>(#name).await?;
-            let #pat: &::std::sync::Arc<#inner> = &#arc_ident;
-          });
-        } else {
-          stmts.push(quote! {
-            let #arc_ident: ::std::sync::Arc<#inner> = __ferri_ctx.get::<#inner>(#name).await?;
-            let #pat: &#declared = ::std::ops::Deref::deref(&#arc_ident);
-          });
-        }
+        stmts.push(quote! {
+          let #arc_ident: ::std::sync::Arc<#inner> = __ferri_ctx.get::<#inner>(#name).await?;
+          let #pat: &#declared = ::std::ops::Deref::deref(&#arc_ident);
+        });
       },
       ParamBinding::Data => {},
     }
@@ -849,7 +838,7 @@ fn body_eval_tokens(output: &syn::ReturnType, block: &syn::Block) -> proc_macro2
 ///
 /// - `ctx: TestContext` — dynamic access to any fixture (`ctx.page()`,
 ///   `ctx.get::<T>("name")`).
-/// - `page: &Page` / `page: Arc<Page>`, `context: &BrowserContext`,
+/// - `page: &Page` / `page: Page`, `context: &BrowserContext`,
 ///   `browser: &Browser`, `request: &HttpClient`, `test_info: &TestInfo` —
 ///   built-in fixtures, resolved by parameter name (or `#[from("name")]`).
 /// - `seeded_users: &[User]` / `&Vec<User>` / `Arc<Vec<User>>` — a custom

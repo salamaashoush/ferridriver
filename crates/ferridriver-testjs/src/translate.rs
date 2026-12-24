@@ -455,8 +455,9 @@ async fn build_world_data(
       "page" => {
         world.page = Some(
           pool
-            .get("page")
+            .get::<ferridriver::Page>("page")
             .await
+            .map(Arc::unwrap_or_clone)
             .map_err(|e| TestFailure::wrap("fixture 'page' failed", &e))?,
         );
       },

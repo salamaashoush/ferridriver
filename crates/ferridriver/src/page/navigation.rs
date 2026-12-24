@@ -1,7 +1,5 @@
 //! Page navigation (`goto`, `reload`, history, `content`, `set_content`).
 
-use std::sync::Arc;
-
 use crate::actions;
 use crate::error::Result;
 use crate::options::GotoOptions;
@@ -23,11 +21,8 @@ impl Page {
   ///
   /// Returns an error if the navigation fails or the wait condition times out.
   #[track_caller]
-  pub fn goto(
-    self: &Arc<Self>,
-    url: &str,
-  ) -> crate::action::Action<'static, GotoOptions, Option<crate::network::Response>> {
-    let page = Arc::clone(self);
+  pub fn goto(&self, url: &str) -> crate::action::Action<'static, GotoOptions, Option<crate::network::Response>> {
+    let page = self.clone();
     let url = url.to_string();
     crate::action::Action::new(move |opts| Box::pin(async move { page.goto_impl(&url, Some(opts)).await }))
   }
@@ -35,7 +30,7 @@ impl Page {
   /// Implementation of [`Self::goto`].
   #[tracing::instrument(skip(self, opts), fields(url))]
   pub(crate) async fn goto_impl(
-    self: &Arc<Self>,
+    &self,
     url: &str,
     opts: Option<GotoOptions>,
   ) -> Result<Option<crate::network::Response>> {
@@ -63,7 +58,7 @@ impl Page {
     // Chromium's context-scoped HTTP auth cache, which has no CDP clear API.
     // Taint the context so `contextReuse` disposes instead of recycling it.
     if (!parsed_url.username().is_empty() || parsed_url.password().is_some())
-      && let Some(ctx) = self.context_ref.as_ref()
+      && let Some(ctx) = self.shared.context_ref.as_ref()
     {
       let state = ctx.state.read().await;
       state
@@ -81,7 +76,7 @@ impl Page {
     let result = crate::operation_budget::scoped(
       timeout,
       || format!("navigating to {resolved}"),
-      self.inner.goto(&resolved, lifecycle, timeout, referer),
+      self.shared.inner.goto(&resolved, lifecycle, timeout, referer),
     )
     .await;
     if let Some(span) = trace_span {
@@ -127,7 +122,7 @@ impl Page {
     result: Result<Option<crate::network::Response>>,
   ) -> Result<Option<crate::network::Response>> {
     let response = result?;
-    let needs_lightpanda_frame_sync = self.inner.is_lightpanda()
+    let needs_lightpanda_frame_sync = self.shared.inner.is_lightpanda()
       && self.with_frame_cache(|c| {
         c.live_ids().any(|id| {
           c.record(&id)
@@ -135,7 +130,7 @@ impl Page {
         })
       });
     if matches!(
-      self.inner.kind(),
+      self.shared.inner.kind(),
       crate::backend::BackendKind::Bidi | crate::backend::BackendKind::WebKit | crate::backend::BackendKind::WebDriver
     ) || needs_lightpanda_frame_sync
     {
@@ -155,7 +150,7 @@ impl Page {
   /// [`crate::options::construct_url_with_base`] for the resolution
   /// rules.
   pub(crate) async fn resolve_with_base_url(&self, url: &str) -> String {
-    let Some(ctx) = self.context_ref.as_ref() else {
+    let Some(ctx) = self.shared.context_ref.as_ref() else {
       return url.to_string();
     };
     let state = ctx.state.read().await;
@@ -184,7 +179,12 @@ impl Page {
     let trace_span = crate::trace::open_action(self.snapshot_before(trace_span).await).await;
     let result = self
       .finish_navigation(
-        crate::operation_budget::scoped(timeout, || "going back".into(), self.inner.go_back(lifecycle, timeout)).await,
+        crate::operation_budget::scoped(
+          timeout,
+          || "going back".into(),
+          self.shared.inner.go_back(lifecycle, timeout),
+        )
+        .await,
       )
       .await;
     if result.is_ok() {
@@ -219,7 +219,7 @@ impl Page {
         crate::operation_budget::scoped(
           timeout,
           || "going forward".into(),
-          self.inner.go_forward(lifecycle, timeout),
+          self.shared.inner.go_forward(lifecycle, timeout),
         )
         .await,
       )
@@ -252,8 +252,12 @@ impl Page {
     let trace_span = self.trace_span("reload", serde_json::json!({}));
     let trace_span = crate::trace::open_action(self.snapshot_before(trace_span).await).await;
     let pre_nav = self.observed_lens();
-    let result =
-      crate::operation_budget::scoped(timeout, || "reloading".into(), self.inner.reload(lifecycle, timeout)).await;
+    let result = crate::operation_budget::scoped(
+      timeout,
+      || "reloading".into(),
+      self.shared.inner.reload(lifecycle, timeout),
+    )
+    .await;
     let navigation_succeeded = result.is_ok();
     let result = self.finish_navigation(result).await;
     if let Some(span) = trace_span {
@@ -273,14 +277,14 @@ impl Page {
   /// Snapshot the observed console/error buffer lengths for the
   /// navigation-window raise on the API nav path.
   fn observed_lens(&self) -> (usize, usize) {
-    match self.inner.observed().lock() {
+    match self.shared.inner.observed().lock() {
       Ok(o) => o.lens(),
       Err(poisoned) => poisoned.into_inner().lens(),
     }
   }
 
   fn raise_observed_nav_marks(&self, pre_nav: (usize, usize)) {
-    match self.inner.observed().lock() {
+    match self.shared.inner.observed().lock() {
       Ok(mut o) => o.raise_nav_marks(pre_nav),
       Err(poisoned) => poisoned.into_inner().raise_nav_marks(pre_nav),
     }
@@ -320,7 +324,12 @@ impl Page {
   pub async fn title(&self) -> Result<String> {
     self
       .traced("title", serde_json::json!({}), async {
-        self.inner.title().await.map(std::option::Option::unwrap_or_default)
+        self
+          .shared
+          .inner
+          .title()
+          .await
+          .map(std::option::Option::unwrap_or_default)
       })
       .await
   }
@@ -334,7 +343,7 @@ impl Page {
   ///
   /// Returns an error if the content cannot be retrieved.
   #[track_caller]
-  pub fn content(self: &Arc<Self>) -> crate::action::Action<'_, crate::options::ContentOptions, String> {
+  pub fn content(&self) -> crate::action::Action<'_, crate::options::ContentOptions, String> {
     let page = self;
     crate::action::Action::new(move |opts: crate::options::ContentOptions| {
       Box::pin(async move {
@@ -355,11 +364,8 @@ impl Page {
   /// Returns an error if the content cannot be set or the document does
   /// not reach `waitUntil` in time.
   #[track_caller]
-  pub fn set_content(
-    self: &Arc<Self>,
-    html: &str,
-  ) -> crate::action::Action<'static, crate::options::SetContentOptions, ()> {
-    let page = Arc::clone(self);
+  pub fn set_content(&self, html: &str) -> crate::action::Action<'static, crate::options::SetContentOptions, ()> {
+    let page = self.clone();
     let html = html.to_string();
     crate::action::Action::new(move |opts| {
       Box::pin(async move {
@@ -380,7 +386,7 @@ impl Page {
   ///
   /// Returns an error if the markdown extraction fails.
   pub async fn markdown(&self) -> Result<String> {
-    actions::extract_markdown(&self.inner).await
+    actions::extract_markdown(&self.shared.inner).await
   }
 
   /// Get the text content of an element matching the selector.
@@ -390,7 +396,7 @@ impl Page {
   /// Returns an error if the element is not found.
   #[track_caller]
   pub fn text_content(
-    self: &Arc<Self>,
+    &self,
     selector: &str,
   ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, Option<String>> {
     self.main_frame().text_content(selector)
@@ -403,7 +409,7 @@ impl Page {
   /// Returns an error if the element is not found.
   #[track_caller]
   pub fn inner_text(
-    self: &Arc<Self>,
+    &self,
     selector: &str,
   ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, String> {
     self.main_frame().inner_text(selector)
@@ -416,7 +422,7 @@ impl Page {
   /// Returns an error if the element is not found.
   #[track_caller]
   pub fn inner_html(
-    self: &Arc<Self>,
+    &self,
     selector: &str,
   ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, String> {
     self.main_frame().inner_html(selector)
@@ -429,7 +435,7 @@ impl Page {
   /// Returns an error if the element is not found.
   #[track_caller]
   pub fn get_attribute(
-    self: &Arc<Self>,
+    &self,
     selector: &str,
     name: &str,
   ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, Option<String>> {
@@ -443,7 +449,7 @@ impl Page {
   /// Returns an error if the element is not found.
   #[track_caller]
   pub fn input_value(
-    self: &Arc<Self>,
+    &self,
     selector: &str,
   ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, String> {
     self.main_frame().input_value(selector)

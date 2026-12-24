@@ -7,7 +7,7 @@
 //! assertion steps to read; subsequent `I accept/dismiss/type` steps
 //! swap the active responder rather than stacking duplicate listeners.
 
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 use crate::step::StepError;
 use crate::world::BrowserWorld;
@@ -36,7 +36,7 @@ enum DialogAction {
 struct DialogState {
   entries: Arc<Mutex<Vec<DialogRecord>>>,
   action: Arc<Mutex<DialogAction>>,
-  installed_pages: Vec<Weak<Page>>,
+  installed_pages: Vec<ferridriver::page::WeakPage>,
 }
 
 impl DialogState {
@@ -65,22 +65,22 @@ impl DialogState {
       .len()
   }
 
-  fn is_installed_on(&self, page: &Arc<Page>) -> bool {
+  fn is_installed_on(&self, page: &Page) -> bool {
     self
       .installed_pages
       .iter()
-      .any(|weak| weak.upgrade().is_some_and(|p| Arc::ptr_eq(&p, page)))
+      .any(|weak| weak.upgrade().is_some_and(|installed| installed == *page))
   }
 }
 
 /// Update the active dialog response policy and register the page's `"dialog"`
 /// listener at most once per page in this `BrowserWorld`.
 fn set_dialog_action(world: &mut BrowserWorld, action: DialogAction) -> Result<(), StepError> {
-  let page = Arc::clone(world.page()?);
+  let page = world.page()?.clone();
 
   if let Some(state) = world.get_state_mut::<DialogState>() {
     *state.action.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = action;
-    state.installed_pages.retain(|weak| weak.strong_count() > 0);
+    state.installed_pages.retain(|weak| weak.upgrade().is_some());
   } else {
     world.set_state(DialogState::new(action));
   }
@@ -93,7 +93,7 @@ fn set_dialog_action(world: &mut BrowserWorld, action: DialogAction) -> Result<(
     return Ok(());
   }
 
-  state.installed_pages.push(Arc::downgrade(&page));
+  state.installed_pages.push(page.downgrade());
   let entries = Arc::clone(&state.entries);
   let action_slot = Arc::clone(&state.action);
 

@@ -1044,7 +1044,7 @@ impl Worker {
       &run,
       &after,
       &mut teardown_stuck,
-      page_for_artifacts.as_deref(),
+      page_for_artifacts.as_ref(),
       video_handle,
       &ended,
     ))
@@ -1315,7 +1315,7 @@ impl Worker {
     {
       Err(ferridriver::pause::Timedout) => return VideoStart::TimedOut,
       Ok(Err(e)) => return VideoStart::PageFailed(e),
-      Ok(Ok(page)) => page,
+      Ok(Ok(page)) => Arc::unwrap_or_clone(page),
     };
     let test_info = &run.test_info;
     let _ = std::fs::create_dir_all(&test_info.output_dir);
@@ -1844,15 +1844,12 @@ impl AttemptRun {
 /// Find the page to capture failure artifacts from: the video page if opened,
 /// else the cached `page` fixture, else the first page discovered on the
 /// active context.
-async fn resolve_artifact_page(
-  existing: Option<Arc<ferridriver::Page>>,
-  run: &AttemptRun,
-) -> Option<Arc<ferridriver::Page>> {
+async fn resolve_artifact_page(existing: Option<ferridriver::Page>, run: &AttemptRun) -> Option<ferridriver::Page> {
   if existing.is_some() {
     return existing;
   }
   if let Some(page) = run.test_pool.try_get_cached::<ferridriver::Page>("page") {
-    return Some(page);
+    return Some(Arc::unwrap_or_clone(page));
   }
   run
     .resources
@@ -1916,7 +1913,7 @@ struct AttemptSetup {
   budget_started: Instant,
   before_each_err: Option<TestFailure>,
   timed_out_while: Option<&'static str>,
-  page_for_artifacts: Option<Arc<ferridriver::Page>>,
+  page_for_artifacts: Option<ferridriver::Page>,
   video_handle: Option<VideoHandle>,
   /// Reports the attempt's browser calls as `pw:api` steps until dropped.
   api_steps: ferridriver::trace::OwnerObserverGuard,
@@ -1975,7 +1972,7 @@ enum VideoStart {
   PageFailed(ferridriver::FerriError),
   /// The page is open; the recording when it could be started.
   Started {
-    page: Arc<ferridriver::Page>,
+    page: ferridriver::Page,
     handle: Option<VideoHandle>,
   },
 }

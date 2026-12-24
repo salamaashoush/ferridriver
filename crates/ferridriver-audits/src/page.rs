@@ -1,7 +1,6 @@
 //! What this crate adds to a live [`Page`].
 
 use std::future::Future;
-use std::sync::Arc;
 
 use ferridriver::action::Action;
 use ferridriver::error::Result;
@@ -30,7 +29,7 @@ pub trait PageAudits {
   /// navigation/protocol/I/O error if tracing, coverage, or trace analysis
   /// fails.
   #[track_caller]
-  fn analyze_performance(self: &Arc<Self>) -> Action<'_, PerformanceOptions, PerformanceReport>;
+  fn analyze_performance(&self) -> Action<'_, PerformanceOptions, PerformanceReport>;
 
   /// Run a unified Lighthouse-style audit across Performance, Accessibility,
   /// Best Practices, SEO, and Security headers.
@@ -51,7 +50,7 @@ pub trait PageAudits {
   /// page-quality gathering, or accessibility auditing (when it is the only
   /// selected category or fails for a non-missing-axe reason) fails.
   #[track_caller]
-  fn audit(self: &Arc<Self>) -> Action<'_, AuditOptions, UnifiedAuditReport>;
+  fn audit(&self) -> Action<'_, AuditOptions, UnifiedAuditReport>;
 
   /// Capture a V8 heap snapshot of this page, analysed.
   ///
@@ -68,7 +67,7 @@ pub trait PageAudits {
   /// Returns [`ferridriver::error::FerriError::Unsupported`] on the `WebKit`
   /// and `BiDi` backends: the format is V8's, and neither engine writes
   /// anything a reader of it could open.
-  fn take_heap_snapshot(self: &Arc<Self>) -> impl Future<Output = Result<HeapSnapshot>> + Send;
+  fn take_heap_snapshot(&self) -> impl Future<Output = Result<HeapSnapshot>> + Send;
 
   /// Audit the page against the Lighthouse SEO, Best Practices, and Security
   /// header checks over a live DOM snapshot plus observed network & console
@@ -103,27 +102,27 @@ pub trait PageAudits {
   /// `.exclude(["robots-txt"])`, `.categories([AuditCategory::Seo])`,
   /// `.include_not_applicable(false)`.
   #[track_caller]
-  fn check_page_quality(self: &Arc<Self>) -> Action<'_, PageQualityOptions, PageQualityReport>;
+  fn check_page_quality(&self) -> Action<'_, PageQualityOptions, PageQualityReport>;
 }
 
 impl PageAudits for Page {
   #[track_caller]
-  fn analyze_performance(self: &Arc<Self>) -> Action<'_, PerformanceOptions, PerformanceReport> {
+  fn analyze_performance(&self) -> Action<'_, PerformanceOptions, PerformanceReport> {
     Action::new(move |opts| Box::pin(async move { audit::analyze_performance_impl(self, opts).await }))
   }
 
   #[track_caller]
-  fn audit(self: &Arc<Self>) -> Action<'_, AuditOptions, UnifiedAuditReport> {
+  fn audit(&self) -> Action<'_, AuditOptions, UnifiedAuditReport> {
     Action::new(move |opts| Box::pin(async move { audit::audit_impl(self, opts).await }))
   }
 
-  async fn take_heap_snapshot(self: &Arc<Self>) -> Result<HeapSnapshot> {
+  async fn take_heap_snapshot(&self) -> Result<HeapSnapshot> {
     let json = self.inner().take_heap_snapshot().await?;
     HeapSnapshot::parse(json)
   }
 
   #[track_caller]
-  fn check_page_quality(self: &Arc<Self>) -> Action<'_, PageQualityOptions, PageQualityReport> {
+  fn check_page_quality(&self) -> Action<'_, PageQualityOptions, PageQualityReport> {
     Action::new(move |opts| Box::pin(async move { quality::check_page_quality_impl(self, opts).await }))
   }
 }

@@ -5,7 +5,6 @@
 //! synchronous part of their calls, so this is the behaviour both inherit.
 
 use std::io::{Read as _, Write as _};
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
@@ -68,7 +67,7 @@ async fn launch(browser: ferridriver::BrowserType) -> anyhow::Result<ferridriver
 }
 
 /// Runs `script` in the page and waits for what it returns.
-async fn run(page: &Arc<Page>, script: &str) -> anyhow::Result<()> {
+async fn run(page: &Page, script: &str) -> anyhow::Result<()> {
   page.inner().evaluate(script).await?;
   Ok(())
 }
@@ -96,7 +95,7 @@ async fn waits_listen_from_the_call(browser: ferridriver::Browser) -> anyhow::Re
 }
 
 /// The page's event, network and navigation waits.
-async fn event_waits(page: &Arc<Page>, origin: &str) -> anyhow::Result<Vec<String>> {
+async fn event_waits(page: &Page, origin: &str) -> anyhow::Result<Vec<String>> {
   let mut missed = Vec::new();
 
   let console = page.wait_for_event("console").timeout(WAIT);
@@ -160,7 +159,7 @@ async fn event_waits(page: &Arc<Page>, origin: &str) -> anyhow::Result<Vec<Strin
 
 /// The waits that claim a dialog or a download, and the context and
 /// browser waits.
-async fn claims_and_contexts(browser: &ferridriver::Browser, page: &Arc<Page>) -> anyhow::Result<Vec<String>> {
+async fn claims_and_contexts(browser: &ferridriver::Browser, page: &Page) -> anyhow::Result<Vec<String>> {
   let mut missed = Vec::new();
   let dialog = page.wait_for_dialog(WAIT);
   run(page, "setTimeout(() => alert('later'), 0)").await?;

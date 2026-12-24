@@ -9,8 +9,6 @@
 //! [`MountedStory`] handle wrapping a scoped [`ferridriver::Locator`] with
 //! [`MountedStory::update`] and [`MountedStory::unmount`].
 
-use std::sync::Arc;
-
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -366,7 +364,7 @@ pub fn build_story_unmount_script(request: &StoryUnmountRequest) -> Result<Strin
 /// supporting live prop updates ([`Self::update`]) and cleanup
 /// ([`Self::unmount`]).
 pub struct MountedStory {
-  page: Arc<ferridriver::Page>,
+  page: ferridriver::Page,
   gallery_url: String,
   story_id: String,
   root_selector: String,
@@ -458,7 +456,7 @@ impl MountedStory {
 /// Returns a [`TestFailure`] when navigation fails or mounting throws in the
 /// gallery page.
 pub async fn mount_story(
-  page: &Arc<ferridriver::Page>,
+  page: &ferridriver::Page,
   gallery_url: &str,
   story_id: &str,
   props: serde_json::Value,
@@ -475,7 +473,7 @@ pub async fn mount_story(
 /// Returns a [`TestFailure`] when navigation fails or mounting throws in the
 /// gallery page.
 pub async fn mount_story_with_options(
-  page: &Arc<ferridriver::Page>,
+  page: &ferridriver::Page,
   gallery_url: &str,
   story_id: &str,
   options: &StoryMountOptions,
@@ -506,7 +504,7 @@ pub async fn mount_story_with_options(
 
   let locator = page.locator(&request.root_selector);
   Ok(MountedStory {
-    page: Arc::clone(page),
+    page: page.clone(),
     gallery_url: request.gallery_url,
     story_id: request.story_id,
     root_selector: request.root_selector,

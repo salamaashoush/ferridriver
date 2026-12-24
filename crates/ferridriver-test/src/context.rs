@@ -39,11 +39,12 @@ impl TestContext {
   ///
   /// Returns a [`TestFailure`] when the `page` fixture cannot be set up:
   /// its setup or a dependency's failed or timed out.
-  pub async fn page(&self) -> Result<Arc<ferridriver::Page>, TestFailure> {
+  pub async fn page(&self) -> Result<ferridriver::Page, TestFailure> {
     self
       .pool
       .get::<ferridriver::Page>("page")
       .await
+      .map(Arc::unwrap_or_clone)
       .map_err(TestFailure::from)
   }
 

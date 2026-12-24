@@ -15,7 +15,6 @@ use ferridriver::network::{
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use rustc_hash::FxHashMap;
-use std::sync::Arc;
 
 // ── HeaderEntry / Headers wire shapes ─────────────────────────────────
 
@@ -138,7 +137,7 @@ pub struct Request {
   /// Page that owns the request, used for `frame()` resolution. `None`
   /// when the wrapper was constructed without page context (e.g. raw
   /// `Request::new` in tests).
-  pub(crate) page: Option<Arc<ferridriver::Page>>,
+  pub(crate) page: Option<ferridriver::Page>,
 }
 
 impl Request {
@@ -146,7 +145,7 @@ impl Request {
     Self { inner, page: None }
   }
 
-  pub(crate) fn from_core_with_page(inner: CoreRequest, page: Arc<ferridriver::Page>) -> Self {
+  pub(crate) fn from_core_with_page(inner: CoreRequest, page: ferridriver::Page) -> Self {
     Self {
       inner,
       page: Some(page),
@@ -267,7 +266,7 @@ impl Request {
   #[napi(ts_return_type = "Request | null")]
   pub fn redirected_from(&self) -> Option<Request> {
     self.inner.redirected_from().map(|r| match self.page.as_ref() {
-      Some(page) => Request::from_core_with_page(r, Arc::clone(page)),
+      Some(page) => Request::from_core_with_page(r, page.clone()),
       None => Request::from_core(r),
     })
   }
@@ -276,7 +275,7 @@ impl Request {
   #[napi(ts_return_type = "Request | null")]
   pub fn redirected_to(&self) -> Option<Request> {
     self.inner.redirected_to().map(|r| match self.page.as_ref() {
-      Some(page) => Request::from_core_with_page(r, Arc::clone(page)),
+      Some(page) => Request::from_core_with_page(r, page.clone()),
       None => Request::from_core(r),
     })
   }
@@ -290,7 +289,7 @@ impl Request {
       .await
       .map(|opt| {
         opt.map(|r| match self.page.as_ref() {
-          Some(page) => Response::from_core_with_page(r, Arc::clone(page)),
+          Some(page) => Response::from_core_with_page(r, page.clone()),
           None => Response::from_core(r),
         })
       })
@@ -302,7 +301,7 @@ impl Request {
   #[napi(ts_return_type = "Promise<Response | null>")]
   pub async fn existing_response(&self) -> Option<Response> {
     self.inner.existing_response().await.map(|r| match self.page.as_ref() {
-      Some(page) => Response::from_core_with_page(r, Arc::clone(page)),
+      Some(page) => Response::from_core_with_page(r, page.clone()),
       None => Response::from_core(r),
     })
   }
@@ -340,7 +339,7 @@ impl Request {
 #[napi]
 pub struct Response {
   pub(crate) inner: CoreResponse,
-  pub(crate) page: Option<Arc<ferridriver::Page>>,
+  pub(crate) page: Option<ferridriver::Page>,
 }
 
 impl Response {
@@ -348,7 +347,7 @@ impl Response {
     Self { inner, page: None }
   }
 
-  pub(crate) fn from_core_with_page(inner: CoreResponse, page: Arc<ferridriver::Page>) -> Self {
+  pub(crate) fn from_core_with_page(inner: CoreResponse, page: ferridriver::Page) -> Self {
     Self {
       inner,
       page: Some(page),
@@ -497,7 +496,7 @@ impl Response {
   #[napi]
   pub fn request(&self) -> Request {
     match self.page.as_ref() {
-      Some(page) => Request::from_core_with_page(self.inner.request(), Arc::clone(page)),
+      Some(page) => Request::from_core_with_page(self.inner.request(), page.clone()),
       None => Request::from_core(self.inner.request()),
     }
   }

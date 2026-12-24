@@ -87,10 +87,10 @@ async fn mouse_event(page: &WebKitPage, ev: MouseEvent) -> Result<()> {
   Ok(())
 }
 
-/// Move to `(x, y)` in `steps`, one at a time as a pointer moves. Without the
-/// prior position the path starts at the corner, as in the other browsers.
-async fn move_from_corner(page: &WebKitPage, x: f64, y: f64, steps: u32) -> Result<()> {
-  move_mouse_smooth(page, 0.0, 0.0, x, y, steps).await
+/// Move to `(x, y)` in `steps`, one at a time as a pointer moves.
+async fn approach(page: &WebKitPage, x: f64, y: f64, steps: u32) -> Result<()> {
+  let (from_x, from_y) = page.shared.pointer.at();
+  move_mouse_smooth(page, from_x, from_y, x, y, steps).await
 }
 
 /// # Errors
@@ -137,7 +137,7 @@ pub async fn click(page: &WebKitPage, x: f64, y: f64, args: &BackendClickArgs) -
     futures::future::try_join_all(events.into_iter().map(|ev| mouse_event(page, ev))).await?;
     return Ok(());
   }
-  move_from_corner(page, x, y, args.steps).await?;
+  approach(page, x, y, args.steps).await?;
   for n in 1..=count {
     mouse_event(
       page,
@@ -179,7 +179,7 @@ pub async fn click(page: &WebKitPage, x: f64, y: f64, args: &BackendClickArgs) -
 ///
 /// Returns an error when the `Input.dispatchMouseEvent` command fails.
 pub async fn hover(page: &WebKitPage, x: f64, y: f64, args: &BackendHoverArgs) -> Result<()> {
-  move_from_corner(page, x, y, args.steps).await
+  approach(page, x, y, args.steps).await
 }
 
 /// Convert a CDP `modifiers` bitmask (alt=1, ctrl=2, meta=4, shift=8)

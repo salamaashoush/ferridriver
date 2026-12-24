@@ -16,7 +16,7 @@ use std::sync::Arc;
 /// server, or `--instance staging` would mean something different depending on
 /// which host read it.
 pub(crate) struct Provisioned {
-  pub page: Arc<ferridriver::Page>,
+  pub page: ferridriver::Page,
   pub context: Arc<ferridriver::context::ContextRef>,
   pub browser: Arc<ferridriver::Browser>,
   /// Whether this process started the browser. Closing one it merely attached

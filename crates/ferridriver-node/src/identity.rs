@@ -13,7 +13,6 @@
 
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
-use std::sync::Arc;
 
 use napi::bindgen_prelude::{JavaScriptClassExt, Reference, ToNapiValue, TypeName, ValueType};
 use napi::{Env, sys};
@@ -66,7 +65,7 @@ impl<K, T: 'static> Cache<K, T> {
 }
 
 thread_local! {
-  static PAGES: RefCell<Cache<Arc<ferridriver::Page>, Page>> = const { RefCell::new(Cache::new()) };
+  static PAGES: RefCell<Cache<ferridriver::Page, Page>> = const { RefCell::new(Cache::new()) };
   static FRAMES: RefCell<Cache<ferridriver::Frame, Frame>> = const { RefCell::new(Cache::new()) };
   static DIALOGS: RefCell<Cache<ferridriver::dialog::Dialog, Dialog>> = const { RefCell::new(Cache::new()) };
   static WORKERS: RefCell<Cache<ferridriver::worker::Worker, Worker>> = const { RefCell::new(Cache::new()) };
@@ -77,7 +76,7 @@ thread_local! {
 }
 
 /// A page on its way to JS, as the object that already stands for it.
-pub struct PageObject(pub Arc<ferridriver::Page>);
+pub struct PageObject(pub ferridriver::Page);
 
 /// A frame on its way to JS, as the object that already stands for it.
 pub struct FrameObject(pub ferridriver::Frame);
@@ -95,7 +94,7 @@ impl ToNapiValue for PageObject {
     let reference = if let Some(reference) = found {
       reference
     } else {
-      let reference = Page::wrap(Arc::clone(&val.0)).into_reference(js_env)?;
+      let reference = Page::wrap(val.0.clone()).into_reference(js_env)?;
       PAGES.with(|pages| {
         let mut pages = pages.borrow_mut();
         pages.retain(|page| !page.is_closed());
@@ -187,10 +186,10 @@ impl TypeName for AndroidDeviceObject {
 impl ToNapiValue for FrameObject {
   unsafe fn to_napi_value(env: sys::napi_env, val: Self) -> napi::Result<sys::napi_value> {
     let js_env = Env::from_raw(env);
-    let page_key = val.0.page_arc().backend_page_id();
+    let page_key = val.0.page().backend_page_id();
     let found = FRAMES.with(|frames| {
       frames.borrow().find(js_env, |f| {
-        f.id() == val.0.id() && f.page_arc().backend_page_id() == page_key
+        f.id() == val.0.id() && f.page().backend_page_id() == page_key
       })
     })?;
     let reference = if let Some(reference) = found {
@@ -199,7 +198,7 @@ impl ToNapiValue for FrameObject {
       let reference = Frame::wrap(val.0.clone()).into_reference(js_env)?;
       FRAMES.with(|frames| {
         let mut frames = frames.borrow_mut();
-        frames.retain(|frame| !frame.is_detached() && !frame.page_arc().is_closed());
+        frames.retain(|frame| !frame.is_detached() && !frame.page().is_closed());
         frames.insert(js_env, val.0, &reference)
       })?;
       reference

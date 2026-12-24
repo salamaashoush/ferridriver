@@ -1,7 +1,7 @@
 //! `Expect<T>` builder shared by every consumer (test runner, `QuickJS`
 //! binding, plain Rust callers). Targets are subjects of web-first
 //! matchers — owned or borrowed `Locator`, `LocatorBuilder<O>`, `Page` /
-//! `Arc<Page>`, and `HttpResponse`. Value matchers live on
+//! `Page`, and `HttpResponse`. Value matchers live on
 //! [`crate::ExpectValue`] instead, and polling builders (`ExpectPoll`,
 //! `to_pass`) come directly from [`ferrijs_expect::builder`].
 
@@ -14,7 +14,7 @@ pub use ferrijs_expect::builder::{ExpectPoll, ToPassOptions, expect_poll, to_pas
 /// pointer passed to [`expect`].
 ///
 /// Unlike [`std::borrow::Borrow`], this bridges double indirections such as
-/// `&Arc<Page>` and `&LocatorBuilder<O>` so both owned
+/// `&Page` and `&LocatorBuilder<O>` so both owned
 /// (`expect(page.locator("#out"))`) and borrowed (`expect(&page)`,
 /// `expect(&page.locator("#out"))`) call sites compile cleanly.
 pub trait AsSubject<T: ?Sized> {
@@ -47,12 +47,6 @@ impl<O> AsSubject<ferridriver::Locator> for ferridriver::LocatorBuilder<O> {
 }
 
 impl AsSubject<ferridriver::Page> for ferridriver::Page {
-  fn as_subject(&self) -> &ferridriver::Page {
-    self
-  }
-}
-
-impl AsSubject<ferridriver::Page> for Arc<ferridriver::Page> {
   fn as_subject(&self) -> &ferridriver::Page {
     self
   }
@@ -199,7 +193,7 @@ impl<T> Expect<T> {
 
 #[cfg(test)]
 mod tests {
-  use std::sync::Arc;
+
   use std::time::Duration;
 
   use ferridriver::http_client::HttpResponse;
@@ -218,7 +212,7 @@ mod tests {
       loc: Locator,
       role_builder: LocatorBuilder<RoleOptions>,
       text_builder: LocatorBuilder<TextOptions>,
-      page: Arc<Page>,
+      page: Page,
       resp: HttpResponse,
     ) {
       assert_locator_subject(expect(&loc));
@@ -228,7 +222,7 @@ mod tests {
       assert_locator_subject(expect(&text_builder));
       assert_locator_subject(expect(text_builder));
       assert_page_subject(expect(&page));
-      assert_page_subject(expect(&*page));
+      assert_page_subject(expect(&page));
       assert_page_subject(expect(page));
       assert_response_subject(expect(&resp));
       assert_response_subject(expect(resp));

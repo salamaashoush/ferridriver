@@ -168,7 +168,7 @@ impl Download {
   /// the page's [`DownloadManager`] handler.
   #[must_use]
   pub fn new(
-    page: &Arc<Page>,
+    page: &Page,
     guid: String,
     url: String,
     suggested_filename: String,
@@ -179,7 +179,7 @@ impl Download {
     let (tx, _) = watch::channel(DownloadStatus::Pending);
     Self {
       inner: Arc::new(DownloadState {
-        page: crate::backend::ErasedWeakPage::from_arc(page),
+        page: crate::backend::ErasedWeakPage::from_page(page),
         guid,
         url,
         suggested_filename: std::sync::Mutex::new(suggested_filename),
@@ -246,7 +246,7 @@ impl Download {
   /// Rust `Weak` upgrade returns `Option` so callers can observe
   /// target-closed without panicking.
   #[must_use]
-  pub fn page(&self) -> Option<Arc<Page>> {
+  pub fn page(&self) -> Option<Page> {
     self.inner.page.upgrade()
   }
 

@@ -506,7 +506,7 @@ impl ScopedSecretStore {
   /// # Errors
   ///
   /// Returns [`SecretFillError`] if validation or filling fails.
-  pub async fn fill_secret(&self, page: &Arc<Page>, selector: &str, name: &str) -> Result<(), SecretFillError> {
+  pub async fn fill_secret(&self, page: &Page, selector: &str, name: &str) -> Result<(), SecretFillError> {
     fill_secret(page, selector, name, self).await
   }
 
@@ -516,7 +516,7 @@ impl ScopedSecretStore {
   ///
   /// Returns [`SecretFillError`] if TOTP parsing, origin/frame/input validation,
   /// or filling fails.
-  pub async fn fill_totp(&self, page: &Arc<Page>, selector: &str, name: &str) -> Result<(), SecretFillError> {
+  pub async fn fill_totp(&self, page: &Page, selector: &str, name: &str) -> Result<(), SecretFillError> {
     fill_totp(page, selector, name, self).await
   }
 
@@ -528,7 +528,7 @@ impl ScopedSecretStore {
   /// Returns [`SecretFillError`] if no provider is registered for `name`,
   /// origin/frame/input validation fails, fetching the OTP fails, or filling
   /// fails.
-  pub async fn fill_otp(&self, page: &Arc<Page>, selector: &str, name: &str) -> Result<(), SecretFillError> {
+  pub async fn fill_otp(&self, page: &Page, selector: &str, name: &str) -> Result<(), SecretFillError> {
     fill_otp(page, selector, name, self).await
   }
 
@@ -540,7 +540,7 @@ impl ScopedSecretStore {
   /// fetching the OTP fails, or filling fails.
   pub async fn fill_otp_with(
     &self,
-    page: &Arc<Page>,
+    page: &Page,
     selector: &str,
     name: &str,
     provider: &dyn OtpProvider,
@@ -830,7 +830,7 @@ pub fn build_secret_headers_route(store: Arc<ScopedSecretStore>) -> Option<Regis
 /// Returns [`SecretFillError`] if the secret is missing, the origin, frame, or
 /// input-type check fails, or filling the element fails.
 pub async fn fill_secret(
-  page: &Arc<Page>,
+  page: &Page,
   selector: &str,
   secret_name: &str,
   store: &ScopedSecretStore,
@@ -850,7 +850,7 @@ pub async fn fill_secret_in_frame(
   secret_name: &str,
   store: &ScopedSecretStore,
 ) -> Result<(), SecretFillError> {
-  let page_url = frame.page_arc().url();
+  let page_url = frame.page().url();
   let entry = store.entry_for_origin(secret_name, &page_url)?;
   fill_verified_value_in_frame(frame, selector, secret_name, &entry.value, &entry.origins, store).await
 }
@@ -869,7 +869,7 @@ pub async fn fill_secret_in_frame(
 /// Returns [`SecretFillError`] if the secret is missing or invalid TOTP
 /// material, the origin/frame/input-type check fails, or filling fails.
 pub async fn fill_totp(
-  page: &Arc<Page>,
+  page: &Page,
   selector: &str,
   secret_name: &str,
   store: &ScopedSecretStore,
@@ -889,7 +889,7 @@ pub async fn fill_totp_in_frame(
   secret_name: &str,
   store: &ScopedSecretStore,
 ) -> Result<(), SecretFillError> {
-  let page_url = frame.page_arc().url();
+  let page_url = frame.page().url();
   let entry = store.entry_for_origin(secret_name, &page_url)?;
   let code = store.generate_totp_for_origin(secret_name, &page_url)?;
   fill_verified_value_in_frame(frame, selector, secret_name, &code, &entry.origins, store).await
@@ -903,7 +903,7 @@ pub async fn fill_totp_in_frame(
 /// Returns [`SecretFillError`] if no provider is registered, origin/frame/input
 /// validation fails, the provider fails, or atomic filling fails.
 pub async fn fill_otp(
-  page: &Arc<Page>,
+  page: &Page,
   selector: &str,
   otp_name: &str,
   store: &ScopedSecretStore,
@@ -924,7 +924,7 @@ pub async fn fill_otp_in_frame(
   otp_name: &str,
   store: &ScopedSecretStore,
 ) -> Result<(), SecretFillError> {
-  let page_url = frame.page_arc().url();
+  let page_url = frame.page().url();
   let (code, origins) = store.fetch_registered_otp_for_origin(otp_name, &page_url).await?;
   fill_verified_value_in_frame(frame, selector, otp_name, &code, &origins, store).await
 }
@@ -937,7 +937,7 @@ pub async fn fill_otp_in_frame(
 /// Returns [`SecretFillError`] if origin/frame/input validation fails, the
 /// provider fails, or atomic filling fails.
 pub async fn fill_otp_with_provider(
-  page: &Arc<Page>,
+  page: &Page,
   selector: &str,
   otp_name: &str,
   provider: &dyn OtpProvider,
@@ -960,7 +960,7 @@ pub async fn fill_otp_with_provider_in_frame(
   provider: &dyn OtpProvider,
   store: &ScopedSecretStore,
 ) -> Result<(), SecretFillError> {
-  let page_url = frame.page_arc().url();
+  let page_url = frame.page().url();
   let (code, origins) = store
     .fetch_otp_with_provider_for_origin(otp_name, provider, &page_url)
     .await?;
@@ -975,7 +975,7 @@ async fn fill_verified_value_in_frame(
   allowed_origins: &[String],
   store: &ScopedSecretStore,
 ) -> Result<(), SecretFillError> {
-  let page = frame.page_arc();
+  let page = frame.page();
   // Resolve the target element once (supporting enter-frame hops as well) so we
   // inspect and atomically mutate the exact same live DOM handle.
   let any_element = frame
@@ -986,7 +986,7 @@ async fn fill_verified_value_in_frame(
       name: secret_name.to_owned(),
       message: store.redact(&e.to_string()).into_owned(),
     })?;
-  let element = crate::element_handle::ElementHandle::from_any_element(Arc::clone(page), any_element)
+  let element = crate::element_handle::ElementHandle::from_any_element(page.clone(), any_element)
     .await
     .map_err(|e| SecretFillError::FillFailed {
       name: secret_name.to_owned(),
@@ -1017,7 +1017,7 @@ async fn fill_verified_value_in_frame(
 }
 
 async fn verify_secret_element_handle(
-  page: &Arc<Page>,
+  page: &Page,
   element: &crate::element_handle::ElementHandle,
   secret_name: &str,
   allowed_origins: &[String],

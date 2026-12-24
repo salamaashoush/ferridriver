@@ -23,12 +23,12 @@ mod navigation;
 ///
 /// Frame instances are thin handles — the authoritative name/url/parent
 /// state lives in `crate::frame_cache::FrameCache` on the owning Page.
-/// Cloning a Frame is cheap (`Arc<Page>` + `Arc<str>`) and multiple
+/// Cloning a Frame is cheap (`Page` + `Arc<str>`) and multiple
 /// clones see the same live state.
 #[derive(Clone)]
 pub struct Frame {
   /// The page this frame belongs to (Arc for cheap cloning in locator chains).
-  page: Arc<Page>,
+  page: Page,
   /// Frame ID (from CDP or backend). `Arc<str>` so locator chains are cheap.
   pub(crate) id: Arc<str>,
 }
@@ -41,7 +41,7 @@ impl Frame {
 
   /// Create a frame handle pointing at an id present in the page's
   /// frame cache. The cache is the source of truth for name/url/parent.
-  pub(crate) fn new(page: Arc<Page>, id: Arc<str>) -> Self {
+  pub(crate) fn new(page: Page, id: Arc<str>) -> Self {
     Self { page, id }
   }
 
@@ -55,7 +55,7 @@ impl Frame {
         .page
         .with_frame_cache(crate::frame_cache::FrameCache::main_frame_id);
       if id != self.id {
-        return Frame::new(Arc::clone(&self.page), id);
+        return Frame::new(self.page.clone(), id);
       }
     }
     self.clone()
@@ -112,7 +112,7 @@ impl Frame {
   #[must_use]
   pub fn parent_frame(&self) -> Option<Frame> {
     let pid = self.page.with_frame_cache(|c| c.parent_id(&self.id))?;
-    Some(Frame::new(Arc::clone(&self.page), pid))
+    Some(Frame::new(self.page.clone(), pid))
   }
 
   /// Child frames. Sync — reads from the page's frame cache.
@@ -120,10 +120,7 @@ impl Frame {
   #[must_use]
   pub fn child_frames(&self) -> Vec<Frame> {
     let ids = self.page.with_frame_cache(|c| c.child_ids(&self.id));
-    ids
-      .into_iter()
-      .map(|id| Frame::new(Arc::clone(&self.page), id))
-      .collect()
+    ids.into_iter().map(|id| Frame::new(self.page.clone(), id)).collect()
   }
 
   // ── Locators (frame-scoped) ──────────────────────────────────────────
@@ -390,13 +387,6 @@ impl Frame {
   /// Get the page this frame belongs to.
   #[must_use]
   pub fn page(&self) -> &Page {
-    &self.page
-  }
-
-  /// Reference to the owning `Arc<Page>`. Locators hold a `Frame` and
-  /// reach the backend through `frame.page_arc()`.
-  #[must_use]
-  pub fn page_arc(&self) -> &Arc<Page> {
     &self.page
   }
 

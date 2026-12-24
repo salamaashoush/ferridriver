@@ -155,7 +155,7 @@ impl JSHandleJs {
       arg.0,
       crate::bindings::convert::ArgFunctions::from_options(
         options.0.as_ref(),
-        self.inner.page().map(|p| p.backend_page_id()),
+        self.inner.page().map(ferridriver::Page::backend_page_id),
       )?,
     )?;
     let result = self
@@ -187,7 +187,7 @@ impl JSHandleJs {
       arg.0,
       crate::bindings::convert::ArgFunctions::from_options(
         options.0.as_ref(),
-        self.inner.page().map(|p| p.backend_page_id()),
+        self.inner.page().map(ferridriver::Page::backend_page_id),
       )?,
     )?;
     let handle = self

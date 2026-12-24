@@ -730,14 +730,6 @@ pub struct CdpPageInner {
   /// per new page. `None` for backends/paths that didn't pre-seed
   /// (e.g. attach-to-existing); callers fall back to a fresh fetch.
   seeded_frame_tree: Arc<std::sync::Mutex<Option<Vec<super::FrameInfo>>>>,
-  /// Last known cursor position. Updated by every `mousePressed` /
-  /// `mouseMoved` we ship; consulted by `click_at_with` to skip the
-  /// pre-press `mouseMoved` when the cursor is already at the
-  /// target (Playwright tracks this as `_lastPosition`). Saves one
-  /// CDP RTT per click on tight loops where the cursor stays put
-  /// between clicks (the common bench shape: click → assert → click
-  /// the same button again).
-  last_cursor_pos: Arc<std::sync::Mutex<Option<(f64, f64)>>>,
   /// Lifecycle state for current document — tracks loaderId + fired events.
   /// Updated synchronously by the transport reader task. Checked synchronously by `goto()`.
   lifecycle: Arc<std::sync::Mutex<LifecycleState>>,

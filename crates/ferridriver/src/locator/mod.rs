@@ -10,7 +10,6 @@
 //! ```
 
 use std::fmt::Write as _;
-use std::sync::Arc;
 
 use crate::backend::AnyElement;
 use crate::error::Result;
@@ -50,7 +49,7 @@ macro_rules! retry_resolve {
     // When no trace recorder, action observer, debugger gate, or pending-call
     // tracker is active, skip building the JSON params map and `"page@..."`
     // string completely.
-    let __trace_page = $self.frame.page_arc();
+    let __trace_page = $self.frame.page();
     let __trace_span = if $crate::trace::call_origins_wanted() {
       ::std::boxed::Box::pin($crate::locator::begin_locator_trace(
         &__trace_page,
@@ -73,7 +72,7 @@ macro_rules! retry_resolve {
     // Input-time capture (target mark + input@ snapshot + point) fires
     // once, on the first successful resolution. Only a recording keeps it.
     let mut __trace_input_pending = __trace_span.is_some() && $self.is_recorded();
-    let __resolved_timeout: u64 = $timeout_ms.unwrap_or_else(|| $self.frame.page_arc().default_timeout());
+    let __resolved_timeout: u64 = $timeout_ms.unwrap_or_else(|| $self.frame.page().default_timeout());
     let __deadline: ::std::option::Option<::std::time::Instant> = if __resolved_timeout == 0 {
       ::std::option::Option::None
     } else {
@@ -121,7 +120,7 @@ macro_rules! retry_resolve {
 
                 // Action pre-checks: run registered locator handlers if any of their
                 // overlays are currently visible (Playwright `performActionPreChecks`).
-                $crate::locator_handler::perform_checkpoint($self.frame.page_arc()).await;
+                $crate::locator_handler::perform_checkpoint($self.frame.page()).await;
 
                 let __delay_ms = Locator::RETRY_BACKOFFS_MS[__idx.min(Locator::RETRY_BACKOFFS_MS.len() - 1)];
                 __idx = __idx.saturating_add(1);
@@ -161,7 +160,7 @@ macro_rules! retry_resolve {
                   },
                   ::std::result::Result::Err(_) => continue,
                 };
-                let $page: &$crate::backend::AnyPage = __rframe.page_arc().inner();
+                let $page: &$crate::backend::AnyPage = __rframe.page().inner();
                 if let ::std::result::Result::Err(e) = $page.ensure_engine_injected().await {
                   if __expired() {
                     continue;
@@ -283,7 +282,7 @@ pub struct AriaSnapshotMatch {
 /// Frame; the Frame itself is cheap to clone (two `Arc`s).
 #[derive(Clone)]
 pub struct Locator {
-  /// Owning frame. Provides the page back-reference (`frame.page_arc()`)
+  /// Owning frame. Provides the page back-reference (`frame.page()`)
   /// and the execution-context id (`frame.id()`) used by every action.
   pub(crate) frame: crate::frame::Frame,
   pub(crate) selector: String,
@@ -301,7 +300,7 @@ impl Locator {
   #[must_use]
   pub(crate) fn new(frame: crate::frame::Frame, selector: String) -> Self {
     Self {
-      only_visible: frame.page_arc().locate_only_visible(),
+      only_visible: frame.page().locate_only_visible(),
       frame,
       selector,
       strict: true,
@@ -337,7 +336,7 @@ impl Locator {
   pub(crate) async fn try_heal_action(&self, action: &str, err: &crate::error::FerriError) -> Option<HealAttempt> {
     const ENTER_FRAME_MARK: &str = ">> internal:control=enter-frame >>";
 
-    let page = self.frame.page_arc();
+    let page = self.frame.page();
     if !page.has_heal_hook() || !crate::heal::is_healable_action(action) {
       return None;
     }
@@ -479,7 +478,7 @@ impl Locator {
     match &inner {
       crate::options::LocatorLike::Selector(s) => self.chain(s),
       crate::options::LocatorLike::Locator(l) => {
-        if Arc::ptr_eq(self.frame.page_arc(), l.frame.page_arc()) {
+        if self.frame.page() == l.frame.page() {
           self.chain(&format!("internal:chain={}", json_quote(&l.selector)))
         } else {
           // Encoded sentinel — the selector engine rejects it, so the
@@ -696,10 +695,7 @@ impl Locator {
     }
     if let Some(inner) = &opts.has {
       push_sep(&mut suffix);
-      if inner
-        .as_locator()
-        .is_some_and(|l| !Arc::ptr_eq(self.frame.page_arc(), l.frame.page_arc()))
-      {
+      if inner.as_locator().is_some_and(|l| self.frame.page() != l.frame.page()) {
         // Same-page invariant violation — inject a sentinel the selector
         // engine will reject so the caller sees an explicit error rather
         // than a silently-mismatched filter. Only enforceable when the
@@ -712,10 +708,7 @@ impl Locator {
     }
     if let Some(inner) = &opts.has_not {
       push_sep(&mut suffix);
-      if inner
-        .as_locator()
-        .is_some_and(|l| !Arc::ptr_eq(self.frame.page_arc(), l.frame.page_arc()))
-      {
+      if inner.as_locator().is_some_and(|l| self.frame.page() != l.frame.page()) {
         let _ = write!(suffix, "internal:has-not-cross-frame-error=true");
       } else {
         let _ = write!(suffix, "internal:has-not={}", json_quote(inner.as_selector()));
@@ -833,8 +826,8 @@ impl Locator {
 
   /// Get the page this locator belongs to.
   #[must_use]
-  pub fn page(&self) -> &Arc<crate::page::Page> {
-    self.frame.page_arc()
+  pub fn page(&self) -> &crate::page::Page {
+    self.frame.page()
   }
 
   /// The frame this locator resolves in. Mirrors Playwright's
@@ -894,11 +887,11 @@ impl Locator {
   /// missing match, or strict-mode violation.
   pub async fn element_handle(&self) -> crate::error::Result<crate::element_handle::ElementHandle> {
     let (frame, selector) = self.resolved().await?;
-    let page = frame.page_arc();
+    let page = frame.page();
     page.inner().ensure_engine_injected().await?;
     let frame_id: Option<&str> = if frame.is_main_frame() { None } else { Some(frame.id()) };
     let element = crate::selectors::query_one(page.inner(), &selector, self.strict, frame_id).await?;
-    crate::element_handle::ElementHandle::from_any_element(Arc::clone(page), element).await
+    crate::element_handle::ElementHandle::from_any_element(page.clone(), element).await
   }
 
   /// Playwright: `locator.elementHandles(): Promise<ElementHandle[]>`.
@@ -910,7 +903,7 @@ impl Locator {
   /// failure.
   pub async fn element_handles(&self) -> crate::error::Result<Vec<crate::element_handle::ElementHandle>> {
     let (frame, selector) = self.resolved().await?;
-    let page = frame.page_arc();
+    let page = frame.page();
     page.inner().ensure_engine_injected().await?;
     let frame_id: Option<&str> = if frame.is_main_frame() { None } else { Some(frame.id()) };
     let matches = crate::selectors::query_all(page.inner(), &selector, frame_id).await?;
@@ -920,7 +913,7 @@ impl Locator {
       let tagged = format!("window.__fd.selOne([{{\"engine\":\"css\",\"body\":\"[data-fd-sel='{i}']\"}}])");
       match page.inner().evaluate_to_element(&tagged, frame_id).await {
         Ok(element) => {
-          handles.push(crate::element_handle::ElementHandle::from_any_element(Arc::clone(page), element).await?);
+          handles.push(crate::element_handle::ElementHandle::from_any_element(page.clone(), element).await?);
         },
         Err(err) => {
           crate::selectors::cleanup_tags(page.inner()).await;
@@ -971,7 +964,7 @@ impl Locator {
         let (rf, rsel) = self.resolved().await?;
         let parsed = selectors::parse(&rsel)?;
         let parts_json = selectors::build_parts_json(&parsed);
-        let inner = rf.page_arc().inner();
+        let inner = rf.page().inner();
         inner.ensure_engine_injected().await?;
         let fd = "window.__fd";
         let js = selectors::build_read_js(&parts_json, self.strict, js_body, fd);
@@ -1011,7 +1004,7 @@ impl Locator {
     // enter-frame selector queries the raw chain in the parent frame,
     // where the engine's `enter-frame` control returns `[]` by design.
     let (rframe, rsel) = self.resolved().await?;
-    rframe.page_arc().inner().ensure_engine_injected().await?;
+    rframe.page().inner().ensure_engine_injected().await?;
     let fd = "window.__fd";
     let sel_js = selectors::build_selone_js(&rsel, fd, self.strict)?;
     let frame_id: Option<&str> = if rframe.is_main_frame() {
@@ -1019,7 +1012,7 @@ impl Locator {
     } else {
       Some(rframe.id())
     };
-    selectors::query_one_prebuilt(rframe.page_arc().inner(), &sel_js, &rsel, frame_id).await
+    selectors::query_one_prebuilt(rframe.page().inner(), &sel_js, &rsel, frame_id).await
   }
 
   fn chain(&self, sub: &str) -> Locator {
@@ -1060,7 +1053,7 @@ impl Locator {
   /// first match, waiting for one to appear until `timeout` (the page's
   /// default when `None`, without limit when `0`).
   async fn read(&self, op: &'static str, js_body: &str, timeout: Option<u64>) -> Result<serde_json::Value> {
-    let page = self.frame.page_arc();
+    let page = self.frame.page();
     let params = if crate::trace::call_origins_wanted() {
       serde_json::json!({ "selector": self.selector })
     } else {
@@ -1072,7 +1065,7 @@ impl Locator {
   }
 
   async fn read_untraced(&self, op: &'static str, js_body: &str, timeout: Option<u64>) -> Result<serde_json::Value> {
-    let timeout = timeout.unwrap_or_else(|| self.frame.page_arc().default_timeout());
+    let timeout = timeout.unwrap_or_else(|| self.frame.page().default_timeout());
     let deadline = (timeout != 0).then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(timeout));
     // `retryWithProgressAndBackoff` drops the long waits from the
     // schedule when the timeout is short, so it still gets a few tries.
@@ -1124,7 +1117,7 @@ impl Locator {
           let evaluated: Result<(Option<serde_json::Value>, String)> = async {
             let (frame, selector) = self.resolved().await?;
             let parts_json = selectors::build_parts_json(&selectors::parse(&selector)?);
-            let inner = frame.page_arc().inner();
+            let inner = frame.page().inner();
             inner.ensure_engine_injected().await?;
             let js = selectors::build_read_js(&parts_json, self.strict, js_body, "window.__fd");
             let raw = if frame.is_main_frame() {
@@ -1160,7 +1153,7 @@ impl Locator {
   fn is_recorded(&self) -> bool {
     self
       .frame
-      .page_arc()
+      .page()
       .context()
       .and_then(|c| crate::trace::recorder_for(&c.composite()))
       .is_some()
@@ -1174,7 +1167,7 @@ impl Locator {
     let (rframe, rsel) = self.resolved().await?;
     let parsed = selectors::parse(&rsel)?;
     let parts_json = selectors::build_parts_json(&parsed);
-    let inner = rframe.page_arc().inner();
+    let inner = rframe.page().inner();
     inner.ensure_engine_injected().await?;
     let fd = "window.__fd";
     let js = selectors::build_read_js(&parts_json, self.strict, js_body, fd);
@@ -1212,7 +1205,7 @@ impl HealAttempt {
   /// Record the outcome on the owning page and preserve `original_err` when the
   /// healed retry also fails.
   pub(crate) fn finish<T>(mut self, retry_res: Result<T>, original_err: crate::error::FerriError) -> Result<T> {
-    let page = self.locator.frame.page_arc();
+    let page = self.locator.frame.page();
     self.event.succeeded = retry_res.is_ok();
     page.record_heal_event(self.event);
     match retry_res {

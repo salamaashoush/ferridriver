@@ -37,7 +37,7 @@ impl ActionGate for Recording {
   }
 }
 
-async fn ran(page: &Arc<Page>) -> anyhow::Result<i64> {
+async fn ran(page: &Page) -> anyhow::Result<i64> {
   Ok(page.eval("() => window.ran").await?)
 }
 

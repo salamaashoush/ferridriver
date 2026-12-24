@@ -81,8 +81,8 @@ impl Page {
       .with_client(self.http_client())
       .with_net_guard(Some(net_guard));
     let handler_id = registration.handler_id();
-    self.inner.route(registration).await?;
-    let inner = self.inner.clone();
+    self.shared.inner.route(registration).await?;
+    let inner = self.shared.inner.clone();
     Ok(crate::disposable::Disposable::new(move || async move {
       inner
         .unroute(&matcher, crate::route::RouteScope::Page, Some(handler_id))
@@ -102,10 +102,7 @@ impl Page {
   ///
   /// Returns an error if route interception cannot be installed on this page.
   #[cfg(feature = "mock")]
-  pub async fn route_mock(
-    self: &Arc<Self>,
-    router: Arc<crate::mock::MockRouter>,
-  ) -> Result<crate::disposable::Disposable> {
+  pub async fn route_mock(&self, router: Arc<crate::mock::MockRouter>) -> Result<crate::disposable::Disposable> {
     let matcher = router
       .url_filter()
       .cloned()
@@ -167,12 +164,13 @@ impl Page {
         ));
       };
       return ctx
-        .register_har_update_recorder(path, &options, Some(self.inner.page_guid()))
+        .register_har_update_recorder(path, &options, Some(self.shared.inner.page_guid()))
         .await;
     }
     let handler = crate::har::route_handler_from_file(path, options.not_found)?;
     let matcher = options.url.unwrap_or_else(crate::url_matcher::UrlMatcher::any);
     self
+      .shared
       .inner
       .route(crate::route::RegisteredRoute::new(matcher, handler, None))
       .await
@@ -199,6 +197,7 @@ impl Page {
   /// Returns an error if the route handlers cannot be removed.
   pub async fn remove_route(&self, matcher: &crate::url_matcher::UrlMatcher, handler_id: Option<usize>) -> Result<()> {
     self
+      .shared
       .inner
       .unroute(matcher, crate::route::RouteScope::Page, handler_id)
       .await
@@ -223,6 +222,7 @@ impl Page {
   /// Returns an error if the underlying interception teardown fails.
   pub async fn unroute_all(&self, behavior: Option<crate::options::UnrouteBehavior>) -> Result<()> {
     self
+      .shared
       .inner
       .unroute_all(behavior.unwrap_or_default(), Some(crate::route::RouteScope::Page))
       .await
@@ -237,7 +237,7 @@ impl Page {
   ///
   /// Returns an error if installing the page mock / binding fails.
   pub async fn route_web_socket(
-    self: &Arc<Self>,
+    &self,
     matcher: crate::url_matcher::UrlMatcher,
     handler: crate::web_socket_route::WsHandler,
   ) -> Result<()> {
@@ -252,7 +252,7 @@ impl Page {
   pub async fn evaluate_in_all_frames(&self, expression: &str) {
     let main = self.with_frame_cache(crate::frame_cache::FrameCache::main_frame_id);
     let ids: Vec<Arc<str>> = self.with_frame_cache(|c| c.live_ids().collect());
-    let inner = &self.inner;
+    let inner = &self.shared.inner;
     let runs = ids.iter().map(|id| {
       let is_main = main == *id;
       async move {
@@ -276,21 +276,22 @@ impl Page {
   /// the context layer uses `Context` scope both for its immediate
   /// fan-out and when re-applying registered routes to a fresh page.
   pub(crate) async fn route_web_socket_scoped(
-    self: &Arc<Self>,
+    &self,
     matcher: crate::url_matcher::UrlMatcher,
     handler: crate::web_socket_route::WsHandler,
     scope: crate::web_socket_route::WsRouteScope,
   ) -> Result<()> {
     use crate::web_socket_route as wsr;
-    let router = wsr::router_for_page(self.backend_page_id(), self.inner.clone());
+    let router = wsr::router_for_page(self.backend_page_id(), self.shared.inner.clone());
     let first = router.add_route(matcher, handler, scope);
     if first {
       self
+        .shared
         .inner
         .expose_binding(wsr::WS_BINDING_NAME, wsr::binding_callback(router))
         .await?;
       let source = crate::options::evaluation_script(wsr::mock_init_script(), None)?;
-      self.inner.add_init_script(&source).await?;
+      self.shared.inner.add_init_script(&source).await?;
       // The documents already loaded get the mock too, as Playwright's
       // `WebSocketRouteDispatcher.install` does.
       self.evaluate_in_all_frames(&source).await;
@@ -311,22 +312,24 @@ impl Page {
     pre_doc_only: bool,
   ) -> Result<()> {
     use crate::web_socket_route as wsr;
-    let router = wsr::router_for_page(self.backend_page_id(), self.inner.clone());
+    let router = wsr::router_for_page(self.backend_page_id(), self.shared.inner.clone());
     let first = router.add_internal_policy(policy);
     if first {
       if pre_doc_only {
         self
+          .shared
           .inner
           .expose_binding_pre_doc(wsr::WS_BINDING_NAME, wsr::binding_callback(router))
           .await?;
       } else {
         self
+          .shared
           .inner
           .expose_binding(wsr::WS_BINDING_NAME, wsr::binding_callback(router))
           .await?;
       }
       let source = crate::options::evaluation_script(wsr::mock_init_script(), None)?;
-      self.inner.add_init_script(&source).await?;
+      self.shared.inner.add_init_script(&source).await?;
       if !pre_doc_only {
         self.evaluate_in_all_frames(&source).await;
       }
@@ -349,7 +352,11 @@ impl Page {
     use std::sync::atomic::Ordering;
 
     if opts.scoped_secrets.is_some() {
-      self.inner.shared().set_scoped_secrets(opts.scoped_secrets.clone());
+      self
+        .shared
+        .inner
+        .shared()
+        .set_scoped_secrets(opts.scoped_secrets.clone());
     }
 
     let has_secret_headers = opts
@@ -365,6 +372,7 @@ impl Page {
     }
 
     if self
+      .shared
       .inner
       .shared()
       .internal_routes_installed
@@ -376,16 +384,16 @@ impl Page {
     let install_res: Result<()> = async {
       if let Some(policy) = opts.navigation_policy.as_ref() {
         let [guard, egress] = crate::navigation_policy::build_navigation_policy_routes(policy.clone());
-        self.inner.route(guard).await?;
-        self.inner.route(egress).await?;
+        self.shared.inner.route(guard).await?;
+        self.shared.inner.route(egress).await?;
         self.install_ws_navigation_policy(policy.clone(), pre_doc_only).await?;
       }
       if let Some(gate) = opts.action_gate.as_ref() {
         let route = crate::action_gate::build_action_gate_route(Arc::clone(gate));
-        self.inner.route(route).await?;
+        self.shared.inner.route(route).await?;
       }
       if let Some(wba_cfg) = opts.web_bot_auth.as_deref() {
-        let signer = if let Some(ctx) = self.context_ref.as_ref() {
+        let signer = if let Some(ctx) = self.shared.context_ref.as_ref() {
           let composite = ctx.key.to_composite();
           let state = ctx.state.read().await;
           state.get_or_build_web_bot_auth_signer(&composite, wba_cfg)?
@@ -393,12 +401,12 @@ impl Page {
           Arc::new(crate::web_bot_auth::WebBotAuthSigner::from_config(wba_cfg)?)
         };
         let route = crate::web_bot_auth::build_web_bot_auth_route(signer);
-        self.inner.route(route).await?;
+        self.shared.inner.route(route).await?;
       }
       if let Some(store) = opts.scoped_secrets.as_ref()
         && let Some(route) = crate::secret_fill::build_secret_headers_route(Arc::clone(store))
       {
-        self.inner.route(route).await?;
+        self.shared.inner.route(route).await?;
       }
       Ok(())
     }
@@ -406,6 +414,7 @@ impl Page {
 
     if install_res.is_err() {
       self
+        .shared
         .inner
         .shared()
         .internal_routes_installed
@@ -451,7 +460,7 @@ impl Page {
   ///
   /// Returns an error if the function cannot be exposed to the page.
   pub async fn expose_callback(&self, name: &str, func: crate::events::ExposedFn) -> Result<()> {
-    self.inner.expose_function(name, func).await
+    self.shared.inner.expose_function(name, func).await
   }
 
   /// Expose a Rust binding to the page as `window.<name>(...)`. Like
@@ -465,7 +474,7 @@ impl Page {
   ///
   /// Returns an error if the binding cannot be installed on the page.
   pub async fn expose_binding(&self, name: &str, binding: crate::events::ExposedBinding) -> Result<()> {
-    self.inner.expose_binding(name, binding).await
+    self.shared.inner.expose_binding(name, binding).await
   }
 
   /// Remove a previously exposed function.
@@ -474,7 +483,7 @@ impl Page {
   ///
   /// Returns an error if the function cannot be removed.
   pub async fn remove_exposed_function(&self, name: &str) -> Result<()> {
-    self.inner.remove_exposed_function(name).await
+    self.shared.inner.remove_exposed_function(name).await
   }
 
   // ── Script / Style injection ────────────────────────────────────────────
@@ -490,7 +499,7 @@ impl Page {
   /// `path` cannot be read, or the script fails to load.
   #[track_caller]
   pub fn add_script_tag(
-    self: &Arc<Self>,
+    &self,
   ) -> crate::action::Action<'static, crate::options::AddScriptTagOptions, crate::element_handle::ElementHandle> {
     self.main_frame().add_script_tag()
   }
@@ -505,7 +514,7 @@ impl Page {
   /// `path` cannot be read, or the stylesheet fails to load.
   #[track_caller]
   pub fn add_style_tag(
-    self: &Arc<Self>,
+    &self,
   ) -> crate::action::Action<'static, crate::options::AddStyleTagOptions, crate::element_handle::ElementHandle> {
     self.main_frame().add_style_tag()
   }
@@ -538,8 +547,8 @@ impl Page {
     arg: Option<serde_json::Value>,
   ) -> Result<crate::disposable::Disposable> {
     let source = crate::options::evaluation_script(script, arg.as_ref())?;
-    let identifier = self.inner.add_init_script(&source).await?;
-    let inner = self.inner.clone();
+    let identifier = self.shared.inner.add_init_script(&source).await?;
+    let inner = self.shared.inner.clone();
     Ok(crate::disposable::Disposable::new(move || async move {
       inner.remove_init_script(&identifier).await
     }))
@@ -561,12 +570,13 @@ impl Page {
     let source = crate::options::evaluation_script_exposing(script, &arg.value)?;
     for function in &arg.functions {
       self
+        .shared
         .inner
         .expose_callback(&function.name, Arc::clone(&function.binding))
         .await?;
     }
-    let identifier = self.inner.add_init_script(&source).await?;
-    let inner = self.inner.clone();
+    let identifier = self.shared.inner.add_init_script(&source).await?;
+    let inner = self.shared.inner.clone();
     let names: Vec<String> = arg.functions.into_iter().map(|f| f.name).collect();
     Ok(crate::disposable::Disposable::new(move || async move {
       for name in &names {
@@ -582,6 +592,6 @@ impl Page {
   ///
   /// Returns an error if the init script cannot be removed.
   pub async fn remove_init_script(&self, identifier: &str) -> Result<()> {
-    self.inner.remove_init_script(identifier).await
+    self.shared.inner.remove_init_script(identifier).await
   }
 }

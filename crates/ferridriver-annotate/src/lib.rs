@@ -28,7 +28,7 @@ pub mod verify;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{broadcast, mpsc, watch};
@@ -98,7 +98,7 @@ struct HudSession {
   )>,
 }
 
-type FollowedTabs = Arc<Mutex<Vec<Weak<Page>>>>;
+type FollowedTabs = Arc<Mutex<Vec<ferridriver::page::WeakPage>>>;
 
 impl HudSession {
   fn bind(&self, update: impl FnOnce(&mut HudBinding)) {
@@ -183,7 +183,7 @@ impl AnnotatePageState {
     self.live_hud().is_some()
   }
 
-  async fn mount_hud(&mut self, page: &Arc<Page>, mode: HudMode, binding: HudBinding, follow_tabs: bool) -> Result<()> {
+  async fn mount_hud(&mut self, page: &Page, mode: HudMode, binding: HudBinding, follow_tabs: bool) -> Result<()> {
     let prompt = binding.options.prompt.clone();
     let (handle, event_rx) = start_hud(page, mode, prompt).await?;
     self.hub.prepare_freeze(page).await;
@@ -195,7 +195,7 @@ impl AnnotatePageState {
       .flatten();
     let binding = Arc::new(RwLock::new(binding));
     let worker = tokio::spawn(run_hud_worker(
-      Arc::clone(page),
+      page.clone(),
       handle.clone(),
       event_rx,
       Arc::clone(&binding),
@@ -220,7 +220,7 @@ impl AnnotatePageState {
     if let Some((context, listener, tabs)) = hud.new_tabs {
       context.off(listener);
       let tabs = std::mem::take(&mut *tabs.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-      for tab in tabs.iter().filter_map(Weak::upgrade) {
+      for tab in tabs.iter().filter_map(ferridriver::page::WeakPage::upgrade) {
         Box::pin(disable_mode_b(&tab)).await;
       }
     }
@@ -247,7 +247,7 @@ fn sync_hud(handle: &AnnotateHudHandle, hub: &AnnotationHub) {
 /// Mount the HUD in tabs opened later, so that following a link to a new tab does not leave
 /// the person without it.
 fn follow_new_tabs(
-  page: &Arc<Page>,
+  page: &Page,
   binding: &HudBinding,
   hub: &AnnotationHub,
 ) -> Option<(
@@ -266,7 +266,7 @@ fn follow_new_tabs(
     followed
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .push(Arc::downgrade(&tab));
+      .push(tab.downgrade());
     let (options, on_batch, store) = (options.clone(), on_batch.clone(), Arc::clone(&store));
     tokio::spawn(async move {
       if let Err(err) = Box::pin(mount_followed_tab(&tab, options, store, on_batch)).await {
@@ -278,7 +278,7 @@ fn follow_new_tabs(
 }
 
 async fn mount_followed_tab(
-  tab: &Arc<Page>,
+  tab: &Page,
   options: AnnotateOptions,
   store: Arc<AnnotationStore>,
   on_batch: Option<BatchNotifyFn>,
@@ -302,7 +302,7 @@ async fn mount_followed_tab(
 /// Created under whatever lock guards the browser session; [`Self::wait_for_submit`]
 /// then waits without holding any. Dropping it withdraws the request.
 pub struct CollectSession {
-  page: Arc<Page>,
+  page: Page,
   hub: Arc<AnnotationHub>,
   batches: broadcast::Receiver<AnnotationStoreEvent>,
   cancelled: watch::Receiver<u64>,
@@ -323,9 +323,9 @@ enum CollectEnd {
 }
 
 impl CollectSession {
-  fn new(page: &Arc<Page>, hub: Arc<AnnotationHub>, options: &AnnotateOptions, needs_page: bool) -> Self {
+  fn new(page: &Page, hub: Arc<AnnotationHub>, options: &AnnotateOptions, needs_page: bool) -> Self {
     Self {
-      page: Arc::clone(page),
+      page: page.clone(),
       batches: hub.store().subscribe(),
       cancelled: hub.watch_cancelled(),
       request: Some(hub.begin_remote_collect(options.prompt.clone(), options.timeout_ms)),
@@ -440,7 +440,7 @@ impl Drop for CollectSession {
     if let Some(request) = self.request.take()
       && let Ok(runtime) = tokio::runtime::Handle::try_current()
     {
-      let page = Arc::clone(&self.page);
+      let page = self.page.clone();
       runtime.spawn(async move { Box::pin(settle_collect(&page, request, CollectEnd::Abandoned)).await });
     }
   }
@@ -485,7 +485,7 @@ async fn settle_collect(page: &Page, request: RemoteCollectGuard, end: CollectEn
 /// Returns [`FerriError::Unsupported`] on Lightpanda, `WebKit`, `BiDi`, or Classic `WebDriver`,
 /// or a CDP error if HUD injection fails.
 pub async fn begin_collect(
-  page: &Arc<Page>,
+  page: &Page,
   options: AnnotateOptions,
   on_batch: Option<BatchNotifyFn>,
 ) -> Result<CollectSession> {
@@ -516,7 +516,7 @@ pub async fn begin_collect(
 /// # Errors
 ///
 /// Returns [`FerriError::Unsupported`] for a browser that draws nothing.
-pub async fn begin_remote_collect(page: &Arc<Page>, options: &AnnotateOptions) -> Result<CollectSession> {
+pub async fn begin_remote_collect(page: &Page, options: &AnnotateOptions) -> Result<CollectSession> {
   require_support(page)?;
   let hub = page.annotation_hub().await;
   Ok(CollectSession::new(page, hub, options, false))
@@ -531,7 +531,7 @@ pub async fn begin_remote_collect(page: &Arc<Page>, options: &AnnotateOptions) -
 ///
 /// Returns [`FerriError::Unsupported`] for a browser that draws nothing or the protocol error if the page takes no scripts.
 pub async fn enable_mode_b(
-  page: &Arc<Page>,
+  page: &Page,
   options: AnnotateOptions,
   store: Arc<AnnotationStore>,
   on_batch: Option<BatchNotifyFn>,
@@ -563,7 +563,7 @@ pub async fn disable_mode_b(page: &Page) {
 
 /// Feed HUD events into the hub and mirror hub and store changes back to the HUD.
 async fn run_hud_worker(
-  page: Arc<Page>,
+  page: Page,
   handle: AnnotateHudHandle,
   mut hud_events: mpsc::UnboundedReceiver<HudEvent>,
   binding: Arc<RwLock<HudBinding>>,
@@ -619,21 +619,21 @@ async fn run_hud_worker(
 /// Do what a surface asks of the flow recorder, and see in the background whether a flow it
 /// yields goes wrong again by itself.
 pub(crate) async fn record_flow(
-  page: &Arc<Page>,
+  page: &Page,
   hub: &Arc<AnnotationHub>,
   request: FlowRequest,
   options: &AnnotateOptions,
 ) -> Result<Option<StagedPinView>> {
   let staged = Box::pin(hub.record_flow(page, request, options)).await?;
   if let Some(ref flow) = staged {
-    let (page, hub, pin_id) = (Arc::clone(page), Arc::clone(hub), flow.pin_id.clone());
+    let (page, hub, pin_id) = (page.clone(), Arc::clone(hub), flow.pin_id.clone());
     tokio::spawn(async move { hub.prove_flow(&page, &pin_id).await });
   }
   Ok(staged)
 }
 
 async fn handle_hud_event(
-  page: &Arc<Page>,
+  page: &Page,
   handle: &AnnotateHudHandle,
   hub: &Arc<AnnotationHub>,
   event: HudEvent,

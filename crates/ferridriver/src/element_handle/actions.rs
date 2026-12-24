@@ -1,7 +1,5 @@
 //! Interaction and mutation actions on [`ElementHandle`] (click, fill, check, press, select, upload, screenshot).
 
-use std::sync::Arc;
-
 use crate::error::{FerriError, Result};
 use crate::protocol::SerializedArgument;
 
@@ -207,8 +205,8 @@ impl ElementHandle {
     self.ensure_live()?;
     let request = crate::screenshotter::Request::from(&opts);
     let format = request.validate(None)?;
-    let page = Arc::clone(self.page());
-    page.inner.ensure_engine_injected().await?;
+    let page = self.page().clone();
+    page.inner().ensure_engine_injected().await?;
     let timeout_ms = opts.timeout.unwrap_or_else(|| page.default_timeout());
     let deadline = (timeout_ms > 0).then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms));
     let _turn = page.screenshot_turn().await?;

@@ -42,7 +42,7 @@ async fn set(dispatcher: &BrowserDispatcher, args: Value) -> anyhow::Result<Emul
 }
 
 /// What a document loaded now is shown of each override, by its name.
-async fn shown(page: &std::sync::Arc<Page>, origin: &str) -> anyhow::Result<Value> {
+async fn shown(page: &Page, origin: &str) -> anyhow::Result<Value> {
   page.goto(origin).await?;
   Ok(
     page
@@ -65,7 +65,7 @@ const SAME: &str = "127.0.0.1";
 
 /// Asks for everything at once, and holds the engine to its answer.
 ///
-/// `host` is where the page goes to show it. WebKit gives a new locale to the
+/// `host` is where the page goes to show it. `WebKit` gives a new locale to the
 /// next site, whose process starts with it.
 async fn check(browser: Browser, unsupported: &[&str], host: &str) -> anyhow::Result<()> {
   let origin = serve()?;

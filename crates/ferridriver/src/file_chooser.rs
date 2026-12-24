@@ -86,7 +86,7 @@ impl FileChooser {
   /// the element's own page, so a chooser always reports the page it
   /// lives on.
   #[must_use]
-  pub fn page(&self) -> &Arc<Page> {
+  pub fn page(&self) -> &Page {
     self.inner.element.page()
   }
 

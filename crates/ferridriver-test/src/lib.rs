@@ -9,13 +9,13 @@
 //! use ferridriver_test::prelude::*;
 //!
 //! #[ferritest]
-//! async fn basic_navigation(page: Arc<Page>) {
+//! async fn basic_navigation(page: Page) {
 //!     page.goto("https://example.com").await?;
 //!     expect(&page).to_have_title("Example Domain").await?;
 //! }
 //!
 //! #[ferritest(retries = 2, tag = "smoke")]
-//! async fn login_test(page: Arc<Page>) {
+//! async fn login_test(page: Page) {
 //!     page.goto("https://app.example.com/login").await?;
 //!     page.locator("#email").fill("user@example.com").await?;
 //!     page.locator("#password").fill("password").await?;
@@ -271,7 +271,7 @@ impl<E: std::fmt::Display> IntoExitCode for std::result::Result<std::process::Ex
 /// use ferridriver_test::prelude::*;
 ///
 /// #[ferritest]
-/// async fn my_test(page: Arc<Page>) {
+/// async fn my_test(page: Page) {
 ///     page.goto("/").await?;
 /// }
 ///

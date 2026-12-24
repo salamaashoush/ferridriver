@@ -263,17 +263,17 @@ same workers, same retries, same reporters.
 use ferridriver_test::prelude::*;
 
 #[ferritest]
-async fn loads_homepage(page: Arc<Page>) {
+async fn loads_homepage(page: &Page) {
     page.goto("https://example.com").await?;
-    expect(&page).to_have_title("Example Domain").await?;
+    expect(page).to_have_title("Example Domain").await?;
 }
 
 #[ferritest(retries = 2, tag = "smoke", timeout = "30s")]
-async fn login_flow(page: Arc<Page>) {
+async fn login_flow(page: &Page) {
     page.goto("https://app.example.com/login").await?;
     page.locator("#email").fill("user@example.com").await?;
     page.locator("button[type=submit]").click().await?;
-    expect(&page).to_have_url("/dashboard").await?;
+    expect(page).to_have_url("/dashboard").await?;
 }
 ```
 

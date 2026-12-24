@@ -39,18 +39,18 @@ pub enum ContextEventArg {
   WebError(ferridriver::web_error::WebError),
   Download(ferridriver::download::Download),
   Frame {
-    page: std::sync::Arc<ferridriver::Page>,
+    page: ferridriver::Page,
     frame_id: String,
   },
-  Page(std::sync::Arc<ferridriver::Page>),
+  Page(ferridriver::Page),
   Dialog(ferridriver::dialog::Dialog),
   Console(ferridriver::console_message::ConsoleMessage),
   Request {
-    page: std::sync::Arc<ferridriver::Page>,
+    page: ferridriver::Page,
     request: ferridriver::network::Request,
   },
   Response {
-    page: std::sync::Arc<ferridriver::Page>,
+    page: ferridriver::Page,
     response: ferridriver::network::Response,
   },
   Worker(ferridriver::worker::Worker),

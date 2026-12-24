@@ -11,14 +11,14 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, RwLock, Weak};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use rustc_hash::FxHashMap;
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 
 use ferridriver::cdp_session::CdpSession;
 use ferridriver::error::{FerriError, Result};
-use ferridriver::page::Page;
+use ferridriver::page::{Page, WeakPage};
 use ferridriver::private_world::{PrivateNode, PrivateWorld};
 
 use super::bridge::{RawBatchSubmit, RawPinEvent, RawPinUpdate, resolve_pin, resolve_related};
@@ -97,7 +97,7 @@ impl ResolverPool {
   /// falling back gracefully to the main page's resolver).
   pub(crate) async fn resolve_for_node(
     &mut self,
-    main_page: &Arc<Page>,
+    main_page: &Page,
     node: &PinNode,
     resolve_sources: bool,
   ) -> Option<ResolvedElementProvenance> {
@@ -501,7 +501,7 @@ pub struct AnnotationHub {
   /// Closed flag of the page this hub belongs to, known once it captured something.
   page_closed: OnceLock<Arc<AtomicBool>>,
   /// The page itself, weakly: it owns this hub.
-  page: OnceLock<Weak<Page>>,
+  page: OnceLock<WeakPage>,
   drafts: RwLock<Vec<DraftPin>>,
   freezer: AsyncMutex<Freezer>,
   /// Records the page's browser context while somebody can annotate it.
@@ -588,14 +588,14 @@ impl AnnotationHub {
       .set_drafts(self.id, self.page_closed.get().cloned(), drafts);
   }
 
-  fn bind_page(&self, page: &Arc<Page>) {
+  fn bind_page(&self, page: &Page) {
     let _ = self.page_closed.set(page.inner().shared().closed_flag());
-    let _ = self.page.set(Arc::downgrade(page));
+    let _ = self.page.set(page.downgrade());
   }
 
   /// Take over unsent pins whose page is gone, so a crash, a closed tab, or a restart does
   /// not cost the person what they wrote.
-  pub(crate) async fn adopt_drafts(&self, page: &Arc<Page>) {
+  pub(crate) async fn adopt_drafts(&self, page: &Page) {
     self.bind_page(page);
     let _ops = self.ops.lock().await;
     let orphaned = self.store().take_orphaned_drafts();
@@ -669,7 +669,7 @@ impl AnnotationHub {
   }
 
   /// Start keeping what the person does, for flows and for how they got to a pin.
-  pub(crate) async fn watch_flows(&self, page: &Arc<Page>) {
+  pub(crate) async fn watch_flows(&self, page: &Page) {
     if self.flow_recorder().is_some() {
       return;
     }
@@ -718,7 +718,7 @@ impl AnnotationHub {
   /// Returns an error if the page cannot be recorded or nothing was done.
   pub(crate) async fn record_flow(
     &self,
-    page: &Arc<Page>,
+    page: &Page,
     request: FlowRequest,
     options: &AnnotateOptions,
   ) -> Result<Option<StagedPinView>> {
@@ -748,7 +748,7 @@ impl AnnotationHub {
 
   /// See whether a staged flow goes wrong again by itself and which steps it takes, if it may be
   /// done again without asking.
-  pub(crate) async fn prove_flow(&self, page: &Arc<Page>, pin_id: &str) {
+  pub(crate) async fn prove_flow(&self, page: &Page, pin_id: &str) {
     let recorded = self.taken_flow(pin_id).await;
     let Some(taken) = recorded.filter(|taken| taken.flow.replays_freely()) else {
       return;
@@ -785,12 +785,7 @@ impl AnnotationHub {
     entry.taken.clone()
   }
 
-  async fn stage_flow(
-    &self,
-    page: &Arc<Page>,
-    mut taken: TakenFlow,
-    options: &AnnotateOptions,
-  ) -> Result<StagedPinView> {
+  async fn stage_flow(&self, page: &Page, mut taken: TakenFlow, options: &AnnotateOptions) -> Result<StagedPinView> {
     let _ops = self.ops.lock().await;
     let capture = Capture::take(page).await;
     (taken.flow.viewport_width, taken.flow.viewport_height) = capture.metrics.size;
@@ -848,7 +843,7 @@ impl AnnotationHub {
   }
 
   /// Make the page ready to be frozen. Timers set before this cannot be held.
-  pub(crate) async fn prepare_freeze(&self, page: &Arc<Page>) {
+  pub(crate) async fn prepare_freeze(&self, page: &Page) {
     if let Err(err) = self.freezer.lock().await.install(page).await {
       tracing::debug!(%err, "cannot prepare freezing the page");
     }
@@ -861,7 +856,7 @@ impl AnnotationHub {
   /// # Errors
   ///
   /// Returns a CDP error when the page cannot be reached.
-  pub async fn set_frozen(&self, page: &Arc<Page>, frozen: bool, guard_pointer: bool) -> Result<()> {
+  pub async fn set_frozen(&self, page: &Page, frozen: bool, guard_pointer: bool) -> Result<()> {
     require_support(page)?;
     let result = {
       let mut freezer = self.freezer.lock().await;
@@ -874,7 +869,7 @@ impl AnnotationHub {
   }
 
   /// Hold a document that loaded while the page is frozen.
-  pub(crate) async fn refresh_freeze(&self, page: &Arc<Page>, guard_pointer: bool) {
+  pub(crate) async fn refresh_freeze(&self, page: &Page, guard_pointer: bool) {
     if self.is_frozen() {
       self.freezer.lock().await.refresh(page, guard_pointer).await;
     }
@@ -1009,7 +1004,7 @@ impl AnnotationHub {
   /// Returns [`FerriError::Unsupported`] for a browser that draws nothing, and
   /// [`FerriError::InvalidArgument`] when [`MAX_STAGED_PINS`] are staged already or
   /// nothing is found at the pin's position.
-  pub async fn stage_pin(&self, page: &Arc<Page>, input: PinInput, options: &AnnotateOptions) -> Result<StagedPinView> {
+  pub async fn stage_pin(&self, page: &Page, input: PinInput, options: &AnnotateOptions) -> Result<StagedPinView> {
     require_support(page)?;
     self.bind_page(page);
     let _ops = self.ops.lock().await;
@@ -1152,7 +1147,7 @@ impl AnnotationHub {
   ///
   /// Returns [`FerriError::InvalidArgument`] for an unknown pin, one without an element, or
   /// a malformed change, and a CDP error when the element cannot be reached.
-  pub async fn try_edits(&self, page: &Arc<Page>, pin_id: &str, edits: Vec<EditRequest>) -> Result<StagedPinView> {
+  pub async fn try_edits(&self, page: &Page, pin_id: &str, edits: Vec<EditRequest>) -> Result<StagedPinView> {
     if edits.len() > MAX_EDITS {
       return Err(FerriError::invalid_argument(
         "edits",
@@ -1199,7 +1194,7 @@ impl AnnotationHub {
 
   /// Put elements back that a remote surface changed for pins that are no longer staged.
   async fn revert_tried(&self, entries: Vec<StagedPinEntry>) {
-    let Some(page) = self.page.get().and_then(Weak::upgrade) else {
+    let Some(page) = self.page.get().and_then(WeakPage::upgrade) else {
       return;
     };
     let Ok(world) = PrivateWorld::of(&page).await else {
@@ -1255,7 +1250,7 @@ impl AnnotationHub {
   /// Returns [`FerriError::InvalidArgument`] if no pins are currently staged.
   pub async fn submit_staged(
     &self,
-    page: &Arc<Page>,
+    page: &Page,
     options: &AnnotateOptions,
     on_batch: Option<&BatchNotifyFn>,
   ) -> Result<AnnotationBatch> {
@@ -1265,7 +1260,7 @@ impl AnnotationHub {
 
   async fn submit_where(
     &self,
-    page: &Arc<Page>,
+    page: &Page,
     options: &AnnotateOptions,
     on_batch: Option<&BatchNotifyFn>,
     keep_drafts: bool,
@@ -1306,7 +1301,7 @@ impl AnnotationHub {
   /// for a browser that draws nothing.
   pub async fn submit_one_shot(
     &self,
-    page: &Arc<Page>,
+    page: &Page,
     pins: Vec<PinInput>,
     options: &AnnotateOptions,
     on_batch: Option<&BatchNotifyFn>,
@@ -1340,7 +1335,7 @@ impl AnnotationHub {
   /// Stage a pin dropped or moved to another element in the local HUD.
   pub(crate) async fn stage_hud_pin(
     &self,
-    page: &Arc<Page>,
+    page: &Page,
     raw: &RawPinEvent,
     options: &AnnotateOptions,
   ) -> Result<StagedPinView> {
@@ -1390,7 +1385,7 @@ impl AnnotationHub {
   /// dropped in iframes, on earlier documents, or from remote surfaces.
   pub(crate) async fn submit_hud_batch(
     &self,
-    page: &Arc<Page>,
+    page: &Page,
     submit: RawBatchSubmit,
     options: &AnnotateOptions,
     on_batch: Option<&BatchNotifyFn>,
@@ -1415,7 +1410,7 @@ impl AnnotationHub {
 
   /// Re-measure pins and broadcast a snapshot when any moved, so surfaces that draw over a
   /// video of the page follow scrolling, layout, and navigation.
-  pub async fn refresh_pins(&self, page: &Arc<Page>) {
+  pub async fn refresh_pins(&self, page: &Page) {
     if require_support(page).is_err() {
       return;
     }
@@ -1428,7 +1423,7 @@ impl AnnotationHub {
 
   /// Find the elements of sent pins again. By selector: the agent's edit usually replaced
   /// the element itself.
-  async fn refresh_sent(&self, page: &Arc<Page>) -> bool {
+  async fn refresh_sent(&self, page: &Page) -> bool {
     const MEASURE_JS: &str = r"(pins => {
       const [width, height] = [innerWidth, innerHeight];
       const find = selector => {
@@ -1501,7 +1496,7 @@ impl AnnotationHub {
     moved
   }
 
-  async fn refresh_staged(&self, page: &Arc<Page>) -> bool {
+  async fn refresh_staged(&self, page: &Page) -> bool {
     let pins: Vec<StagedPinEntry> = self.staged.lock().await.pins.clone();
     let metrics = query_viewport_metrics(page).await;
     let url = page.url();
@@ -1587,7 +1582,7 @@ impl AnnotationHub {
 
   async fn capture_pin_from_input(
     &self,
-    page: &Arc<Page>,
+    page: &Page,
     input: PinInput,
     options: &AnnotateOptions,
   ) -> Result<StagedPinEntry> {
@@ -1690,7 +1685,7 @@ impl AnnotationHub {
 
   async fn capture_pin_from_hud(
     &self,
-    page: &Arc<Page>,
+    page: &Page,
     raw: &RawPinEvent,
     options: &AnnotateOptions,
   ) -> Result<StagedPinEntry> {
@@ -1765,7 +1760,7 @@ impl AnnotationHub {
   /// Attach source, CSS, and causal context to a pin whose target is known.
   async fn enrich(
     &self,
-    page: &Arc<Page>,
+    page: &Page,
     mut annotation: Annotation,
     node: Option<PinNode>,
     related: Vec<PinNode>,
@@ -1860,7 +1855,7 @@ impl AnnotationHub {
 
   async fn finalize_entries(
     &self,
-    page: &Arc<Page>,
+    page: &Page,
     entries: Vec<StagedPinEntry>,
     tampered: bool,
     started_at_ms: Option<u64>,

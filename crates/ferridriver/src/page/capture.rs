@@ -48,14 +48,14 @@ impl Page {
   ///
   /// Returns an error if the injection evaluate fails.
   pub async fn ensure_engine_injected(&self) -> Result<()> {
-    self.inner.ensure_engine_injected().await
+    self.shared.inner.ensure_engine_injected().await
   }
 
   /// This page's turn to be captured: one screenshot of a page at a
   /// time. In a browser that draws only the tab in front it is also one
   /// page at a time, and the page is brought to the front for it.
   pub(crate) async fn screenshot_turn(&self) -> Result<ScreenshotTurn<'_>> {
-    let queue = self.screenshot_queue.lock().await;
+    let queue = self.shared.screenshot_queue.lock().await;
     let front = match self.context() {
       Some(context) => context.front_tab_turn().await,
       None => None,
@@ -63,7 +63,7 @@ impl Page {
     let front = match front {
       Some(turn) => {
         let held = turn.lock_owned().await;
-        self.inner.bring_to_front_drawn().await?;
+        self.shared.inner.bring_to_front_drawn().await?;
         Some(held)
       },
       None => None,
@@ -80,7 +80,7 @@ impl Page {
     // the injected selector engine.
     let has_auto_masks = !self.effective_secret_mask_selectors(opts.auto_mask_secrets).is_empty();
     if !opts.mask.is_empty() || has_auto_masks {
-      self.inner.ensure_engine_injected().await?;
+      self.shared.inner.ensure_engine_injected().await?;
     }
     let timeout = opts.timeout.unwrap_or_else(|| self.default_timeout());
     let bytes = crate::operation_budget::scoped(
@@ -107,7 +107,7 @@ impl Page {
   /// # Errors
   ///
   /// Returns an error if the element is not found or screenshot capture fails.
-  pub async fn screenshot_element(self: &Arc<Self>, selector: &str) -> Result<Vec<u8>> {
+  pub async fn screenshot_element(&self, selector: &str) -> Result<Vec<u8>> {
     self.locator(selector).screenshot().await
   }
 
@@ -136,7 +136,7 @@ impl Page {
   /// Implementation of [`Self::pdf`].
   pub(crate) async fn pdf_impl(&self, opts: crate::options::PdfOptions) -> Result<Vec<u8>> {
     let path = opts.path.clone();
-    let bytes = self.inner.pdf(opts).await?;
+    let bytes = self.shared.inner.pdf(opts).await?;
     if let Some(path) = path {
       if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -180,8 +180,8 @@ impl Page {
 
   /// Implementation of [`Self::snapshot_for_ai`].
   pub(crate) async fn snapshot_for_ai_impl(&self, opts: snapshot::SnapshotOptions) -> Result<snapshot::SnapshotForAI> {
-    let mut tracker = self.snapshot_tracker.lock().await;
-    Box::pin(snapshot::build_snapshot_for_ai(&self.inner, &opts, &mut tracker)).await
+    let mut tracker = self.shared.snapshot_tracker.lock().await;
+    Box::pin(snapshot::build_snapshot_for_ai(&self.shared.inner, &opts, &mut tracker)).await
   }
 
   /// Playwright: `page.ariaSnapshot(options?: TimeoutOptions & { mode?: 'ai' |
@@ -194,7 +194,7 @@ impl Page {
   /// Returns an error if the document has no body within the timeout or
   /// the snapshot cannot be built.
   #[track_caller]
-  pub fn aria_snapshot(self: &Arc<Self>) -> crate::action::Action<'_, crate::options::AriaSnapshotOptions, String> {
+  pub fn aria_snapshot(&self) -> crate::action::Action<'_, crate::options::AriaSnapshotOptions, String> {
     let page = self;
     crate::action::Action::new(move |opts: crate::options::AriaSnapshotOptions| {
       Box::pin(async move {
@@ -218,7 +218,7 @@ impl Page {
   /// As [`Self::aria_snapshot`].
   #[track_caller]
   pub fn aria_snapshot_json(
-    self: &Arc<Self>,
+    &self,
   ) -> crate::action::Action<'_, crate::options::AriaSnapshotOptions, Vec<serde_json::Value>> {
     let page = self;
     crate::action::Action::new(move |opts: crate::options::AriaSnapshotOptions| {
@@ -237,7 +237,7 @@ impl Page {
 
   /// Playwright's `body,frameset`, non-strict: a frameset document has
   /// several.
-  fn aria_snapshot_root(self: &Arc<Self>) -> Locator {
+  fn aria_snapshot_root(&self) -> Locator {
     self.locator("body,frameset").first()
   }
 
@@ -255,6 +255,7 @@ impl Page {
         serde_json::json!({ "viewportSize": { "width": width, "height": height } }),
         async {
           self
+            .shared
             .inner
             .emulate_viewport(&crate::options::ViewportConfig {
               width,
@@ -262,7 +263,11 @@ impl Page {
               ..Default::default()
             })
             .await?;
-          *self.viewport.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((width, height));
+          *self
+            .shared
+            .viewport
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((width, height));
           Ok(())
         },
       )
@@ -277,10 +282,10 @@ impl Page {
   ///
   /// Returns an error if the browser refuses to change the viewport.
   pub async fn set_window_size(&self, width: i64, height: i64) -> Result<()> {
-    if !self.inner.has_own_window() {
+    if !self.shared.inner.has_own_window() {
       return self.set_viewport_size(width, height).await;
     }
-    self.inner.fill_window(Some((width, height))).await?;
+    self.shared.inner.fill_window(Some((width, height))).await?;
     self.set_cached_viewport(None);
     Ok(())
   }
@@ -291,12 +296,12 @@ impl Page {
   ///
   /// Returns an error if the browser has no window to maximize.
   pub async fn maximize_window(&self) -> Result<()> {
-    if !self.inner.has_own_window() {
+    if !self.shared.inner.has_own_window() {
       return Err(crate::error::FerriError::unsupported(
         "maximizing needs a headed Chromium or Firefox",
       ));
     }
-    self.inner.fill_window(None).await?;
+    self.shared.inner.fill_window(None).await?;
     self.set_cached_viewport(None);
     Ok(())
   }
@@ -309,21 +314,11 @@ impl Page {
   ///
   /// Returns an error if the click dispatch fails.
   pub async fn click_at(&self, x: f64, y: f64) -> Result<()> {
-    self.inner.click_at(x, y).await?;
-    *self
-      .mouse_position
-      .lock()
-      .map_err(|e| crate::error::FerriError::backend(format!("mouse position lock poisoned: {e}")))? = (x, y);
-    Ok(())
+    self.shared.inner.click_at(x, y).await
   }
 
   pub(crate) async fn click_at_with(&self, x: f64, y: f64, args: &crate::backend::BackendClickArgs) -> Result<()> {
-    self.inner.click_at_with(x, y, args).await?;
-    *self
-      .mouse_position
-      .lock()
-      .map_err(|e| crate::error::FerriError::backend(format!("mouse position lock poisoned: {e}")))? = (x, y);
-    Ok(())
+    self.shared.inner.click_at_with(x, y, args).await
   }
 
   /// Click at specific coordinates with button and click count options.
@@ -332,12 +327,7 @@ impl Page {
   ///
   /// Returns an error if the click dispatch fails.
   pub async fn click_at_opts(&self, x: f64, y: f64, button: &str, click_count: u32) -> Result<()> {
-    self.inner.click_at_opts(x, y, button, click_count).await?;
-    *self
-      .mouse_position
-      .lock()
-      .map_err(|e| crate::error::FerriError::backend(format!("mouse position lock poisoned: {e}")))? = (x, y);
-    Ok(())
+    self.shared.inner.click_at_opts(x, y, button, click_count).await
   }
 
   /// Move the mouse to specific coordinates.
@@ -346,12 +336,7 @@ impl Page {
   ///
   /// Returns an error if the mouse move dispatch fails.
   pub(crate) async fn move_mouse(&self, x: f64, y: f64) -> Result<()> {
-    self.inner.move_mouse(x, y).await?;
-    *self
-      .mouse_position
-      .lock()
-      .map_err(|e| crate::error::FerriError::backend(format!("mouse position lock poisoned: {e}")))? = (x, y);
-    Ok(())
+    self.shared.inner.move_mouse(x, y).await
   }
 
   /// Move the mouse smoothly from one point to another over multiple steps.
@@ -360,12 +345,11 @@ impl Page {
   ///
   /// Returns an error if the mouse move dispatch fails.
   pub async fn move_mouse_smooth(&self, from_x: f64, from_y: f64, to_x: f64, to_y: f64, steps: u32) -> Result<()> {
-    self.inner.move_mouse_smooth(from_x, from_y, to_x, to_y, steps).await?;
-    *self
-      .mouse_position
-      .lock()
-      .map_err(|e| crate::error::FerriError::backend(format!("mouse position lock poisoned: {e}")))? = (to_x, to_y);
-    Ok(())
+    self
+      .shared
+      .inner
+      .move_mouse_smooth(from_x, from_y, to_x, to_y, steps)
+      .await
   }
 
   /// Drag an element matching `source_selector` onto an element matching
@@ -385,11 +369,11 @@ impl Page {
   /// drag-and-drop operation fails.
   #[track_caller]
   pub fn drag_and_drop(
-    self: &Arc<Self>,
+    &self,
     source_selector: &str,
     target_selector: &str,
   ) -> crate::action::Action<'static, crate::options::DragAndDropOptions, ()> {
-    let page = Arc::clone(self);
+    let page = self.clone();
     let source_selector = source_selector.to_string();
     let target_selector = target_selector.to_string();
     crate::action::Action::new(move |opts| {
@@ -399,7 +383,7 @@ impl Page {
 
   /// Implementation of [`Self::drag_and_drop`].
   pub(crate) async fn drag_and_drop_impl(
-    self: &Arc<Self>,
+    &self,
     source_selector: &str,
     target_selector: &str,
     options: Option<crate::options::DragAndDropOptions>,
@@ -420,7 +404,7 @@ impl Page {
   ///
   /// Returns an error if the key down dispatch fails.
   pub(crate) async fn key_down(&self, key: &str) -> Result<()> {
-    self.inner.key_down(key).await
+    self.shared.inner.key_down(key).await
   }
 
   /// Dispatch a keyUp event for a single key.
@@ -429,7 +413,7 @@ impl Page {
   ///
   /// Returns an error if the key up dispatch fails.
   pub(crate) async fn key_up(&self, key: &str) -> Result<()> {
-    self.inner.key_up(key).await
+    self.shared.inner.key_up(key).await
   }
 
   /// Press a key or combo (e.g., "Enter", "Control+a").
@@ -438,7 +422,7 @@ impl Page {
   ///
   /// Returns an error if the key press dispatch fails.
   pub(crate) async fn press_key(&self, key: &str) -> Result<()> {
-    self.inner.press_key(key, 0).await
+    self.shared.inner.press_key(key, 0).await
   }
 
   /// Find element by CSS selector (raw backend access).
@@ -447,7 +431,7 @@ impl Page {
   ///
   /// Returns an error if the element is not found.
   pub async fn find_element(&self, selector: &str) -> Result<crate::backend::AnyElement> {
-    self.inner.find_element(selector).await
+    self.shared.inner.find_element(selector).await
   }
 
   // ── Emulation ───────────────────────────────────────────────────────────
@@ -484,7 +468,7 @@ impl Page {
     opts: &crate::options::BrowserContextOptions,
     pre_doc_only: bool,
   ) -> Result<()> {
-    Box::pin(self.inner.apply_context_options(opts)).await?;
+    Box::pin(self.shared.inner.apply_context_options(opts)).await?;
     // Purely host-side: no protocol command carries it, the selector
     // methods just read it when they build their locator.
     if let Some(strict) = opts.strict_selectors {
@@ -502,15 +486,22 @@ impl Page {
       self.set_auto_mask_secrets(opts.effective_auto_mask_secrets());
     }
     if opts.scoped_secrets.is_some() {
-      self.inner.shared().set_scoped_secrets(opts.scoped_secrets.clone());
+      self
+        .shared
+        .inner
+        .shared()
+        .set_scoped_secrets(opts.scoped_secrets.clone());
     }
     if let Some(ref hook) = opts.heal_hook {
       self.set_heal_hook(Some(Arc::clone(hook)));
     }
     // Track the emulated viewport for the sync `viewport_size` accessor
     // (`viewport: null` opts out — the accessor then reports None).
-    *self.viewport.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-      opts.resolved_viewport().map(|vp| (vp.width, vp.height));
+    *self
+      .shared
+      .viewport
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner) = opts.resolved_viewport().map(|vp| (vp.width, vp.height));
     // Also stash the bag in shared state so subsequent reads (e.g.
     // `page.goto` resolving against the context's `baseURL`,
     // `request` fixture's per-request base URL) see the same values
@@ -519,7 +510,7 @@ impl Page {
     // bag stored at `BrowserContext` creation time stays empty,
     // leaving relative `page.goto('/route')` to fail with "Cannot
     // navigate to invalid URL".
-    if let Some(ctx) = self.context_ref.as_ref() {
+    if let Some(ctx) = self.shared.context_ref.as_ref() {
       let composite = ctx.key.to_composite();
       let state = ctx.state.read().await;
       let mut bag = state.get_context_options(&composite).unwrap_or_default();
@@ -605,7 +596,7 @@ impl Page {
   /// Implementation of [`Self::emulate_media`]. Each call is a partial
   /// update: `{colorScheme: 'dark'}` then `{media: 'print'}` keeps both.
   pub(crate) async fn emulate_media_impl(&self, opts: &crate::options::EmulateMediaOptions) -> Result<()> {
-    self.inner.emulate_media(opts).await
+    self.shared.inner.emulate_media(opts).await
   }
 
   /// Enable or disable JavaScript execution.
@@ -627,7 +618,7 @@ impl Page {
       .traced(
         "setExtraHTTPHeaders",
         serde_json::json!({ "headers": headers.keys().collect::<Vec<_>>() }),
-        self.inner.set_extra_http_headers(&headers),
+        self.shared.inner.set_extra_http_headers(&headers),
       )
       .await
   }
@@ -640,7 +631,7 @@ impl Page {
   ///
   /// Returns an error if the backend cannot apply the credentials.
   pub async fn set_http_credentials(&self, creds: Option<Vec<crate::options::HttpCredentials>>) -> Result<()> {
-    self.inner.set_http_credentials(creds).await
+    self.shared.inner.set_http_credentials(creds).await
   }
 
   // ── Tracing ─────────────────────────────────────────────────────────────
@@ -656,7 +647,7 @@ impl Page {
   /// [`crate::error::FerriError::Unsupported`] on the `BiDi` and `WebKit`
   /// backends, whose protocols have no `Tracing` domain.
   pub async fn start_tracing(&self, categories: Option<&[String]>) -> Result<()> {
-    self.inner.start_tracing(categories).await
+    self.shared.inner.start_tracing(categories).await
   }
 
   /// End the trace and return the raw UTF-8 Chrome trace JSON bytes directly
@@ -670,7 +661,7 @@ impl Page {
   /// [`crate::error::FerriError::Unsupported`] on non-CDP backends, or a
   /// protocol/timeout error while stopping or reading the stream.
   pub async fn stop_tracing_raw(&self) -> Result<Vec<u8>> {
-    self.inner.stop_tracing_raw().await
+    self.shared.inner.stop_tracing_raw().await
   }
 
   /// End the trace and return every event recorded, in wire order.
@@ -682,7 +673,7 @@ impl Page {
   ///
   /// [`crate::error::FerriError::Unsupported`] on the `BiDi` and `WebKit` backends.
   pub async fn stop_tracing(&self) -> Result<Vec<serde_json::Value>> {
-    self.inner.stop_tracing().await
+    self.shared.inner.stop_tracing().await
   }
 
   // ── CPU Profiling ──────────────────────────────────────────────────────
@@ -696,7 +687,7 @@ impl Page {
   /// [`crate::error::FerriError::Unsupported`] on non-CDP backends, or a
   /// protocol error from the browser.
   pub async fn start_cpu_profile(&self) -> Result<()> {
-    self.inner.start_cpu_profile().await
+    self.shared.inner.start_cpu_profile().await
   }
 
   /// Stop V8 CPU profiling (`Profiler.stop` + `Profiler.disable`) and return
@@ -709,7 +700,7 @@ impl Page {
   /// [`crate::error::FerriError::Unsupported`] on non-CDP backends, or a
   /// protocol error from the browser.
   pub async fn stop_cpu_profile(&self) -> Result<serde_json::Value> {
-    self.inner.stop_cpu_profile().await
+    self.shared.inner.stop_cpu_profile().await
   }
 
   /// Get performance metrics from the page.
@@ -718,7 +709,7 @@ impl Page {
   ///
   /// Returns an error if metrics cannot be retrieved.
   pub async fn metrics(&self) -> Result<Vec<crate::backend::MetricData>> {
-    self.inner.metrics().await
+    self.shared.inner.metrics().await
   }
 
   // ── Storage State ──────────────────────────────────────────────────────
@@ -740,7 +731,7 @@ impl Page {
   ///
   /// Returns an error if cookies or localStorage cannot be retrieved.
   pub async fn storage_state(&self) -> Result<serde_json::Value> {
-    let cookies = self.inner.get_cookies().await?;
+    let cookies = self.shared.inner.get_cookies().await?;
     let cookies_json: Vec<serde_json::Value> = cookies
       .iter()
       .map(|c| {
@@ -760,6 +751,7 @@ impl Page {
 
     // Get the current origin for localStorage grouping.
     let origin = self
+      .shared
       .inner
       .evaluate("location.origin")
       .await
@@ -772,7 +764,7 @@ impl Page {
     let storage_js = r"JSON.stringify(
       Object.keys(localStorage).map(k => ({ name: k, value: localStorage.getItem(k) }))
     )";
-    let storage_r = self.inner.evaluate(storage_js).await.ok().flatten();
+    let storage_r = self.shared.inner.evaluate(storage_js).await.ok().flatten();
     let local_storage: Vec<serde_json::Value> = storage_r
       .and_then(|v| v.as_str().and_then(|s| serde_json::from_str(s).ok()))
       .unwrap_or_default();
@@ -815,7 +807,7 @@ impl Page {
   /// Add the cookies of a storage state to this page's context.
   pub(crate) async fn restore_cookies(&self, state: &serde_json::Value) -> Result<()> {
     for cookie in crate::context::storage::parse_storage_cookies(state) {
-      self.inner.set_cookie(cookie).await?;
+      self.shared.inner.set_cookie(cookie).await?;
     }
     Ok(())
   }
@@ -826,6 +818,7 @@ impl Page {
   /// origin's own server need not answer at its root.
   pub(crate) async fn goto_blank_origin(&self, origin: &str) -> Result<()> {
     let current_origin = self
+      .shared
       .inner
       .evaluate("location.origin")
       .await
@@ -847,6 +840,7 @@ impl Page {
     });
     let handler_id = crate::route::route_handler_id(&handler);
     match self
+      .shared
       .inner
       .route(crate::route::RegisteredRoute::new(matcher.clone(), handler, Some(1)))
       .await
@@ -856,6 +850,7 @@ impl Page {
       // of the origin has to be the origin's own.
       Err(error) if error.is_unsupported() => {
         return self
+          .shared
           .inner
           .goto(origin, crate::backend::NavLifecycle::Load, 10_000, None)
           .await
@@ -864,10 +859,12 @@ impl Page {
       Err(error) => return Err(error),
     }
     let navigation = self
+      .shared
       .inner
       .goto(origin, crate::backend::NavLifecycle::Load, 10_000, None)
       .await;
     let cleanup = self
+      .shared
       .inner
       .unroute(&matcher, crate::route::RouteScope::Page, Some(handler_id))
       .await;
@@ -892,10 +889,10 @@ impl Page {
       |entry| super::storage_encoding::upgraded(entry.clone()).to_string(),
     );
     let restore = crate::selectors::storage_script_call(
-      self.inner.kind(),
+      self.shared.inner.kind(),
       &format!("script.restore({entry}, {clear}).then(() => true)"),
     );
-    self.inner.evaluate(&restore).await?;
+    self.shared.inner.evaluate(&restore).await?;
     Ok(())
   }
 }

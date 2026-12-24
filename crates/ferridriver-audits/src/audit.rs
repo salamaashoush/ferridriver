@@ -14,7 +14,6 @@
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use crate::{
   AuditBudget, AuditCategory, AuditMetrics, AuditReport, AuditScores, BudgetViolation, PageQualityOptions,
@@ -494,7 +493,7 @@ fn build_unified_report(
   }
 }
 
-pub(crate) async fn analyze_performance_impl(page: &Arc<Page>, opts: PerformanceOptions) -> Result<PerformanceReport> {
+pub(crate) async fn analyze_performance_impl(page: &Page, opts: PerformanceOptions) -> Result<PerformanceReport> {
   let mut js_cov_started = false;
   let mut css_cov_started = false;
 
@@ -578,7 +577,7 @@ pub(crate) async fn analyze_performance_impl(page: &Arc<Page>, opts: Performance
     .map_err(|e| FerriError::backend(format!("failed to analyze performance trace: {e}")))
 }
 
-async fn cleanup_coverage(page: &Arc<Page>, js_started: bool, css_started: bool) {
+async fn cleanup_coverage(page: &Page, js_started: bool, css_started: bool) {
   if !js_started && !css_started {
     return;
   }
@@ -591,7 +590,7 @@ async fn cleanup_coverage(page: &Arc<Page>, js_started: bool, css_started: bool)
   }
 }
 
-pub(crate) async fn audit_impl(page: &Arc<Page>, opts: AuditOptions) -> Result<UnifiedAuditReport> {
+pub(crate) async fn audit_impl(page: &Page, opts: AuditOptions) -> Result<UnifiedAuditReport> {
   let saved_viewport = if opts.emulate_viewport {
     let current = page.viewport_size();
     let (target_w, target_h) = preset_viewport(opts.preset);
@@ -615,7 +614,7 @@ pub(crate) async fn audit_impl(page: &Arc<Page>, opts: AuditOptions) -> Result<U
   outcome
 }
 
-async fn run_audit_body(page: &Arc<Page>, opts: AuditOptions) -> Result<UnifiedAuditReport> {
+async fn run_audit_body(page: &Page, opts: AuditOptions) -> Result<UnifiedAuditReport> {
   let selected = ResolvedCategories::from_selection(&opts.categories);
 
   let performance = if selected.performance() {

@@ -402,7 +402,7 @@ impl TestPlanBuilder {
 #[derive(Clone)]
 pub struct TestFixtures {
   pub browser: Arc<ferridriver::Browser>,
-  pub page: Arc<ferridriver::Page>,
+  pub page: ferridriver::Page,
   pub context: Arc<ferridriver::context::ContextRef>,
   pub request: Arc<ferridriver::http_client::HttpClient>,
   pub test_info: Arc<TestInfo>,

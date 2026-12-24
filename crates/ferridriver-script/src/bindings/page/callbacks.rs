@@ -388,7 +388,7 @@ pub(crate) enum PageEventMsg {
   Event {
     id: u64,
     remove_after: bool,
-    page: Arc<Page>,
+    page: Page,
     event: ferridriver::events::PageEvent,
   },
   /// A marker the pump answers when it reaches it. Everything queued

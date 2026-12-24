@@ -19,12 +19,12 @@ pub struct SecretsJs {
   #[qjs(skip_trace)]
   store: Arc<ScopedSecretStore>,
   #[qjs(skip_trace)]
-  page: Option<Arc<Page>>,
+  page: Option<Page>,
 }
 
 impl SecretsJs {
   #[must_use]
-  pub fn new(store: Arc<ScopedSecretStore>, page: Option<Arc<Page>>) -> Self {
+  pub fn new(store: Arc<ScopedSecretStore>, page: Option<Page>) -> Self {
     Self { store, page }
   }
 }

@@ -280,7 +280,7 @@ impl McpServer {
 
 /// Evaluate [`HIDDEN_TEXT_PROBE_JS`] on the page to collect visually concealed DOM
 /// text payloads (best-effort; returns an empty list on error).
-async fn probe_hidden_texts(page: &std::sync::Arc<Page>) -> Vec<String> {
+async fn probe_hidden_texts(page: &Page) -> Vec<String> {
   let Ok(res) = page
     .evaluate(
       HIDDEN_TEXT_PROBE_JS,

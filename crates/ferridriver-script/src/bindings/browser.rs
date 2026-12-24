@@ -278,10 +278,10 @@ crate::bindings::macros::qjs_impl! {
     page: Opt<Value<'js>>,
     options: Opt<Value<'js>>,
   ) -> rquickjs::Result<()> {
-    let (page_arc, opts_val) = match (page.0, options.0) {
+    let (traced, opts_val) = match (page.0, options.0) {
       (Some(first), second) if !first.is_undefined() && !first.is_null() => {
         if let Ok(cls) = Class::<crate::bindings::page::PageJs>::from_value(&first) {
-          (Some(cls.borrow().inner_arc()), second)
+          (Some(cls.borrow().page().clone()), second)
         } else if second.is_none() || second.as_ref().is_some_and(|v| v.is_undefined() || v.is_null()) {
           // Allow ergonomic `browser.startTracing({ path, ... })` as well as `(undefined, opts)`.
           (None, Some(first))
@@ -308,7 +308,7 @@ crate::bindings::macros::qjs_impl! {
     };
     self
       .inner
-      .start_tracing(page_arc.as_deref(), core_opts)
+      .start_tracing(traced.as_ref(), core_opts)
       .await
       .into_js_with(&ctx)
   }

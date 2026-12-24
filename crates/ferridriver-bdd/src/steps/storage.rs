@@ -17,11 +17,11 @@ async fn assert_storage_equals(
   key: &str,
   expected: &str,
 ) -> Result<(), StepError> {
-  let page = std::sync::Arc::clone(world.page()?);
+  let page = world.page()?.clone();
   let arg = strings(&[key])?;
   let expr = format!("([key]) => {storage_obj}.getItem(key)");
   expect_poll(move || {
-    let p = std::sync::Arc::clone(&page);
+    let p = page.clone();
     let arg = arg.clone();
     let expr = expr.clone();
     async move {

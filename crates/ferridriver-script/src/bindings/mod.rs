@@ -189,7 +189,7 @@ pub fn define_classes(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
 /// # Errors
 ///
 /// When creating the `Page` instance or setting the global fails.
-pub fn install_page(ctx: &Ctx<'_>, page: Arc<ferridriver::Page>, vm: ferrijs::VmHandle) -> rquickjs::Result<()> {
+pub fn install_page(ctx: &Ctx<'_>, page: ferridriver::Page, vm: ferrijs::VmHandle) -> rquickjs::Result<()> {
   install_page_on(ctx, &ctx.globals(), page, vm)?;
   crate::bindings::runtime::mirror_global(ctx, "page")
 }
@@ -208,10 +208,10 @@ pub fn install_page(ctx: &Ctx<'_>, page: Arc<ferridriver::Page>, vm: ferrijs::Vm
 pub fn install_page_on<'js>(
   ctx: &Ctx<'js>,
   target: &rquickjs::Object<'js>,
-  page: Arc<ferridriver::Page>,
+  page: ferridriver::Page,
   vm: ferrijs::VmHandle,
 ) -> rquickjs::Result<()> {
-  let js_page = Class::instance(ctx.clone(), PageJs::new_with_vm(Arc::clone(&page), vm))?;
+  let js_page = Class::instance(ctx.clone(), PageJs::new_with_vm(page.clone(), vm))?;
   identity::adopt_page(ctx, &js_page, page);
   target.set("page", js_page)?;
   // Native page-callbacks registry (context userdata): route handlers,
@@ -321,7 +321,7 @@ pub fn install_artifacts(ctx: &Ctx<'_>, sandbox: Arc<crate::output_dir::OutputDi
 pub fn install_secrets(
   ctx: &Ctx<'_>,
   store: Arc<ferridriver::secret_fill::ScopedSecretStore>,
-  page: Option<Arc<ferridriver::Page>>,
+  page: Option<ferridriver::Page>,
 ) -> rquickjs::Result<()> {
   let js_secrets = Class::instance(ctx.clone(), SecretsJs::new(store, page))?;
   ctx.globals().set("secrets", js_secrets)?;

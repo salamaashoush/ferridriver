@@ -112,7 +112,7 @@ impl BrowserWorld {
   /// # Errors
   ///
   /// When the scenario did not request browser fixtures.
-  pub fn page(&self) -> Result<&Arc<Page>, crate::step::StepError> {
+  pub fn page(&self) -> Result<&Page, crate::step::StepError> {
     Ok(&self.fixtures()?.page)
   }
 
@@ -121,7 +121,7 @@ impl BrowserWorld {
   /// # Errors
   ///
   /// When the scenario did not request browser fixtures.
-  pub fn set_page(&mut self, page: Arc<Page>) -> Result<(), crate::step::StepError> {
+  pub fn set_page(&mut self, page: Page) -> Result<(), crate::step::StepError> {
     self.fixtures_mut()?.page = page;
     Ok(())
   }

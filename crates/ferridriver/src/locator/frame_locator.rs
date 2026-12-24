@@ -80,7 +80,7 @@ impl FrameLocator {
   pub fn locator(&self, selector_or_locator: impl Into<crate::options::LocatorLike>) -> Locator {
     match selector_or_locator.into() {
       crate::options::LocatorLike::Selector(selector) => self.child(&selector),
-      crate::options::LocatorLike::Locator(inner) if Arc::ptr_eq(self.frame.page_arc(), inner.frame.page_arc()) => {
+      crate::options::LocatorLike::Locator(inner) if self.frame.page() == inner.frame.page() => {
         self.child(&inner.selector)
       },
       crate::options::LocatorLike::Locator(_) => self.child("internal:cross-frame-error=true"),
@@ -674,7 +674,7 @@ fn merge_iframe_children(
 /// injected script ships (`renderAriaSnapshotAsYaml`).
 pub(super) async fn render_aria_snapshot(frame: &crate::frame::Frame, json: &[serde_json::Value]) -> Result<String> {
   let frame_id = (!frame.is_main_frame()).then(|| frame.id().to_string());
-  selectors::ensure_aria_support(frame.page_arc().inner(), frame_id.as_deref()).await?;
+  selectors::ensure_aria_support(frame.page().inner(), frame_id.as_deref()).await?;
   let literal =
     serde_json::to_string(&serde_json::to_string(json).map_err(|e| crate::error::FerriError::Json(e.to_string()))?)
       .map_err(|e| crate::error::FerriError::Json(e.to_string()))?;
@@ -715,13 +715,13 @@ async fn aria_child_snapshot(
   if !marked {
     return Ok(None);
   }
-  let page = frame.page_arc();
+  let page = frame.page();
   let frame_id: Option<&str> = if frame.is_main_frame() { None } else { Some(frame.id()) };
   let sel = format!("[{ARIA_FRAME_ATTR}=\"{refv}\"]");
   let Ok(iframe_node) = selectors::query_one(page.inner(), &sel, false, frame_id).await else {
     return Ok(None);
   };
-  let iframe_handle = crate::element_handle::ElementHandle::from_any_element(Arc::clone(page), iframe_node).await?;
+  let iframe_handle = crate::element_handle::ElementHandle::from_any_element(page.clone(), iframe_node).await?;
   let Some(child_frame) = iframe_handle.content_frame().await? else {
     return Ok(None);
   };
@@ -741,7 +741,7 @@ async fn aria_child_snapshot(
   let copts = aria_opts_json(mode, child_depth, boxes);
   let offset = aria_frame_offset(&child_frame, boxes).await?;
   let child_frame_id = (!child_frame.is_main_frame()).then(|| child_frame.id().to_string());
-  selectors::ensure_aria_support(child_frame.page_arc().inner(), child_frame_id.as_deref()).await?;
+  selectors::ensure_aria_support(child_frame.page().inner(), child_frame_id.as_deref()).await?;
   let body_js = format!(
     "async () => {{
       if (!document.body) {{

@@ -4,7 +4,6 @@
 //! frame to script goes through here.
 
 use std::cell::RefCell;
-use std::sync::Arc;
 
 use ferridriver::{Frame, Page};
 use rquickjs::{Class, Ctx, JsLifetime, Persistent};
@@ -16,7 +15,7 @@ use crate::bindings::page::PageJs;
 
 #[derive(Default)]
 struct Wrappers {
-  pages: Vec<(Arc<Page>, Persistent<Class<'static, PageJs>>)>,
+  pages: Vec<(Page, Persistent<Class<'static, PageJs>>)>,
   frames: Vec<(Frame, Persistent<Class<'static, FrameJs>>)>,
   dialogs: Vec<(ferridriver::dialog::Dialog, Persistent<Class<'static, DialogJs>>)>,
   workers: Vec<(
@@ -38,7 +37,7 @@ impl Wrappers {
     self.android_devices.retain(|(device, _)| !device.is_closed());
     self
       .frames
-      .retain(|(frame, _)| !frame.is_detached() && !frame.page_arc().is_closed());
+      .retain(|(frame, _)| !frame.is_detached() && !frame.page().is_closed());
     // A closed dialog is kept a while: its `dialogclosed` event may still
     // be on its way to script, and must hand over the same object.
     while self.dialogs.len() > MAX_CLOSED_DIALOGS {
@@ -90,7 +89,7 @@ pub(crate) fn android_device_object<'js>(
 }
 
 /// The page's object, made on first sight.
-pub(crate) fn page_object<'js>(ctx: &Ctx<'js>, page: Arc<Page>) -> rquickjs::Result<Class<'js, PageJs>> {
+pub(crate) fn page_object<'js>(ctx: &Ctx<'js>, page: Page) -> rquickjs::Result<Class<'js, PageJs>> {
   let key = page.backend_page_id();
   let known = with_wrappers(ctx, |w| {
     w.pages
@@ -101,17 +100,14 @@ pub(crate) fn page_object<'js>(ctx: &Ctx<'js>, page: Arc<Page>) -> rquickjs::Res
   if let Some(object) = known {
     return object.restore(ctx);
   }
-  let object = Class::instance(
-    ctx.clone(),
-    crate::bindings::page::pagejs_for_ctx(ctx, Arc::clone(&page)),
-  )?;
+  let object = Class::instance(ctx.clone(), crate::bindings::page::pagejs_for_ctx(ctx, page.clone()))?;
   adopt_page(ctx, &object, page);
   Ok(object)
 }
 
 /// Record `object` as the page's object, for a page whose object was made
 /// before anything asked for it.
-pub(crate) fn adopt_page<'js>(ctx: &Ctx<'js>, object: &Class<'js, PageJs>, page: Arc<Page>) {
+pub(crate) fn adopt_page<'js>(ctx: &Ctx<'js>, object: &Class<'js, PageJs>, page: Page) {
   let saved = Persistent::save(ctx, object.clone());
   with_wrappers(ctx, |w| {
     w.prune();
@@ -121,11 +117,11 @@ pub(crate) fn adopt_page<'js>(ctx: &Ctx<'js>, object: &Class<'js, PageJs>, page:
 
 /// The frame's object, made on first sight.
 pub(crate) fn frame_object<'js>(ctx: &Ctx<'js>, frame: Frame) -> rquickjs::Result<Class<'js, FrameJs>> {
-  let page_key = frame.page_arc().backend_page_id();
+  let page_key = frame.page().backend_page_id();
   let known = with_wrappers(ctx, |w| {
     w.frames
       .iter()
-      .find(|(f, _)| f.id() == frame.id() && f.page_arc().backend_page_id() == page_key)
+      .find(|(f, _)| f.id() == frame.id() && f.page().backend_page_id() == page_key)
       .map(|(_, object)| object.clone())
   });
   if let Some(object) = known {

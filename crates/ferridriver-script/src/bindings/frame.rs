@@ -27,7 +27,7 @@ impl FrameJs {
   }
 
   fn backend_page_id(&self) -> usize {
-    self.inner.page_arc().backend_page_id()
+    self.inner.page().backend_page_id()
   }
 }
 
@@ -130,7 +130,7 @@ crate::bindings::macros::qjs_impl! {
           let opts = crate::bindings::page::parse_goto_options(&ctx, options)?;
           let response = self.inner.goto(&url).maybe_options(opts).await.into_js_with(&ctx)?;
           Ok(response.map(|r| {
-            crate::bindings::network::ResponseJs::new_with_page(r, std::sync::Arc::clone(self.inner.page_arc()))
+            crate::bindings::network::ResponseJs::new_with_page(r, self.inner.page().clone())
           }))
         })
         .await
@@ -177,7 +177,7 @@ crate::bindings::macros::qjs_impl! {
       let opts = crate::bindings::convert::arm_now(&ctx, || {
         crate::bindings::page::parse_wait_for_navigation_options(&ctx, &options)
       });
-      let page = std::sync::Arc::clone(self.inner.page_arc());
+      let page = self.inner.page().clone();
       rquickjs::promise::Promised::from(call_site.scope(async move {
         let opts = opts.map_err(|deferred| deferred.raise(&ctx))?;
         let response = navigation.options(opts).await.into_js_with(&ctx)?;
@@ -197,7 +197,7 @@ crate::bindings::macros::qjs_impl! {
       &self,
       ctx: rquickjs::Ctx<'js>,
     ) -> rquickjs::Result<rquickjs::Class<'js, crate::bindings::page::PageJs>> {
-      crate::bindings::identity::page_object(&ctx, std::sync::Arc::clone(self.inner.page_arc()))
+      crate::bindings::identity::page_object(&ctx, self.inner.page().clone())
     }
   }
 }

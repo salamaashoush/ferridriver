@@ -69,7 +69,7 @@ fn reject_conflicting_state_flags(args: &cli::RunArgs) -> anyhow::Result<()> {
 
 /// What `--instance` provisioned, split into the pieces `RunContext` takes.
 struct RunBrowser {
-  page: Option<Arc<ferridriver::Page>>,
+  page: Option<ferridriver::Page>,
   context: Option<Arc<ferridriver::context::ContextRef>>,
   browser: Option<Arc<ferridriver::Browser>>,
   /// The browser this process must close when the script ends, kept separate

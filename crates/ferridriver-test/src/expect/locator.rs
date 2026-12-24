@@ -5,7 +5,6 @@
 //! [`ferridriver_expect`] (single source of truth).
 
 use std::future::Future;
-use std::sync::Arc;
 use std::time::Duration;
 
 use ferridriver::Locator;
@@ -113,7 +112,7 @@ where
     "isNot": ctx.is_not,
     "timeout": u64::try_from(meta.timeout.as_millis()).unwrap_or(u64::MAX),
   });
-  let result = poll_traced(Some(&**locator.page()), params, meta.timeout, ctx, check).await;
+  let result = poll_traced(Some(locator.page()), params, meta.timeout, ctx, check).await;
   finalize_poll_result(result, meta)
 }
 
@@ -372,7 +371,7 @@ pub async fn capture_with_options(
 ///
 /// Forwards the capture failure, with the option that caused it named.
 pub async fn capture_page_with_options(
-  page: &Arc<ferridriver::Page>,
+  page: &ferridriver::Page,
   options: &ScreenshotMatcherOptions,
 ) -> Result<Vec<u8>, TestFailure> {
   capture_target(page, None, options).await
@@ -557,6 +556,8 @@ fn crop_image_to_clip(
 
 #[cfg(test)]
 mod snapshot_info_tests {
+  use std::sync::Arc;
+
   use super::*;
 
   fn tiny_png() -> Vec<u8> {

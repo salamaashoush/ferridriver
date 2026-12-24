@@ -32,7 +32,7 @@ impl Frame {
 
   /// The injected engine's `documentContent`, which `page.content` shares.
   pub(crate) async fn content_impl(&self, opts: crate::options::ContentOptions) -> Result<String> {
-    self.page.inner.ensure_engine_injected().await?;
+    self.page.inner().ensure_engine_injected().await?;
     let include_shadow = opts.include_shadow.unwrap_or(false);
     let r = self
       .backend_eval_expr(&format!("window.__fd._injected.documentContent({include_shadow})"))
@@ -479,7 +479,7 @@ impl Frame {
       let state = if self.is_main_frame() {
         match wait_until {
           crate::options::LoadState::Commit => {
-            self.page.inner.set_content(html).await?;
+            self.page.inner().set_content(html).await?;
             need_frame_tree |= Self::html_may_create_subframes(html);
             None
           },
@@ -489,7 +489,7 @@ impl Frame {
             // (BiDi/WebKit), skipping both a second eval RTT and `Page.getFrameTree`
             // on subframe-free documents.
             let dcl = wait_until == crate::options::LoadState::DomContentLoaded;
-            match self.page.inner.set_content_and_check(html, dcl).await? {
+            match self.page.inner().set_content_and_check(html, dcl).await? {
               Some(v) if v.as_i64() == Some(1) => None,
               Some(v) if v.as_i64() == Some(2) => {
                 need_frame_tree = true;
@@ -502,7 +502,7 @@ impl Frame {
             }
           },
           crate::options::LoadState::NetworkIdle => {
-            self.page.inner.set_content(html).await?;
+            self.page.inner().set_content(html).await?;
             need_frame_tree = true;
             Some(wait_until)
           },
@@ -548,7 +548,7 @@ impl Frame {
       // Only re-fetch the frame tree when subframes exist (or existed before
       // this setContent) — avoids a sequential `Page.getFrameTree` RTT on the
       // common subframe-free `setContent` path.
-      if need_frame_tree && let Ok(infos) = self.page.inner.get_frame_tree().await {
+      if need_frame_tree && let Ok(infos) = self.page.inner().get_frame_tree().await {
         self.page.reseed_frames(infos);
       }
       Ok(())

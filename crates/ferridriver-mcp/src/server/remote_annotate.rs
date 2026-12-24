@@ -279,7 +279,7 @@ fn resolve_page_for_remote<'a>(
   server: &'a McpServer,
   session: &'a str,
   target: Option<&'a str>,
-) -> BoxFuture<'a, Result<Arc<ferridriver::Page>, Response>> {
+) -> BoxFuture<'a, Result<ferridriver::Page, Response>> {
   Box::pin(async move {
     if let Some(page) = open_page(server, session, target).await {
       return Ok(page);
@@ -315,7 +315,7 @@ fn resolve_page_for_remote<'a>(
 }
 
 /// Like [`resolve_page_for_remote`], but never opens a page.
-async fn open_page(server: &McpServer, session: &str, target: Option<&str>) -> Option<Arc<ferridriver::Page>> {
+async fn open_page(server: &McpServer, session: &str, target: Option<&str>) -> Option<ferridriver::Page> {
   match target {
     Some(target) => server.page_by_target(session, target).await,
     None => server.existing_page(session).await,
@@ -327,7 +327,7 @@ struct SseStreamState {
   server: McpServer,
   session: String,
   target: Option<String>,
-  page: Arc<ferridriver::Page>,
+  page: ferridriver::Page,
   _guard: ExternalSurfaceGuard,
   pending_snapshot: Option<AnnotationHubEvent>,
   rx: broadcast::Receiver<AnnotationHubEvent>,
@@ -341,7 +341,7 @@ impl SseStreamState {
     server: McpServer,
     session: String,
     target: Option<String>,
-    page: Arc<ferridriver::Page>,
+    page: ferridriver::Page,
     shutdown: CancellationToken,
   ) -> Self {
     let store = server.annotation_store(&session);

@@ -26,14 +26,15 @@ use crate::observed::ObservedBuffers;
 use crate::web_error::{ErrorDetails, WebError};
 use ferridriver_driver::event_sink::{FrameSignal, PageEventSink, PageLifecycleSignal};
 
-/// Type-erased `Weak<crate::page::Page>` that breaks the recursive
+/// Type-erased `crate::page::WeakPage` that breaks the recursive
 /// `AnyPage -> SharedPageState -> {Dialog, Download, PageBackref, ...} -> Page -> AnyPage`
 /// auto-trait proof cycle so `rustc` proves `Send + Sync` in O(1) depth.
 #[derive(Clone, Default)]
 pub(crate) struct ErasedWeakPage(Option<Weak<dyn Any + Send + Sync>>);
 
 impl ErasedWeakPage {
-  pub(crate) fn from_weak(weak: Weak<crate::page::Page>) -> Self {
+  pub(crate) fn from_weak(weak: crate::page::WeakPage) -> Self {
+    let weak = weak.into_shared();
     if weak.strong_count() == 0 {
       Self(None)
     } else {
@@ -41,12 +42,13 @@ impl ErasedWeakPage {
     }
   }
 
-  pub(crate) fn from_arc(page: &Arc<crate::page::Page>) -> Self {
-    Self(Some(Arc::downgrade(page) as Weak<dyn Any + Send + Sync>))
+  pub(crate) fn from_page(page: &crate::page::Page) -> Self {
+    Self(Some(Arc::downgrade(page.shared()) as Weak<dyn Any + Send + Sync>))
   }
 
-  pub(crate) fn upgrade(&self) -> Option<Arc<crate::page::Page>> {
-    self.0.as_ref()?.upgrade()?.downcast::<crate::page::Page>().ok()
+  pub(crate) fn upgrade(&self) -> Option<crate::page::Page> {
+    let shared = self.0.as_ref()?.upgrade()?.downcast::<crate::page::PageShared>().ok()?;
+    Some(crate::page::Page::from_shared(shared))
   }
 
   pub(crate) fn strong_count(&self) -> usize {
@@ -59,6 +61,27 @@ impl ErasedWeakPage {
       (None, None) => true,
       _ => false,
     }
+  }
+}
+
+/// Where the mouse of a page is. One place for every way to move it: a locator
+/// leaves it where it acted, and `page.mouse` goes on from there.
+#[derive(Default)]
+pub(crate) struct Pointer(std::sync::Mutex<Option<(f64, f64)>>);
+
+impl Pointer {
+  /// `None` until something has moved it.
+  pub(crate) fn known(&self) -> Option<(f64, f64)> {
+    *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+  }
+
+  /// The corner until something has moved it, as in Playwright.
+  pub(crate) fn at(&self) -> (f64, f64) {
+    self.known().unwrap_or_default()
+  }
+
+  pub(crate) fn moved(&self, x: f64, y: f64) {
+    *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((x, y));
   }
 }
 
@@ -85,6 +108,8 @@ pub struct SharedPageState {
   pub(crate) frame_listener_started: Arc<AtomicBool>,
   /// Keyboard modifier/key state for this page.
   pub(crate) keyboard: Arc<KeyboardState>,
+  /// Where the mouse is.
+  pub(crate) pointer: Arc<Pointer>,
   /// Whether this page has been closed.
   pub(crate) closed: Arc<AtomicBool>,
   /// Active [`crate::secret_fill::ScopedSecretStore`] attached to this page's
@@ -120,6 +145,7 @@ impl SharedPageState {
       observed: Arc::default(),
       frame_listener_started: Arc::new(AtomicBool::new(false)),
       keyboard: Arc::default(),
+      pointer: Arc::default(),
       closed: Arc::new(AtomicBool::new(false)),
       scoped_secrets: Arc::new(arc_swap::ArcSwapOption::empty()),
       internal_routes_installed: Arc::new(AtomicBool::new(false)),
@@ -256,7 +282,7 @@ pub(crate) async fn dispatch_dialog_event(
 
 /// Unified file-chooser dispatch shared by CDP, `BiDi`, and `WebKit` listeners.
 pub(crate) async fn dispatch_file_chooser_event(
-  page: Arc<crate::page::Page>,
+  page: crate::page::Page,
   file_chooser_manager: &FileChooserManager,
   element: AnyElement,
   is_multiple: bool,

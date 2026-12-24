@@ -648,7 +648,7 @@ const ENSURE_HIGHLIGHT_HOST_JS: &str = r"(function() {
 /// Playwright 1.64 `page.screencast` controller.
 #[derive(Clone)]
 pub struct Screencast {
-  page: Arc<Page>,
+  page: Page,
 }
 
 impl std::fmt::Debug for Screencast {
@@ -658,7 +658,7 @@ impl std::fmt::Debug for Screencast {
 }
 
 impl Screencast {
-  pub(crate) fn new(page: Arc<Page>) -> Self {
+  pub(crate) fn new(page: Page) -> Self {
     Self { page }
   }
 
@@ -713,7 +713,7 @@ impl Screencast {
         },
       };
       let min_interval = explicit_fps.map(|rate| Duration::from_secs_f64(1.0 / f64::from(rate)));
-      let page_ref = Arc::clone(&self.page);
+      let page_ref = self.page.clone();
       let pump_task = tokio::spawn(async move {
         let mut last_emitted: Option<Instant> = None;
         while let Some(frame) = frames.recv().await {

@@ -18,20 +18,20 @@ impl Page {
   // context; Page never constructs Locators directly.
 
   #[must_use]
-  pub fn locator(self: &Arc<Self>, selector: &str) -> Locator {
+  pub fn locator(&self, selector: &str) -> Locator {
     self.main_frame().locator(selector)
   }
 
   /// [`Self::locator`] with Playwright's `LocatorOptions` filter bag.
   #[must_use]
-  pub fn locator_with(self: &Arc<Self>, selector: &str, options: &crate::options::FilterOptions) -> Locator {
+  pub fn locator_with(&self, selector: &str, options: &crate::options::FilterOptions) -> Locator {
     self.main_frame().locator_with(selector, options)
   }
 
   /// Internal accessor for the locator-handler registry. Consumed by the
   /// actionability checkpoint and by the public add/remove methods below.
   pub(crate) fn locator_handlers(&self) -> &crate::locator_handler::LocatorHandlerRegistry {
-    &self.locator_handlers
+    &self.shared.locator_handlers
   }
 
   /// Register a handler that runs when `locator` becomes visible during an
@@ -47,7 +47,7 @@ impl Page {
   /// Returns [`crate::error::FerriError`] if `locator` is not bound to this
   /// page's main frame.
   pub fn add_locator_handler(
-    self: &Arc<Self>,
+    &self,
     locator: &Locator,
     handler: crate::locator_handler::LocatorHandlerFn,
     times: Option<u32>,
@@ -60,6 +60,7 @@ impl Page {
       ));
     }
     self
+      .shared
       .locator_handlers
       .register(locator.query_selector()?.into_owned(), handler, times, no_wait_after);
     Ok(())
@@ -68,16 +69,16 @@ impl Page {
   /// Remove all handlers registered for `locator`. Mirrors Playwright
   /// `page.removeLocatorHandler(locator)`
   /// (`/tmp/playwright/packages/playwright-core/src/client/page.ts:423`).
-  pub fn remove_locator_handler(self: &Arc<Self>, locator: &Locator) {
+  pub fn remove_locator_handler(&self, locator: &Locator) {
     // A selector that does not parse was never registered.
     if let Ok(selector) = locator.query_selector() {
-      self.locator_handlers.remove_by_selector(&selector);
+      self.shared.locator_handlers.remove_by_selector(&selector);
     }
   }
 
   #[must_use]
   pub fn get_by_role(
-    self: &Arc<Self>,
+    &self,
     role: impl Into<crate::options::Role>,
   ) -> crate::locator_builder::LocatorBuilder<RoleOptions> {
     self.main_frame().get_by_role(role)
@@ -85,7 +86,7 @@ impl Page {
 
   #[must_use]
   pub fn get_by_text(
-    self: &Arc<Self>,
+    &self,
     text: impl Into<crate::options::StringOrRegex>,
   ) -> crate::locator_builder::LocatorBuilder<TextOptions> {
     self.main_frame().get_by_text(text)
@@ -93,7 +94,7 @@ impl Page {
 
   #[must_use]
   pub fn get_by_label(
-    self: &Arc<Self>,
+    &self,
     text: impl Into<crate::options::StringOrRegex>,
   ) -> crate::locator_builder::LocatorBuilder<TextOptions> {
     self.main_frame().get_by_label(text)
@@ -101,7 +102,7 @@ impl Page {
 
   #[must_use]
   pub fn get_by_placeholder(
-    self: &Arc<Self>,
+    &self,
     text: impl Into<crate::options::StringOrRegex>,
   ) -> crate::locator_builder::LocatorBuilder<TextOptions> {
     self.main_frame().get_by_placeholder(text)
@@ -109,7 +110,7 @@ impl Page {
 
   #[must_use]
   pub fn get_by_alt_text(
-    self: &Arc<Self>,
+    &self,
     text: impl Into<crate::options::StringOrRegex>,
   ) -> crate::locator_builder::LocatorBuilder<TextOptions> {
     self.main_frame().get_by_alt_text(text)
@@ -117,28 +118,28 @@ impl Page {
 
   #[must_use]
   pub fn get_by_title(
-    self: &Arc<Self>,
+    &self,
     text: impl Into<crate::options::StringOrRegex>,
   ) -> crate::locator_builder::LocatorBuilder<TextOptions> {
     self.main_frame().get_by_title(text)
   }
 
   #[must_use]
-  pub fn get_by_test_id(self: &Arc<Self>, test_id: impl Into<crate::options::StringOrRegex>) -> Locator {
+  pub fn get_by_test_id(&self, test_id: impl Into<crate::options::StringOrRegex>) -> Locator {
     self.main_frame().get_by_test_id(test_id)
   }
 
   /// Playwright: `page.frameLocator(selector?: string): FrameLocator`,
   /// [`crate::frame::Frame::frame_locator`] on the main frame.
   #[must_use]
-  pub fn frame_locator<'a>(self: &Arc<Self>, selector: impl Into<Option<&'a str>>) -> crate::locator::FrameLocator {
+  pub fn frame_locator<'a>(&self, selector: impl Into<Option<&'a str>>) -> crate::locator::FrameLocator {
     self.main_frame().frame_locator(selector)
   }
 
   /// Playwright: `page.getByRef(ref: string): Locator` — the element an
   /// AI-mode aria snapshot labelled `[ref=<ref>]`.
   #[must_use]
-  pub fn get_by_ref(self: &Arc<Self>, aria_ref: &str) -> Locator {
+  pub fn get_by_ref(&self, aria_ref: &str) -> Locator {
     self.locator(&format!("aria-ref={aria_ref}"))
   }
 
@@ -166,7 +167,7 @@ impl Page {
   /// one element under strict mode, or the query fails. A selector that
   /// does not match any element returns `Ok(None)`.
   pub async fn query_selector(
-    self: &Arc<Self>,
+    &self,
     selector: &str,
     strict: Option<bool>,
   ) -> Result<Option<crate::element_handle::ElementHandle>> {
@@ -193,26 +194,23 @@ impl Page {
   ///
   /// Returns an error on selector parse failure, protocol error, or
   /// if a match cannot be resolved (e.g. the DOM changed mid-iteration).
-  pub async fn query_selector_all(
-    self: &Arc<Self>,
-    selector: &str,
-  ) -> Result<Vec<crate::element_handle::ElementHandle>> {
-    let matches = crate::selectors::query_all(&self.inner, selector, None).await?;
+  pub async fn query_selector_all(&self, selector: &str) -> Result<Vec<crate::element_handle::ElementHandle>> {
+    let matches = crate::selectors::query_all(&self.shared.inner, selector, None).await?;
     let count = matches.len();
     let mut handles = Vec::with_capacity(count);
     for i in 0..count {
       let tagged = format!("window.__fd.selOne([{{\"engine\":\"css\",\"body\":\"[data-fd-sel='{i}']\"}}])");
-      match self.inner.evaluate_to_element(&tagged, None).await {
+      match self.shared.inner.evaluate_to_element(&tagged, None).await {
         Ok(element) => {
-          handles.push(crate::element_handle::ElementHandle::from_any_element(Arc::clone(self), element).await?);
+          handles.push(crate::element_handle::ElementHandle::from_any_element(self.clone(), element).await?);
         },
         Err(err) => {
-          crate::selectors::cleanup_tags(&self.inner).await;
+          crate::selectors::cleanup_tags(&self.shared.inner).await;
           return Err(err);
         },
       }
     }
-    crate::selectors::cleanup_tags(&self.inner).await;
+    crate::selectors::cleanup_tags(&self.shared.inner).await;
     Ok(handles)
   }
 
@@ -224,7 +222,7 @@ impl Page {
   ///
   /// See [`crate::frame::Frame::eval_on_selector`].
   pub async fn eval_on_selector(
-    self: &Arc<Self>,
+    &self,
     selector: &str,
     fn_source: &str,
     arg: crate::protocol::SerializedArgument,
@@ -249,7 +247,7 @@ impl Page {
   ///
   /// See [`crate::frame::Frame::eval_on_selector_all`].
   pub async fn eval_on_selector_all(
-    self: &Arc<Self>,
+    &self,
     selector: &str,
     fn_source: &str,
     arg: crate::protocol::SerializedArgument,
@@ -274,17 +272,18 @@ impl Page {
     if functions.is_empty() {
       return Ok(());
     }
-    let retired = match self.inner.observed().lock() {
+    let retired = match self.shared.inner.observed().lock() {
       Ok(mut observed) => observed.track_evaluate_callbacks(functions.iter().map(|f| f.name.clone())),
       Err(poisoned) => poisoned
         .into_inner()
         .track_evaluate_callbacks(functions.iter().map(|f| f.name.clone())),
     };
     for name in retired {
-      self.inner.remove_callback(&name).await;
+      self.shared.inner.remove_callback(&name).await;
     }
     for function in functions {
       self
+        .shared
         .inner
         .expose_callback(&function.name, Arc::clone(&function.binding))
         .await?;
@@ -303,7 +302,7 @@ impl Page {
   /// Returns a [`crate::error::FerriError`] on page-side exception or
   /// protocol failure.
   pub async fn evaluate(
-    self: &Arc<Self>,
+    &self,
     fn_source: &str,
     arg: crate::protocol::SerializedArgument,
     is_function: Option<bool>,
@@ -331,7 +330,7 @@ impl Page {
   /// See [`Self::evaluate`], plus [`crate::error::FerriError::Json`] /
   /// [`crate::error::FerriError::Evaluation`] when the result does not
   /// decode into `T` (rich JS values need [`Self::evaluate_handle`]).
-  pub async fn eval<T: serde::de::DeserializeOwned>(self: &Arc<Self>, fn_source: &str) -> Result<T> {
+  pub async fn eval<T: serde::de::DeserializeOwned>(&self, fn_source: &str) -> Result<T> {
     self.main_frame().eval(fn_source).await
   }
 
@@ -342,7 +341,7 @@ impl Page {
   ///
   /// See [`Self::eval`].
   pub async fn eval_with<T: serde::de::DeserializeOwned>(
-    self: &Arc<Self>,
+    &self,
     fn_source: &str,
     arg: &(impl serde::Serialize + ?Sized),
   ) -> Result<T> {
@@ -367,21 +366,21 @@ impl Page {
   /// Options chain as setters: `.include(["main"])`, `.tags(["wcag2a"])`.
   #[track_caller]
   pub fn check_accessibility(
-    self: &Arc<Self>,
+    &self,
   ) -> crate::action::Action<'_, crate::accessibility::AccessibilityOptions, crate::accessibility::AccessibilityReport>
   {
     crate::action::Action::new(move |opts| Box::pin(async move { self.check_accessibility_impl(opts).await }))
   }
 
   async fn check_accessibility_impl(
-    self: &Arc<Self>,
+    &self,
     options: crate::accessibility::AccessibilityOptions,
   ) -> Result<crate::accessibility::AccessibilityReport> {
     // Prefer an isolated utility world when the backend exposes one (CDP):
     // bypasses strict page CSP (`unsafe-eval`) and avoids polluting main-world
     // `window.axe`, while still reusing an already-injected `window.axe` in
     // that world.
-    if let Some(result) = crate::accessibility::run_in_utility_world(&self.inner, options.clone()).await {
+    if let Some(result) = crate::accessibility::run_in_utility_world(&self.shared.inner, options.clone()).await {
       let mut report = result?;
       report.apply_options(&options);
       return Ok(report);
@@ -444,7 +443,7 @@ impl Page {
   ///
   /// Returns [`crate::error::FerriError::Backend`] where the page
   /// answered with something other than the shape the event asks for.
-  pub async fn developer_tools(self: &Arc<Self>) -> Result<Vec<crate::page_tools::PageToolGroup>> {
+  pub async fn developer_tools(&self) -> Result<Vec<crate::page_tools::PageToolGroup>> {
     let value = self
       .evaluate(
         crate::page_tools::discover_source(),
@@ -481,7 +480,7 @@ impl Page {
   /// [`crate::error::FerriError::ApprovalRequired`] where the context's
   /// action gate does not allow the call.
   pub async fn execute_developer_tool(
-    self: &Arc<Self>,
+    &self,
     name: &str,
     params: Option<serde_json::Value>,
   ) -> Result<serde_json::Value> {
@@ -532,7 +531,7 @@ impl Page {
   ///
   /// See [`Self::evaluate`].
   pub async fn evaluate_handle(
-    self: &Arc<Self>,
+    &self,
     fn_source: &str,
     arg: crate::protocol::SerializedArgument,
     is_function: Option<bool>,

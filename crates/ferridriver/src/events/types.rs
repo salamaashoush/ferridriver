@@ -87,7 +87,7 @@ pub enum PageEvent {
   /// This page opened another, as `window.open` or a `target=_blank`
   /// link does. Playwright's `page.on('popup', (page: Page) => ...)`,
   /// fired once the popup is set up, after the context's `page` event.
-  Popup(Arc<crate::page::Page>),
+  Popup(crate::page::Page),
   /// The page started a dedicated web worker. Playwright
   /// `page.on('worker')`.
   Worker(crate::worker::Worker),
@@ -248,14 +248,14 @@ pub struct BindingSource {
   /// comes from the top document).
   pub frame: String,
   /// The calling page, once the call has reached it.
-  pub(crate) live: Option<Arc<crate::page::Page>>,
+  pub(crate) live: Option<crate::page::Page>,
 }
 
 impl BindingSource {
   /// The page the call came from. `None` only for a source built by
   /// hand, or when the page went away before its call was dispatched.
   #[must_use]
-  pub fn live_page(&self) -> Option<Arc<crate::page::Page>> {
+  pub fn live_page(&self) -> Option<crate::page::Page> {
     self.live.clone()
   }
 
@@ -352,31 +352,22 @@ pub enum ContextEvent {
   /// A frame attached on a page in this context. Carries the owning
   /// page so the binding can mint a live `Frame` for `frame_id`.
   /// Mirrors `browserContext.on('frameattached', (frame: Frame) => ...)`.
-  FrameAttached {
-    page: Arc<crate::page::Page>,
-    frame_id: String,
-  },
+  FrameAttached { page: crate::page::Page, frame_id: String },
   /// A frame detached. `browserContext.on('framedetached', ...)`.
-  FrameDetached {
-    page: Arc<crate::page::Page>,
-    frame_id: String,
-  },
+  FrameDetached { page: crate::page::Page, frame_id: String },
   /// A frame navigated. `browserContext.on('framenavigated', ...)`.
-  FrameNavigated {
-    page: Arc<crate::page::Page>,
-    frame_id: String,
-  },
+  FrameNavigated { page: crate::page::Page, frame_id: String },
   /// A new page was created in this context. Mirrors Playwright's
   /// `browserContext.on('page', (page: Page) => ...)` — fired from
   /// `ContextRef::new_page` once the public wrapper exists, and by the
   /// popup pump for the pages the browser opens.
-  Page(Arc<crate::page::Page>),
+  Page(crate::page::Page),
   /// A page in this context was closed.
   /// `browserContext.on('pageclose', (page: Page) => ...)`.
-  PageClose(Arc<crate::page::Page>),
+  PageClose(crate::page::Page),
   /// A page in this context fired `load`.
   /// `browserContext.on('pageload', (page: Page) => ...)`.
-  PageLoad(Arc<crate::page::Page>),
+  PageLoad(crate::page::Page),
   /// A dialog opened on a page in this context.
   /// `browserContext.on('dialog', (dialog: Dialog) => ...)`.
   Dialog(Dialog),
@@ -388,26 +379,17 @@ pub enum ContextEvent {
   Console(ConsoleMessage),
   /// A page in this context issued a request.
   /// `browserContext.on('request', (request: Request) => ...)`.
-  Request {
-    page: Arc<crate::page::Page>,
-    request: Request,
-  },
+  Request { page: crate::page::Page, request: Request },
   /// A response arrived for a page in this context.
   /// `browserContext.on('response', (response: Response) => ...)`.
   Response {
-    page: Arc<crate::page::Page>,
+    page: crate::page::Page,
     response: Response,
   },
   /// `browserContext.on('requestfinished', (request: Request) => ...)`.
-  RequestFinished {
-    page: Arc<crate::page::Page>,
-    request: Request,
-  },
+  RequestFinished { page: crate::page::Page, request: Request },
   /// `browserContext.on('requestfailed', (request: Request) => ...)`.
-  RequestFailed {
-    page: Arc<crate::page::Page>,
-    request: Request,
-  },
+  RequestFailed { page: crate::page::Page, request: Request },
   /// A service worker started in this context. Chromium only.
   /// `browserContext.on('serviceworker', (worker: Worker) => ...)`.
   ServiceWorker(crate::worker::Worker),

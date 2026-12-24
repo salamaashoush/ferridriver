@@ -34,13 +34,13 @@ pub struct McpServer {
   pub(crate) state: SharedState,
   /// When each browser was last used, for closing the ones nobody uses.
   pub(super) usage: Arc<usage::Usage>,
-  /// One cached `Arc<Page>` wrapper per context, validated against the
+  /// One cached `Page` wrapper per context, validated against the
   /// currently-active backend page on every lookup. Tool handlers used
   /// to mint a fresh wrapper per call, which silently reset all
   /// wrapper-level state (default timeouts, `emulateMedia` merge state)
   /// between MCP tool calls. The cache keeps a context's wrapper alive
   /// until its underlying browser page changes (new page / relaunch).
-  pub(super) page_wrappers: Arc<std::sync::Mutex<rustc_hash::FxHashMap<String, Arc<Page>>>>,
+  pub(super) page_wrappers: Arc<std::sync::Mutex<rustc_hash::FxHashMap<String, Page>>>,
   /// The composed tool router. Public so consumers can list tools or dispatch directly.
   pub tool_router: ToolRouter<Self>,
   /// Configuration trait object for customizing server behavior.

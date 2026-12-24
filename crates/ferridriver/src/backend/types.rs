@@ -38,7 +38,7 @@ impl PageBackref {
     Self::default()
   }
 
-  pub fn set(&self, weak: std::sync::Weak<crate::page::Page>) {
+  pub fn set(&self, weak: crate::page::WeakPage) {
     let erased = super::shared_page::ErasedWeakPage::from_weak(weak);
     if let Ok(mut guard) = self.inner.lock() {
       guard.retain(|existing| existing.strong_count() > 0 && !existing.ptr_eq(&erased));
@@ -47,7 +47,7 @@ impl PageBackref {
   }
 
   #[must_use]
-  pub fn upgrade(&self) -> Option<Arc<crate::page::Page>> {
+  pub fn upgrade(&self) -> Option<crate::page::Page> {
     let mut guard = self.inner.lock().ok()?;
     while let Some(weak) = guard.last() {
       if let Some(page) = weak.upgrade() {
@@ -59,8 +59,8 @@ impl PageBackref {
   }
 
   #[must_use]
-  pub fn weak(&self) -> std::sync::Weak<crate::page::Page> {
-    self.upgrade().as_ref().map_or_default(Arc::downgrade)
+  pub fn weak(&self) -> crate::page::WeakPage {
+    self.upgrade().as_ref().map_or_default(crate::page::Page::downgrade)
   }
 
   /// Whether `other` is the slot of the same page.

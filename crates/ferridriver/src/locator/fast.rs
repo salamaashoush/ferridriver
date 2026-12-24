@@ -242,7 +242,7 @@ impl Locator {
     rframe: &crate::frame::Frame,
     expr: &str,
   ) -> Result<Option<serde_json::Value>> {
-    let page = rframe.page_arc();
+    let page = rframe.page();
     if rframe.is_main_frame() {
       page.inner().evaluate(expr).await
     } else {
@@ -262,7 +262,7 @@ impl Locator {
   /// debugger action gates, and pending-call tracking are satisfied directly
   /// via `begin_locator_trace` + `within_action`.
   pub(super) async fn fill_fast(&self, value: &str, opts: &crate::options::FillOptions) -> Option<Result<()>> {
-    let page_arc = self.frame.page_arc();
+    let page_arc = self.frame.page();
     if !matches!(page_arc.inner(), crate::backend::AnyPage::Cdp(_)) || self.is_recorded() {
       return None;
     }
@@ -320,7 +320,7 @@ impl Locator {
   ) -> Option<Result<String>> {
     let frame_id = (!rframe.is_main_frame()).then(|| rframe.id());
     let frame_id_str = frame_id.map(std::ops::Deref::deref);
-    let inner = rframe.page_arc().inner();
+    let inner = rframe.page().inner();
     let expr = build_utility_fill_expr(parts, plain_css_lit, self.strict, value_lit, force);
     let raw = match inner.evaluate_in_utility(frame_id_str, &expr).await? {
       Ok(v) => v.and_then(|val| val.as_str().map(str::to_owned)).unwrap_or_default(),
@@ -348,7 +348,7 @@ impl Locator {
     opts: &crate::options::FillOptions,
     trace_span: Option<&crate::trace::ActionSpan>,
   ) -> Result<()> {
-    let timeout = opts.timeout.unwrap_or_else(|| self.frame.page_arc().default_timeout());
+    let timeout = opts.timeout.unwrap_or_else(|| self.frame.page().default_timeout());
     let deadline = (timeout != 0).then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout));
     let expired = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
     let value_lit = serde_json::to_string(value)?;
@@ -372,7 +372,7 @@ impl Locator {
             if expired() {
               return Err(crate::error::FerriError::timeout("fill", timeout));
             }
-            crate::locator_handler::perform_checkpoint(self.frame.page_arc()).await;
+            crate::locator_handler::perform_checkpoint(self.frame.page()).await;
             self.backoff_pause(idx, deadline).await;
             idx = idx.saturating_add(1);
             let (rframe, rsel) = match self.resolved().await {
@@ -399,7 +399,7 @@ impl Locator {
             if let Some(error) = answer.error {
               return Err(crate::error::FerriError::backend(error));
             }
-            let inner = rframe.page_arc().inner();
+            let inner = rframe.page().inner();
             match answer.result.as_deref() {
               Some("done") => return Ok(()),
               Some("needsinput") if value.is_empty() => return inner.press_key("Delete", 0).await,
@@ -465,7 +465,7 @@ impl Locator {
     op_name: &'static str,
     target: PointerTarget,
   ) -> Result<()> {
-    let page_arc = self.frame.page_arc();
+    let page_arc = self.frame.page();
     let span = if crate::trace::call_origins_wanted() {
       Box::pin(super::begin_locator_trace(
         page_arc,
@@ -494,7 +494,7 @@ impl Locator {
     state: (bool, usize),
   ) -> Result<()> {
     let (interceptor_installed, tries) = state;
-    let inner = rframe.page_arc().inner();
+    let inner = rframe.page().inner();
     let (x, y) = point;
     Box::pin(actions::with_pointer_context(
       tries,
@@ -549,7 +549,7 @@ impl Locator {
     state: (bool, usize),
   ) -> Result<()> {
     let (interceptor_installed, tries) = state;
-    let inner = rframe.page_arc().inner();
+    let inner = rframe.page().inner();
     let trial = opts.is_trial();
     let (x, y) = point;
     Box::pin(actions::with_pointer_context(
@@ -628,8 +628,8 @@ impl Locator {
     target: PointerTarget,
     tries: usize,
   ) -> Result<PointerPrepVerdict> {
-    rframe.page_arc().inner().ensure_engine_injected().await?;
-    rframe.page_arc().inner().announce_input().await;
+    rframe.page().inner().ensure_engine_injected().await?;
+    rframe.page().inner().announce_input().await;
     let pos_lit = match opts.position {
       Some(p) => format!("{{x:{},y:{}}}", p.x, p.y),
       None => "null".to_string(),
@@ -712,7 +712,7 @@ impl Locator {
     target: PointerTarget,
     trace_span: Option<&crate::trace::ActionSpan>,
   ) -> Result<()> {
-    let timeout = opts.timeout.unwrap_or_else(|| self.frame.page_arc().default_timeout());
+    let timeout = opts.timeout.unwrap_or_else(|| self.frame.page().default_timeout());
     let deadline = (timeout != 0).then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout));
     let expired = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
     let args = crate::backend::BackendClickArgs::from_options(opts);
@@ -736,7 +736,7 @@ impl Locator {
             if expired() {
               return Err(crate::error::FerriError::timeout(op_name, timeout));
             }
-            crate::locator_handler::perform_checkpoint(self.frame.page_arc()).await;
+            crate::locator_handler::perform_checkpoint(self.frame.page()).await;
             self.backoff_pause(idx, deadline).await;
             idx = idx.saturating_add(1);
             let (rframe, rsel) = match self.resolved().await {

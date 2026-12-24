@@ -39,7 +39,7 @@ impl Page {
     options: Option<crate::types::RouteOptions>,
   ) -> Result<napi::bindgen_prelude::AsyncBlock<crate::disposable::Disposable>> {
     let prepared = self.routes.prepare_route(url, &handler, options)?;
-    let inner = Arc::clone(&self.inner);
+    let inner = self.inner.clone();
     napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
       let matcher = prepared.spec.build()?;
       let disposable = inner
@@ -65,7 +65,7 @@ impl Page {
     handler: napi::bindgen_prelude::Function<'_, crate::web_socket_route::WebSocketRouteArg, ()>,
   ) -> Result<napi::bindgen_prelude::AsyncBlock<()>> {
     let (matcher, rust_handler) = crate::route_registry::RouteRegistry::prepare_ws_route(url, &handler)?;
-    let inner = Arc::clone(&self.inner);
+    let inner = self.inner.clone();
     napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
       inner
         .route_web_socket(matcher, rust_handler)
@@ -95,7 +95,7 @@ impl Page {
     let Some(unroute) = self.routes.prepare_unroute(env, url, handler)? else {
       return napi::bindgen_prelude::AsyncBlockBuilder::new(async move { Ok(()) }).build(&env);
     };
-    let inner = Arc::clone(&self.inner);
+    let inner = self.inner.clone();
     napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
       for spec in unroute.specs {
         let m = spec.build()?;
@@ -157,7 +157,7 @@ impl Page {
     options: Option<crate::mock::RouteMockOptions>,
   ) -> Result<napi::bindgen_prelude::AsyncBlock<crate::mock::MockRouteHandle>> {
     let parsed = crate::mock::parse_route_mock_options(options)?;
-    let inner = Arc::clone(&self.inner);
+    let inner = self.inner.clone();
     napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
       let router = crate::mock::build_mock_router(parsed).await?;
       let disposable = inner

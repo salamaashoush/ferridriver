@@ -1,7 +1,5 @@
 //! Locator content, DOM state queries, and evaluation.
 
-use std::sync::Arc;
-
 use crate::error::Result;
 use crate::options::BoundingBox;
 use crate::selectors;
@@ -143,7 +141,7 @@ impl Locator {
     let root_js =
       format!("function() {{ return JSON.stringify(window.__fd.ariaSnapshotFrame(this, {opts_json}, {offset})); }}");
     retry_resolve!(self, options.timeout, "ariaSnapshot", |el, _page| async {
-      selectors::ensure_aria_support(root_frame.page_arc().inner(), root_frame_id.as_deref()).await?;
+      selectors::ensure_aria_support(root_frame.page().inner(), root_frame_id.as_deref()).await?;
       let raw_s = el
         .call_js_fn_value(&root_js)
         .await?
@@ -329,7 +327,7 @@ impl Locator {
   /// Selector parsing, a malformed template, or JS evaluation failure.
   pub async fn match_aria_snapshot(&self, expected_yaml: &str, is_not: bool) -> Result<AriaSnapshotMatch> {
     let (rframe, _) = self.resolved().await?;
-    let inner = rframe.page_arc().inner();
+    let inner = rframe.page().inner();
     let frame_id = (!rframe.is_main_frame()).then(|| rframe.id().to_string());
     selectors::ensure_aria_support(inner, frame_id.as_deref()).await?;
     let yaml_json = serde_json::to_string(expected_yaml).unwrap_or_else(|_| "\"\"".to_string());
@@ -406,7 +404,7 @@ impl Locator {
     const MARK: &str = ">> internal:control=enter-frame >>";
     let (rf, rsel) = self.resolved().await?;
     let frame_id: Option<&str> = if rf.is_main_frame() { None } else { Some(rf.id()) };
-    let generated = selectors::normalize_selector(rf.page_arc().inner(), &rsel, frame_id).await?;
+    let generated = selectors::normalize_selector(rf.page().inner(), &rsel, frame_id).await?;
     // Re-attach the enter-frame prefix (everything up to and including
     // the last hop) so the new locator targets the same frame; only the
     // trailing segment is replaced with the canonical generated selector.
@@ -431,7 +429,7 @@ impl Locator {
   pub async fn generate_locator(&self, language: ferridriver_types::OutputLanguage) -> Result<String> {
     let (rf, rsel) = self.resolved().await?;
     let frame_id: Option<&str> = if rf.is_main_frame() { None } else { Some(rf.id()) };
-    selectors::generate_locator(rf.page_arc().inner(), &rsel, frame_id, language).await
+    selectors::generate_locator(rf.page().inner(), &rsel, frame_id, language).await
   }
 
   /// Return the bounding box of the element, or `None` if the element is not found.
@@ -442,7 +440,7 @@ impl Locator {
   pub async fn bounding_box(&self) -> Result<Option<BoundingBox>> {
     let body = format!("return ({}).call(el);", crate::screenshotter::MAIN_FRAME_BOX_FN);
     let val = self.read("boundingBox", &body, None).await?;
-    let (left, top) = self.frame.page_arc().inner().visual_viewport_offset().await?;
+    let (left, top) = self.frame.page().inner().visual_viewport_offset().await?;
     Ok(crate::screenshotter::parse_rect(&val).map(|r| BoundingBox {
       x: r.x - left,
       y: r.y - top,
@@ -530,7 +528,7 @@ impl Locator {
       "evaluate",
       ::serde_json::json!({ "expression": fn_source }),
       |el, _page| async {
-        let page_arc = Arc::clone(self.frame.page_arc());
+        let page_arc = self.frame.page().clone();
         let handle = crate::element_handle::ElementHandle::from_any_element(page_arc, el).await?;
         let result = handle
           .as_js_handle()
@@ -560,7 +558,7 @@ impl Locator {
     is_function: Option<bool>,
     timeout_ms: Option<u64>,
   ) -> Result<()> {
-    let timeout = timeout_ms.unwrap_or_else(|| self.frame.page_arc().default_timeout());
+    let timeout = timeout_ms.unwrap_or_else(|| self.frame.page().default_timeout());
     // Playwright's `timeout: 0` waits for as long as it takes.
     let deadline = (timeout != 0).then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(timeout));
     let timed_out = || format!("waiting for function on locator {}", self.selector);
@@ -653,7 +651,7 @@ impl Locator {
       "evaluateHandle",
       ::serde_json::json!({ "expression": fn_source }),
       |el, _page| async {
-        let page_arc = Arc::clone(self.frame.page_arc());
+        let page_arc = self.frame.page().clone();
         let handle = crate::element_handle::ElementHandle::from_any_element(page_arc, el).await?;
         let result = handle
           .as_js_handle()
@@ -684,7 +682,7 @@ impl Locator {
   ) -> Result<crate::protocol::SerializedValue> {
     let (frame, selector) = self.resolved().await?;
     let parts_json = selectors::build_parts_json(&selectors::parse(&selector)?);
-    frame.page_arc().inner().ensure_engine_injected().await?;
+    frame.page().inner().ensure_engine_injected().await?;
     let probe = format!("() => window.__fd.selAll({parts_json})");
     let array_handle = frame
       .evaluate_handle(&probe, crate::protocol::SerializedArgument::default(), Some(true))

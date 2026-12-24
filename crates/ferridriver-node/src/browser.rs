@@ -156,12 +156,8 @@ impl Browser {
       screenshots: opts.screenshots.unwrap_or(false),
       categories: opts.categories,
     };
-    let page_arc = page.map(crate::page::Page::inner_arc);
-    self
-      .inner
-      .start_tracing(page_arc.as_deref(), core_opts)
-      .await
-      .into_napi()
+    let page = page.map(crate::page::Page::inner_arc);
+    self.inner.start_tracing(page.as_ref(), core_opts).await.into_napi()
   }
 
   /// Playwright: `browser.stopTracing(): Promise<Buffer>`. Chromium-only.
