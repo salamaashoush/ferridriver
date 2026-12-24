@@ -229,7 +229,7 @@ const VERDICTS: Record<PinVerifyState, string> = {
   other_page: 'On another page, not checked',
 };
 
-/** Matches MAX_STAGED_PINS in hub.rs. */
+/** Matches MAX_STAGED_PINS in hub/mod.rs. */
 const MAX_PINS = 64;
 const RELOOKUP_INTERVAL_MS = 500;
 const OWN_TAG = /^x-fd-[0-9a-f]{12}$/i;

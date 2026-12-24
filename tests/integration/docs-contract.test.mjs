@@ -32,10 +32,11 @@ test('both extension guides describe every runtime host', async () => {
 test('literal extension global installations are included in the public contract', async () => {
   const { contributionPoints } = await contract();
   const installed = new Set();
-  const paths = ['crates/ferridriver-script/src/bindings/registry.rs', 'crates/ferridriver-script/src/bindings/bdd.rs'];
-  const testDir = 'crates/ferridriver-script/src/bindings/test';
-  for (const entry of await readdir(join(repo, testDir), { withFileTypes: true })) {
-    if (entry.isFile() && entry.name.endsWith('.rs')) paths.push(`${testDir}/${entry.name}`);
+  const paths = ['crates/ferridriver-script/src/bindings/registry.rs'];
+  for (const dir of ['crates/ferridriver-script/src/bindings/bdd', 'crates/ferridriver-script/src/bindings/test']) {
+    for (const entry of await readdir(join(repo, dir), { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith('.rs')) paths.push(`${dir}/${entry.name}`);
+    }
   }
   for (const path of paths) {
     const source = await read(path);
