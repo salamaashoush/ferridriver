@@ -1286,6 +1286,28 @@ export interface ScreenshotOptions extends LocatorScreenshotOptions {
   fullPage?: boolean;
 }
 
+/** Options for `page.pdf`. A size is CSS pixels as a number, or a string with a unit: `px`, `in`, `cm`, `mm`. */
+export interface PDFOptions {
+  displayHeaderFooter?: boolean;
+  footerTemplate?: string;
+  /** `Letter` by default. Wins over `width` and `height`. */
+  format?: string;
+  headerTemplate?: string;
+  height?: string | number;
+  landscape?: boolean;
+  margin?: { top?: string | number; right?: string | number; bottom?: string | number; left?: string | number };
+  outline?: boolean;
+  /** Such as `1-5, 8, 11-13`. Empty prints all pages. */
+  pageRanges?: string;
+  path?: string;
+  preferCSSPageSize?: boolean;
+  printBackground?: boolean;
+  /** Between 0.1 and 2. */
+  scale?: number;
+  tagged?: boolean;
+  width?: string | number;
+}
+
 /** Severity tier assigned by axe-core to a failing rule. */
 export type AccessibilityImpact = 'minor' | 'moderate' | 'serious' | 'critical';
 
@@ -3229,7 +3251,8 @@ export interface Page {
   routeMock(handlers: unknown[], options?: RouteMockOptions): Promise<MockRouteHandle>;
 
   screenshot(options?: ScreenshotOptions): Promise<Buffer>;
-  pdf(options?: Record<string, unknown>): Promise<Buffer>;
+  /** Chromium, and Firefox over BiDi, which ignores what BiDi has no field for. */
+  pdf(options?: PDFOptions): Promise<Buffer>;
   /** Chromium DevTools performance trace events. Chromium only. */
   startTracing(categories?: string[]): Promise<void>;
   stopTracing(): Promise<Array<Record<string, unknown>>>;

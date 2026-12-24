@@ -109,55 +109,26 @@ impl BidiPage {
   /// Generate a PDF of the current page via `WebDriver` `BiDi`
   /// `browsingContext.print`.
   ///
-  /// `BiDi`'s `PrintParameters` shape is narrower than CDP's — no header /
-  /// footer template, no tagged/outline, no `preferCSSPageSize`. The
-  /// canonical mapping is at
-  /// `/tmp/playwright/packages/playwright-core/src/server/bidi/bidiPdf.ts`;
-  /// fields unsupported by `BiDi` are silently dropped here (Playwright does
-  /// the same). Unit conversion mirrors the CDP backend.
-  ///
   /// # Errors
   ///
   /// Returns `FerriError::InvalidArgument` for an unknown paper `format`, and an error when
   /// `browsingContext.print` fails or its PDF data is missing or not valid base64.
   pub async fn pdf(&self, opts: crate::options::PdfOptions) -> Result<Vec<u8>> {
-    let mut paper_width = 8.5_f64;
-    let mut paper_height = 11.0_f64;
-    if let Some(ref format) = opts.format {
-      if let Some((w, h)) = crate::options::pdf_paper_format_size(format) {
-        paper_width = w;
-        paper_height = h;
-      } else {
-        return Err(FerriError::invalid_argument(
-          "format",
-          format!("unknown paper format: {format}"),
-        ));
-      }
-    } else {
-      if let Some(ref w) = opts.width {
-        paper_width = w.to_inches();
-      }
-      if let Some(ref h) = opts.height {
-        paper_height = h.to_inches();
-      }
-    }
-
-    let margin = opts.margin.unwrap_or_default();
-    let page_ranges: Option<Vec<PrintPageRanges>> = opts.page_ranges.as_deref().filter(|s| !s.is_empty()).map(|s| {
-      s.split(',')
-        .map(|r| PrintPageRanges::Text(r.trim().to_string()))
-        .collect()
-    });
-    let inches = |size: Option<&crate::options::PdfSize>| Some(size.map_or(0.0, crate::options::PdfSize::to_inches));
+    let sheet = opts.sheet()?.in_centimetres();
+    let page_ranges: Vec<PrintPageRanges> = opts
+      .page_range_list()
+      .into_iter()
+      .map(|range| PrintPageRanges::Text(range.to_owned()))
+      .collect();
     let printed = self
       .send(&browsing_context::Print {
         context: &self.context_id,
         background: Some(opts.print_background.unwrap_or(false)),
         margin: Some(PrintMarginParameters {
-          bottom: inches(margin.bottom.as_ref()),
-          left: inches(margin.left.as_ref()),
-          right: inches(margin.right.as_ref()),
-          top: inches(margin.top.as_ref()),
+          bottom: Some(sheet.margin_bottom),
+          left: Some(sheet.margin_left),
+          right: Some(sheet.margin_right),
+          top: Some(sheet.margin_top),
         }),
         orientation: Some(if opts.landscape.unwrap_or(false) {
           PrintOrientation::Landscape
@@ -165,12 +136,13 @@ impl BidiPage {
           PrintOrientation::Portrait
         }),
         page: Some(PrintPageParameters {
-          width: Some(paper_width),
-          height: Some(paper_height),
+          width: Some(sheet.width),
+          height: Some(sheet.height),
         }),
-        page_ranges: page_ranges.as_deref(),
-        scale: Some(opts.scale.unwrap_or(1.0)),
-        ..Default::default()
+        page_ranges: (!page_ranges.is_empty()).then_some(&page_ranges),
+        scale: Some(sheet.scale),
+        // Firefox shrinks to fit unless told not to, and then takes no scale.
+        shrink_to_fit: opts.scale.map(|_| false),
       })
       .await?;
     base64::engine::general_purpose::STANDARD

@@ -5,63 +5,35 @@ use crate::backend::{BackgroundColor, ImageFormat, ScreenshotCapture, Screenshot
 use crate::error::{FerriError, Result};
 
 impl WebDriverPage {
+  /// Generate a PDF of the current page with `Print Page`.
+  ///
   /// # Errors
   ///
-  /// Returns `FerriError::Unsupported` for header or footer templates, `prefer_css_page_size`,
-  /// `outline` or `tagged`, `FerriError::InvalidArgument` for an unknown paper `format`, and an
-  /// error when the `WebDriver` `POST /session/{id}/print` command fails or returns data that is not
-  /// base64.
+  /// Returns `FerriError::InvalidArgument` for an unknown paper `format`, and an error when the
+  /// `WebDriver` `POST /session/{id}/print` command fails or returns data that is not base64.
   pub async fn pdf(&self, opts: crate::options::PdfOptions) -> Result<Vec<u8>> {
     use base64::Engine;
-    if opts.display_header_footer == Some(true)
-      || opts.header_template.is_some()
-      || opts.footer_template.is_some()
-      || opts.prefer_css_page_size == Some(true)
-      || opts.outline == Some(true)
-      || opts.tagged == Some(true)
-    {
-      return Err(FerriError::unsupported(
-        "Classic WebDriver print does not expose header templates, CSS paper sizing, outlines, or tagged-PDF controls",
-      ));
-    }
-    let (width, height) = match opts.format.as_deref() {
-      Some(format) => crate::options::pdf_paper_format_size(format)
-        .ok_or_else(|| FerriError::invalid_argument("format", format!("unknown paper format: {format}")))?,
-      None => (
-        opts.width.as_ref().map_or(8.5, crate::options::PdfSize::to_inches),
-        opts.height.as_ref().map_or(11.0, crate::options::PdfSize::to_inches),
-      ),
-    };
-    let margin = opts.margin.unwrap_or_default();
-    let ranges: Vec<&str> = opts
-      .page_ranges
-      .as_deref()
-      .unwrap_or_default()
-      .split(',')
-      .map(str::trim)
-      .filter(|range| !range.is_empty())
-      .collect();
-    let centimetres = |size: Option<&crate::options::PdfSize>| size.map_or(0.0, |size| size.to_inches() * 2.54);
+    let sheet = opts.sheet()?.in_centimetres();
     let encoded = self
       .send(&PrintPage {
         page: PageSize {
-          width: width * 2.54,
-          height: height * 2.54,
+          width: sheet.width,
+          height: sheet.height,
         },
         margin: Margin {
-          top: centimetres(margin.top.as_ref()),
-          bottom: centimetres(margin.bottom.as_ref()),
-          left: centimetres(margin.left.as_ref()),
-          right: centimetres(margin.right.as_ref()),
+          top: sheet.margin_top,
+          bottom: sheet.margin_bottom,
+          left: sheet.margin_left,
+          right: sheet.margin_right,
         },
-        scale: opts.scale.unwrap_or(1.0),
+        scale: sheet.scale,
         background: opts.print_background.unwrap_or(false),
         orientation: if opts.landscape.unwrap_or(false) {
           Orientation::Landscape
         } else {
           Orientation::Portrait
         },
-        page_ranges: &ranges,
+        page_ranges: &opts.page_range_list(),
       })
       .await?;
     base64::engine::general_purpose::STANDARD

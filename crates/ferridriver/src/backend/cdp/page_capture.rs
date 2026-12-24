@@ -284,47 +284,13 @@ impl CdpPage {
 
   /// Generate a PDF of the current page using CDP `Page.printToPDF`.
   ///
-  /// Param mapping mirrors
-  /// `/tmp/playwright/packages/playwright-core/src/server/chromium/crPdf.ts::CRPDF.generate`
-  /// 1:1. When `format` is set, its canonical inch dimensions override
-  /// `width`/`height`. Otherwise `width`/`height` (if present) are converted
-  /// to inches via [`crate::options::PdfSize::to_inches`]. Margins default
-  /// to `0` per side and are converted the same way. Every optional field
-  /// falls back to Playwright's default when `None`.
-  ///
   /// # Errors
   ///
   /// Returns an error if Chrome rejects `Page.printToPDF`, the target has closed, or the command outlives its
   /// time budget. Returns [`FerriError::InvalidArgument`] for an unknown paper `format`, and an error when
   /// the answer carries no data or the data is not valid base64.
   pub async fn pdf(&self, opts: crate::options::PdfOptions) -> Result<Vec<u8>> {
-    let mut paper_width = 8.5_f64;
-    let mut paper_height = 11.0_f64;
-    if let Some(ref format) = opts.format {
-      if let Some((w, h)) = crate::options::pdf_paper_format_size(format) {
-        paper_width = w;
-        paper_height = h;
-      } else {
-        return Err(FerriError::invalid_argument(
-          "format",
-          format!("unknown paper format: {format}"),
-        ));
-      }
-    } else {
-      if let Some(ref w) = opts.width {
-        paper_width = w.to_inches();
-      }
-      if let Some(ref h) = opts.height {
-        paper_height = h.to_inches();
-      }
-    }
-
-    let margin = opts.margin.unwrap_or_default();
-    let margin_top = margin.top.as_ref().map_or(0.0, crate::options::PdfSize::to_inches);
-    let margin_right = margin.right.as_ref().map_or(0.0, crate::options::PdfSize::to_inches);
-    let margin_bottom = margin.bottom.as_ref().map_or(0.0, crate::options::PdfSize::to_inches);
-    let margin_left = margin.left.as_ref().map_or(0.0, crate::options::PdfSize::to_inches);
-
+    let sheet = opts.sheet()?;
     let header_template = opts.header_template.unwrap_or_default();
     let footer_template = opts.footer_template.unwrap_or_default();
     let page_ranges = opts.page_ranges.unwrap_or_default();
@@ -335,13 +301,13 @@ impl CdpPage {
         header_template: Some(&header_template),
         footer_template: Some(&footer_template),
         print_background: Some(opts.print_background.unwrap_or(false)),
-        scale: Some(opts.scale.unwrap_or(1.0)),
-        paper_width: Some(paper_width),
-        paper_height: Some(paper_height),
-        margin_top: Some(margin_top),
-        margin_bottom: Some(margin_bottom),
-        margin_left: Some(margin_left),
-        margin_right: Some(margin_right),
+        scale: Some(sheet.scale),
+        paper_width: Some(sheet.width),
+        paper_height: Some(sheet.height),
+        margin_top: Some(sheet.margin_top),
+        margin_bottom: Some(sheet.margin_bottom),
+        margin_left: Some(sheet.margin_left),
+        margin_right: Some(sheet.margin_right),
         page_ranges: Some(&page_ranges),
         prefer_css_page_size: Some(opts.prefer_css_page_size.unwrap_or(false)),
         generate_tagged_pdf: Some(opts.tagged.unwrap_or(false)),

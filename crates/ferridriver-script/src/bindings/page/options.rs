@@ -649,13 +649,38 @@ pub(crate) fn parse_element_screenshot_options<'js>(
   })
 }
 
-/// Subset of Playwright's `PDFOptions` exposed to scripts. Path fields and
-/// advanced page-range/margin controls are not wired yet; users who need
-/// those can use `page.evaluate` with `window.print` or extend here.
+/// `string | number`, a number being CSS pixels.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum JsPdfSize {
+  Pixels(f64),
+  WithUnit(String),
+}
+
+impl JsPdfSize {
+  fn into_core(self) -> ferridriver::error::Result<ferridriver::options::PdfSize> {
+    match self {
+      Self::Pixels(pixels) => Ok(ferridriver::options::PdfSize::Pixels(pixels)),
+      Self::WithUnit(text) => ferridriver::options::PdfSize::parse(&text),
+    }
+  }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct JsPdfMargin {
+  top: Option<JsPdfSize>,
+  right: Option<JsPdfSize>,
+  bottom: Option<JsPdfSize>,
+  left: Option<JsPdfSize>,
+}
+
+/// Playwright's `PDFOptions`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct JsPdfOptions {
   format: Option<String>,
+  path: Option<std::path::PathBuf>,
   landscape: Option<bool>,
   print_background: Option<bool>,
   scale: Option<f64>,
@@ -663,6 +688,10 @@ struct JsPdfOptions {
   header_template: Option<String>,
   footer_template: Option<String>,
   page_ranges: Option<String>,
+  width: Option<JsPdfSize>,
+  height: Option<JsPdfSize>,
+  margin: Option<JsPdfMargin>,
+  #[serde(rename = "preferCSSPageSize")]
   prefer_css_page_size: Option<bool>,
   outline: Option<bool>,
   tagged: Option<bool>,
@@ -672,29 +701,40 @@ pub(crate) fn parse_pdf_options<'js>(
   ctx: &rquickjs::Ctx<'js>,
   value: Opt<rquickjs::Value<'js>>,
 ) -> rquickjs::Result<ferridriver::options::PdfOptions> {
-  match value.0 {
-    Some(v) if !v.is_undefined() && !v.is_null() => {
-      let js: JsPdfOptions = serde_from_js(ctx, v)?;
-      Ok(ferridriver::options::PdfOptions {
-        format: js.format,
-        path: None,
-        scale: js.scale,
-        display_header_footer: js.display_header_footer,
-        header_template: js.header_template,
-        footer_template: js.footer_template,
-        print_background: js.print_background,
-        landscape: js.landscape,
-        page_ranges: js.page_ranges,
-        width: None,
-        height: None,
-        margin: None,
-        prefer_css_page_size: js.prefer_css_page_size,
-        outline: js.outline,
-        tagged: js.tagged,
-      })
-    },
-    _ => Ok(ferridriver::options::PdfOptions::default()),
+  let Some(value) = value.0.filter(|value| !value.is_undefined() && !value.is_null()) else {
+    return Ok(ferridriver::options::PdfOptions::default());
+  };
+  let js: JsPdfOptions = serde_from_js(ctx, value)?;
+  if let Some(path) = &js.path {
+    crate::bindings::convert::writable(ctx, path)?;
   }
+  let size = |size: Option<JsPdfSize>| size.map(JsPdfSize::into_core).transpose().into_js_with(ctx);
+  let margin = match js.margin {
+    Some(margin) => Some(ferridriver::options::PdfMargin {
+      top: size(margin.top)?,
+      right: size(margin.right)?,
+      bottom: size(margin.bottom)?,
+      left: size(margin.left)?,
+    }),
+    None => None,
+  };
+  Ok(ferridriver::options::PdfOptions {
+    format: js.format,
+    path: js.path,
+    scale: js.scale,
+    display_header_footer: js.display_header_footer,
+    header_template: js.header_template,
+    footer_template: js.footer_template,
+    print_background: js.print_background,
+    landscape: js.landscape,
+    page_ranges: js.page_ranges,
+    width: size(js.width)?,
+    height: size(js.height)?,
+    margin,
+    prefer_css_page_size: js.prefer_css_page_size,
+    outline: js.outline,
+    tagged: js.tagged,
+  })
 }
 
 /// Lower a JS `string | RegExp` value into a [`UrlMatcher`]. Mirrors
