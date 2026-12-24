@@ -74,31 +74,35 @@ pub struct SimulatedMetrics {
   pub tbt_ms: Option<f64>,
 }
 
-/// Everything derived from one trace.
-#[derive(Debug, Clone, Serialize)]
+/// Everything derived from one trace. Reads back both from its own JSON and from the camelCase
+/// one that scripts see.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
   pub url: String,
   /// Wall time the trace covers, in milliseconds.
+  #[serde(alias = "durationMs")]
   pub duration_ms: f64,
+  #[serde(alias = "eventCount")]
   pub event_count: usize,
   pub metrics: Metrics,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub score: Option<PerformanceScore>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub score: Option<PerformanceScore>,
+  #[serde(default, alias = "observedScore", skip_serializing_if = "Option::is_none")]
   pub observed_score: Option<PerformanceScore>,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(default, skip_serializing_if = "Option::is_none")]
   pub simulated: Option<SimulatedMetrics>,
-  #[serde(skip_serializing_if = "Vec::is_empty")]
+  #[serde(default, alias = "longTasks", skip_serializing_if = "Vec::is_empty")]
   pub long_tasks: Vec<LongTask>,
-  #[serde(skip_serializing_if = "Vec::is_empty")]
+  #[serde(default, alias = "mainThreadBreakdown", skip_serializing_if = "Vec::is_empty")]
   pub main_thread_breakdown: Vec<MainThreadCategory>,
-  #[serde(skip_serializing_if = "Vec::is_empty")]
+  #[serde(default, alias = "bootupTime", skip_serializing_if = "Vec::is_empty")]
   pub bootup_time: Vec<ScriptBootup>,
   pub insights: Vec<Insight>,
   /// The resolved waterfall, slowest first.
   pub requests: Vec<RequestSummary>,
-  #[serde(skip)]
-  score_is_simulated: bool,
+  /// Whether `score` rates the simulated metrics rather than the observed ones.
+  #[serde(default, alias = "scoreIsSimulated")]
+  pub score_is_simulated: bool,
 }
 
 impl Report {
@@ -315,7 +319,7 @@ fn write_opt_ms(out: &mut String, name: &str, value: Option<f64>) {
   }
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Metrics {
   pub first_paint: Option<f64>,
@@ -338,7 +342,7 @@ pub struct Metrics {
   pub total_transfer_bytes: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestSummary {
   pub url: String,
@@ -356,7 +360,7 @@ pub struct RequestSummary {
 }
 
 /// Where a request's time went, in milliseconds, as `DevTools` splits it.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestPhases {
   #[serde(rename = "queueingMs")]

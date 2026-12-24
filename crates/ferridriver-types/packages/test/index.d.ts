@@ -1597,6 +1597,10 @@ export interface PerformanceReport {
   eventCount: number;
   metrics: PerformanceMetrics;
   score?: PerformanceScore;
+  /** What `score` would be from the observed metrics alone. */
+  observedScore?: PerformanceScore;
+  /** Whether `score` rates the simulated metrics rather than the observed ones. */
+  scoreIsSimulated: boolean;
   simulated?: SimulatedMetrics;
   longTasks: LongTask[];
   mainThreadBreakdown: MainThreadCategory[];
@@ -1670,6 +1674,11 @@ export interface AuditOptions {
   pageQuality?: PageQualityOptions;
   /** Optional CI budget thresholds evaluated against the combined scores and Core Web Vitals. */
   budget?: AuditBudget;
+  /**
+   * Audit at the preset's Lighthouse viewport (`412x823` mobile, `1350x940` desktop) and restore
+   * the page's own afterwards. Defaults to `true`.
+   */
+  emulateViewport?: boolean;
 }
 
 /** Combined report returned by `page.audit()`. */

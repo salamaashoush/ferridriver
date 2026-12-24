@@ -153,7 +153,7 @@ pub struct PerformanceOptions {
   pub save_trace_path: Option<PathBuf>,
   /// Number of `requestAnimationFrame` cycles to wait after load (and image
   /// settling) so FCP/LCP paint markers commit before stopping the trace.
-  /// Defaults to `2`.
+  /// Defaults to `3`.
   #[serde(default = "default_settle_frames")]
   pub settle_frames: u32,
   /// Optional custom Chrome trace categories override. When `None`, uses
@@ -252,21 +252,21 @@ impl Default for AuditOptions {
 }
 
 /// Combined result returned by [`Page::audit`].
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnifiedAuditReport {
   pub url: String,
   pub preset: ScoringPreset,
   pub scores: AuditScores,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(default, skip_serializing_if = "Option::is_none")]
   pub metrics: Option<AuditMetrics>,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(default, skip_serializing_if = "Option::is_none")]
   pub performance: Option<PerformanceReport>,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(default, skip_serializing_if = "Option::is_none")]
   pub accessibility: Option<AccessibilityReport>,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(default, skip_serializing_if = "Option::is_none")]
   pub accessibility_error: Option<String>,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(default, skip_serializing_if = "Option::is_none")]
   pub page_quality: Option<PageQualityReport>,
   pub budget_violations: Vec<BudgetViolation>,
 }

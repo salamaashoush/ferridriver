@@ -456,6 +456,7 @@ struct JsAuditOptions {
   accessibility: Option<JsAccessibilityOptions>,
   page_quality: Option<JsPageQualityOptions>,
   budget: Option<ferridriver_audits::AuditBudget>,
+  emulate_viewport: Option<bool>,
 }
 
 pub(super) fn parse_audit_options<'js>(
@@ -506,7 +507,7 @@ pub(super) fn parse_audit_options<'js>(
     url: parsed.url,
     reload: parsed.reload,
     preset,
-    emulate_viewport: defaults.emulate_viewport,
+    emulate_viewport: parsed.emulate_viewport.unwrap_or(defaults.emulate_viewport),
     categories,
     include_coverage: parsed.include_coverage.unwrap_or(defaults.include_coverage),
     include_selector_stats: parsed.include_selector_stats.unwrap_or(defaults.include_selector_stats),

@@ -25,12 +25,13 @@ pub mod third_parties;
 pub mod unused_code;
 pub mod viewport;
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use rustc_hash::FxHashMap;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
   Pass,
@@ -41,7 +42,7 @@ pub enum Severity {
 
 /// One pass/fail condition inside an insight, mirroring `DevTools`'
 /// `Checklist` so the rendered output reads the same.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Check {
   pub name: String,
   pub passed: bool,
@@ -50,13 +51,13 @@ pub struct Check {
 
 /// A specific offender an insight found, such as a render-blocking
 /// stylesheet or a third-party origin.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Item {
   pub label: String,
   /// Milliseconds, bytes or count, depending on the insight.
   pub value: f64,
-  pub unit: &'static str,
+  pub unit: Cow<'static, str>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub url: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -74,7 +75,7 @@ impl Item {
     Self {
       label: label.into(),
       value,
-      unit,
+      unit: Cow::Borrowed(unit),
       url: None,
       selector: None,
       wasted_bytes: None,
@@ -129,7 +130,7 @@ pub(crate) fn push_byte_savings(
   metrics.push(("estimatedSavingsLcpMs".into(), savings.lcp_ms));
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Insight {
   pub key: String,
   pub title: String,
@@ -173,7 +174,7 @@ impl Insight {
     if !self.items.is_empty() {
       let limit = max_items.unwrap_or(self.items.len());
       for item in self.items.iter().take(limit) {
-        let mut line = format!("- {}: {}", item.label, format_item_value(item.value, item.unit));
+        let mut line = format!("- {}: {}", item.label, format_item_value(item.value, &item.unit));
         if let Some(ms) = item.wasted_ms
           && item.unit != "ms"
         {

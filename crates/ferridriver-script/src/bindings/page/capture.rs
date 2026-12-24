@@ -52,6 +52,9 @@ pub(crate) struct JsPerformanceReport<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub score: Option<&'a ferridriver_perf::PerformanceScore>,
   #[serde(skip_serializing_if = "Option::is_none")]
+  pub observed_score: Option<&'a ferridriver_perf::PerformanceScore>,
+  pub score_is_simulated: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub simulated: Option<&'a ferridriver_perf::SimulatedMetrics>,
   pub long_tasks: &'a [ferridriver_perf::LongTask],
   pub main_thread_breakdown: &'a [ferridriver_perf::MainThreadCategory],
@@ -68,6 +71,8 @@ impl<'a> From<&'a ferridriver_perf::Report> for JsPerformanceReport<'a> {
       event_count: report.event_count,
       metrics: &report.metrics,
       score: report.score.as_ref(),
+      observed_score: report.observed_score.as_ref(),
+      score_is_simulated: report.score_is_simulated,
       simulated: report.simulated.as_ref(),
       long_tasks: &report.long_tasks,
       main_thread_breakdown: &report.main_thread_breakdown,

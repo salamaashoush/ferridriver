@@ -199,6 +199,19 @@ fn lighthouse_v12_v13_metric_weights_renormalize_without_speed_index() -> Result
 }
 
 #[test]
+fn a_report_reads_back_from_its_json_and_renders_the_same() -> Result<(), String> {
+  for fixture in ALL_FIXTURES {
+    for throttling in [ScoringThrottling::Simulated, ScoringThrottling::Observed] {
+      let report = analyze_fixture(fixture, ScoringPreset::Mobile, throttling)?;
+      let json = serde_json::to_string(&report).map_err(|e| e.to_string())?;
+      let read: ferridriver_perf::Report = serde_json::from_str(&json).map_err(|e| format!("{fixture}: {e}"))?;
+      assert_eq!(read.to_markdown(5), report.to_markdown(5), "{fixture}");
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn default_scoring_uses_lantern_simulated_metrics_and_preserves_observed_score() -> Result<(), String> {
   assert_eq!(AnalyzeOptions::default().throttling, ScoringThrottling::Simulated);
 

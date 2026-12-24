@@ -321,3 +321,31 @@ test('a session opened on a served browser drives its one page, with no spare be
     await commands.stop('ui').catch(() => {});
   }
 });
+
+test('audit --session reports what page.audit finds in that session, and leaves its viewport alone', async () => {
+  const page = 'data:text/html,<!doctype html><title>acme</title><meta name=description content=acme><img src=x>';
+  const session = await openSession('audited', page, {}, ['--viewport', '700x500']);
+  try {
+    const audited = await session.command(['audit', '--session', 'audited', '--save-trace', 'out/trace.json', '--format', 'json']);
+    passed(audited);
+    const report = JSON.parse(audited.stdout);
+    const scripted = await session.script(
+      'const report = await page.audit({emulateViewport: false}); return {ids: report.pageQuality.audits.map(audit => audit.id), width: await page.evaluate(() => innerWidth)};',
+      ['--json'],
+    );
+    passed(scripted);
+    const { ids, width } = JSON.parse(scripted.stdout).value;
+    assert.deepEqual(report.pageQuality.audits.map(audit => audit.id), ids);
+    assert.equal(width, 700);
+    assert.equal(report.performance.score_is_simulated, report.performance.simulated !== undefined);
+    const trace = JSON.parse(await readFile(join(session.cwd, 'out/trace.json'), 'utf8'));
+    assert.ok((trace.traceEvents ?? trace).length > 0, 'the trace is written beside the caller');
+
+    const seo = await session.command(['audit', '--session', 'audited', '--categories', 'seo', '--budget', 'seo>=100', '--format', 'json']);
+    assert.equal(seo.code, 1, seo.stderr);
+    const checked = JSON.parse(seo.stdout);
+    assert.ok(checked.pageQuality.audits.every(audit => audit.category === 'seo'), seo.stdout);
+    assert.equal(checked.performance, undefined);
+    assert.equal(checked.budgetViolations[0].metric, 'seo');
+  } finally { await session.close(); }
+});

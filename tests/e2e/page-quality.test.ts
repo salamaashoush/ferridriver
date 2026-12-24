@@ -320,3 +320,20 @@ describe('page.checkPageQuality', () => {
     expect(crawlable.audits[0].passed).toBe(false);
   });
 });
+
+describe('page.audit viewport', () => {
+  // The audit pastes into each input, so a paste handler sees the page as it is audited.
+  for (const [emulateViewport, audited] of [[undefined, 412], [true, 412], [false, 700]] as const) {
+    test(`emulateViewport ${emulateViewport} audits a 700px page at ${audited}px`, async ({ page }) => {
+      await page.setViewportSize({ width: 700, height: 500 });
+      await page.setContent('<!doctype html><title>acme</title><input onpaste="document.title = String(innerWidth)">');
+      const report = await page.audit({
+        categories: ['best-practices'],
+        ...(emulateViewport === undefined ? {} : { emulateViewport }),
+      });
+      expect(report.pageQuality?.audits.length).toBeGreaterThan(0);
+      expect(await page.title()).toBe(String(audited));
+      expect(await page.evaluate(() => innerWidth)).toBe(700);
+    });
+  }
+});
