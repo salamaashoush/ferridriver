@@ -276,8 +276,16 @@ impl GlobalHooks {
 /// `caps`, with every variable a `globalSetup` put in `process.env` readable:
 /// the suite made them, so they are none of the host's to protect.
 #[must_use]
-pub fn caps_with_suite_env(mut caps: ScriptCaps) -> ScriptCaps {
-  for (name, _) in ferridriver_test::config::suite_env() {
+pub fn caps_with_suite_env(caps: ScriptCaps) -> ScriptCaps {
+  let names = ferridriver_test::config::suite_env().into_iter().map(|(name, _)| name);
+  caps_reading(caps, names)
+}
+
+/// `caps`, with the variables `names` readable: ones a run was given for its
+/// tests to read.
+#[must_use]
+pub fn caps_reading(mut caps: ScriptCaps, names: impl IntoIterator<Item = String>) -> ScriptCaps {
+  for name in names {
     if !crate::engine::allows_whole_env(&caps.allow_env) && !caps.allow_env.contains(&name) {
       caps.allow_env.push(name);
     }

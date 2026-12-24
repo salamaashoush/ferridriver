@@ -20,8 +20,18 @@ pub(super) struct WarmWorkerKey {
   pub(super) headless: bool,
 }
 
+/// A spec and what of a job its plan is made with.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct SpecPlanKey {
+  pub(super) spec: PathBuf,
+  pub(super) work_dir: PathBuf,
+  pub(super) browser: &'static str,
+  pub(super) headless: bool,
+}
+
 pub(super) struct CachedSpecPlan {
-  pub(super) modified: Option<std::time::SystemTime>,
+  /// The variables of the job it was made for, which its VMs run with.
+  pub(super) env: std::collections::BTreeMap<String, String>,
   pub(super) plan: ferridriver_test::model::TestPlan,
   pub(super) session_pool: Arc<ferridriver_testjs::SessionPool>,
 }
@@ -31,7 +41,7 @@ pub(super) struct WorkerState {
   pub(super) pool: WarmBrowserPool,
   pub(super) warm_workers:
     tokio::sync::Mutex<FxHashMap<WarmWorkerKey, Arc<tokio::sync::Mutex<ferridriver_test::worker::WarmWorker>>>>,
-  pub(super) spec_plans: tokio::sync::Mutex<FxHashMap<PathBuf, CachedSpecPlan>>,
+  pub(super) spec_plans: tokio::sync::Mutex<FxHashMap<SpecPlanKey, CachedSpecPlan>>,
   pub(super) bytecode_cache: ScriptBytecodeCache,
   pub(super) runtime_tag: String,
   started_at: Instant,

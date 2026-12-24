@@ -9,7 +9,7 @@ use ferridriver::options::BrowserKind;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-use super::warm::{CachedSpecPlan, WarmWorkerKey, WorkerState};
+use super::warm::{CachedSpecPlan, SpecPlanKey, WarmWorkerKey, WorkerState};
 use super::wire::{WorkerErrorCode, WorkerResponse};
 
 const fn default_attempt() -> u32 {
@@ -198,12 +198,17 @@ fn build_worker_test_config(
   spec_path: &Path,
   browser_kind: BrowserKind,
   headless: bool,
-  timeout_ms: Option<u64>,
+  job: &RunTestJobArgs,
 ) -> Result<ferridriver_test::config::TestConfig, (WorkerErrorCode, String)> {
   let overrides = ferridriver_test::config::CliOverrides {
     browser: Some(browser_kind.name().to_owned()),
     headless_override: Some(headless),
-    timeout: timeout_ms,
+    base_url: job
+      .env
+      .get("FERRIDRIVER_BASE_URL")
+      .or_else(|| job.env.get("BASE_URL"))
+      .filter(|url| !url.is_empty())
+      .cloned(),
     ..ferridriver_test::config::CliOverrides::default()
   };
   let mut test_config = ferridriver_test::config::resolve_config_from(*state.config.test.clone(), &overrides)
@@ -213,39 +218,32 @@ fn build_worker_test_config(
   test_config.projects.clear();
   test_config.browser.headless = headless;
   test_config.browser.headless_override = Some(headless);
-  if let Some(ms) = timeout_ms {
-    test_config.timeout = ms;
-  }
   Ok(test_config)
 }
 
 async fn load_or_get_spec_plan(
   state: &WorkerState,
-  canonical_spec: &Path,
-  work_dir: &Path,
+  key: SpecPlanKey,
+  env: &BTreeMap<String, String>,
   test_config: &ferridriver_test::config::TestConfig,
 ) -> Result<ferridriver_test::model::TestPlan, (WorkerErrorCode, String)> {
-  let modified = tokio::fs::metadata(canonical_spec)
-    .await
-    .ok()
-    .and_then(|m| m.modified().ok());
-
   {
     let cache = state.spec_plans.lock().await;
-    if let Some(entry) = cache.get(canonical_spec)
-      && entry.modified == modified
+    if let Some(entry) = cache.get(&key)
+      && entry.env == *env
+      && entry.session_pool.is_current()
     {
       return Ok(entry.plan.clone());
     }
   }
 
-  let built = ferridriver_testjs::build_ts_plan(test_config, work_dir)
+  let built = ferridriver_testjs::build_ts_plan_with(test_config, &key.work_dir, env.clone())
     .await
     .map_err(|e| (WorkerErrorCode::CompileError, format!("compiling spec: {e}")))?;
   let Some((plan, session_pool)) = built else {
     return Err((
       WorkerErrorCode::InvalidArgs,
-      format!("no tests discovered in '{}'", canonical_spec.display()),
+      format!("no tests discovered in '{}'", key.spec.display()),
     ));
   };
 
@@ -253,9 +251,9 @@ async fn load_or_get_spec_plan(
     let mut cache = state.spec_plans.lock().await;
     cache
       .insert(
-        canonical_spec.to_path_buf(),
+        key,
         CachedSpecPlan {
-          modified,
+          env: env.clone(),
           plan: plan.clone(),
           session_pool,
         },
@@ -320,21 +318,17 @@ pub(super) async fn handle_run_test(
     .or_else(|| std::env::current_dir().ok())
     .unwrap_or_else(|| PathBuf::from("."));
 
-  let mut test_config =
-    match build_worker_test_config(&state, &canonical_spec, browser_kind, is_headless, job.timeout_ms) {
-      Ok(cfg) => cfg,
-      Err((code, msg)) => return WorkerResponse::err(job_id, code, msg),
-    };
-  if let Some(base_url) = job
-    .env
-    .get("FERRIDRIVER_BASE_URL")
-    .or_else(|| job.env.get("BASE_URL"))
-    .filter(|u| !u.is_empty())
-  {
-    test_config.base_url = Some(base_url.clone());
-  }
-
-  let plan = match load_or_get_spec_plan(&state, &canonical_spec, &work_dir, &test_config).await {
+  let test_config = match build_worker_test_config(&state, &canonical_spec, browser_kind, is_headless, &job) {
+    Ok(cfg) => cfg,
+    Err((code, msg)) => return WorkerResponse::err(job_id, code, msg),
+  };
+  let plan_key = SpecPlanKey {
+    spec: canonical_spec,
+    work_dir,
+    browser: browser_kind.name(),
+    headless: is_headless,
+  };
+  let plan = match load_or_get_spec_plan(&state, plan_key, &job.env, &test_config).await {
     Ok(plan) => plan,
     Err((code, msg)) => return WorkerResponse::err(job_id, code, msg),
   };
@@ -349,7 +343,7 @@ pub(super) async fn handle_run_test(
     browser: browser_kind.name(),
     headless: is_headless,
   };
-  let warm_lock = match Box::pin(get_or_spawn_warm_worker(&state, key, test_config)).await {
+  let warm_lock = match Box::pin(get_or_spawn_warm_worker(&state, key, test_config.clone())).await {
     Ok(worker) => worker,
     Err((code, msg)) => return WorkerResponse::err(job_id, code, msg),
   };
@@ -357,6 +351,7 @@ pub(super) async fn handle_run_test(
   let project = job.project.as_deref().unwrap_or_default().to_owned();
   let suite_key = assignment.scope.key.clone();
   let mut warm = warm_lock.lock().await;
+  warm.set_config(Arc::new(test_config));
   let single = warm.run_test(assignment).await;
 
   let mut teardown_error = single.teardown_error;

@@ -2041,6 +2041,12 @@ impl WarmWorker {
     }
   }
 
+  /// Run the tests from here on under `config`. The browser stays as it was
+  /// launched.
+  pub fn set_config(&mut self, config: Arc<TestConfig>) {
+    self.worker.config = config;
+  }
+
   /// Mark whether this [`WarmWorker`] owns its `root_fixture_pool` (including
   /// `FixtureScope::Global` fixtures) and should tear it down on
   /// [`Self::shutdown`].

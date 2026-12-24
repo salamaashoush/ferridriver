@@ -705,3 +705,59 @@ async fn dispatch_run_test_and_finish_suite_routing_and_before_all_eviction() {
   .await;
   assert_eq!(finish_draining.error.unwrap().code, WorkerErrorCode::Draining);
 }
+
+#[tokio::test]
+async fn run_test_goes_by_the_job_and_the_files_as_they_are() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let spec = dir.path().join("job.spec.ts");
+  let helper = dir.path().join("helper.ts");
+  std::fs::write(
+    &spec,
+    "import { test, expect } from '@ferridriver/test';
+     import { word } from './helper';
+     test('reads', ({ baseURL }) => { throw new Error([word, process.env.JOB, baseURL].join(' ')); });
+     test('fails as expected', () => { test.fail(); throw new Error('no'); });
+     test('passes unexpectedly', () => { test.fail(); });",
+  )
+  .expect("spec");
+  std::fs::write(&helper, "export const word = 'first';").expect("helper");
+
+  let state = WorkerState::new(FerridriverConfig::default(), BrowserPoolConfig::default());
+  let run = |title: &str, job: &str| {
+    let command = WorkerCommand {
+      id: 1,
+      verb: VERB_RUN_TEST.to_string(),
+      args: serde_json::json!({
+        "specPath": spec,
+        "title": title,
+        "env": { "JOB": job, "BASE_URL": format!("http://{job}.example.com") },
+      }),
+    };
+    let (tx, _rx) = mpsc::channel(16);
+    let answer = Box::pin(dispatch_command(Arc::clone(&state), command, tx));
+    async move {
+      let answer = answer.await;
+      assert!(answer.ok, "{:?}", answer.error);
+      let ran: RunTestResultPayload = serde_json::from_value(answer.result.expect("a result")).expect("payload");
+      ran
+    }
+  };
+  let read = |ran: RunTestResultPayload| ran.error.expect("it throws what it read");
+
+  let read_now = read(run("reads", "one").await);
+  assert!(read_now.contains("first one http://one.example.com"), "{read_now}");
+  let read_now = read(run("reads", "two").await);
+  assert!(read_now.contains("first two http://two.example.com"), "{read_now}");
+  let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+  std::fs::write(&helper, "export const word = 'second';").expect("helper");
+  let file = std::fs::File::options().write(true).open(&helper).expect("helper");
+  file.set_modified(later).expect("mtime");
+  let read_now = read(run("reads", "two").await);
+  assert!(read_now.contains("second two"), "{read_now}");
+
+  let failed = run("fails as expected", "two").await;
+  assert_eq!((failed.status.as_str(), failed.passed), ("failed", true));
+  let passed = run("passes unexpectedly", "two").await;
+  assert_eq!((passed.status.as_str(), passed.passed), ("passed", false));
+  state.shutdown_warm_workers().await;
+}

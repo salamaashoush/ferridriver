@@ -76,18 +76,32 @@ fn test_caps() -> ferridriver_script::ScriptCaps {
   ferridriver_script::global_hooks::caps_with_suite_env(TEST_SCRIPT_CAPS.get().cloned().unwrap_or_default())
 }
 
+/// [`test_caps`] for tests that are given `variables`.
+fn test_caps_with(variables: &Variables) -> ferridriver_script::ScriptCaps {
+  ferridriver_script::global_hooks::caps_reading(test_caps(), variables.keys().cloned())
+}
+
 /// The engine config a test VM runs with. One function, because the
 /// collection session and a worker diverging is how a registration
 /// index shifts between the two.
 fn test_engine_config(
   console: Option<Arc<dyn ferridriver_script::ConsoleSink>>,
+  variables: &Variables,
 ) -> ferridriver_script::ScriptEngineConfig {
   ferridriver_script::ScriptEngineConfig {
     sidecars: TEST_SIDECARS.get().cloned().unwrap_or_default(),
     console_sink: console,
-    env: ferridriver_test::config::run_env(),
+    env: test_env(variables),
     ..Default::default()
   }
+}
+
+/// Environment variables only these tests see.
+type Variables = std::collections::BTreeMap<String, String>;
+
+fn test_env(variables: &Variables) -> Vec<(String, String)> {
+  let own = variables.iter().map(|(name, value)| (name.clone(), value.clone()));
+  ferridriver_test::config::run_env().into_iter().chain(own).collect()
 }
 
 /// Discover test entry files for the config's `testMatch` globs,
@@ -279,7 +293,12 @@ impl JsTestSession {
   ///
   /// Fails when the session cannot be created, the bundle fails to
   /// evaluate, or the registration count diverges from the plan's.
-  pub async fn load(bundle: Arc<CompiledBundle>, cwd: &Path, expected: Registrations) -> anyhow::Result<Self> {
+  async fn load(
+    bundle: Arc<CompiledBundle>,
+    cwd: &Path,
+    expected: Registrations,
+    variables: &Variables,
+  ) -> anyhow::Result<Self> {
     let run_ctx = ferridriver_script::RunContext {
       vars: Arc::new(ferridriver_script::InMemoryVars::new()),
       script_root: cwd.to_path_buf(),
@@ -290,11 +309,14 @@ impl JsTestSession {
       browser: None,
       extensions: test_extensions(),
       host: ferridriver_script::ExtensionHost::Test,
-      caps: test_caps(),
+      caps: test_caps_with(variables),
       session: None,
     };
     let console = Arc::new(TestConsole::default());
-    let engine_config = test_engine_config(Some(Arc::clone(&console) as Arc<dyn ferridriver_script::ConsoleSink>));
+    let engine_config = test_engine_config(
+      Some(Arc::clone(&console) as Arc<dyn ferridriver_script::ConsoleSink>),
+      variables,
+    );
     let session = ferridriver_script::Session::create(engine_config, &run_ctx)
       .await
       .map_err(|e| anyhow::anyhow!("session create: {}", e.message))?;
@@ -355,6 +377,9 @@ pub struct SessionPool {
   /// session, eliminating one redundant `QuickJS` VM creation + bundle eval.
   seed: Mutex<Option<JsTestSession>>,
   slots: DashMap<u32, Arc<OnceCell<Arc<JsTestSession>>>>,
+  variables: Variables,
+  /// The files the bundle was made from, as they were then.
+  sources: Vec<(PathBuf, Option<std::time::SystemTime>)>,
   /// What the worker fixtures' teardown may take before the VM is halted.
   teardown_limit: Option<Duration>,
 }
@@ -365,9 +390,13 @@ impl SessionPool {
     cwd: PathBuf,
     expected: Registrations,
     seed: Option<JsTestSession>,
+    variables: Variables,
     timeout_ms: u64,
   ) -> Self {
+    let sources = bundle.source_files(&cwd).into_iter();
     Self {
+      sources: sources.map(|file| (file.clone(), modified(&file))).collect(),
+      variables,
       bundle,
       cwd: Arc::from(cwd),
       expected,
@@ -375,6 +404,12 @@ impl SessionPool {
       slots: DashMap::new(),
       teardown_limit: (timeout_ms > 0).then(|| Duration::from_millis(timeout_ms)),
     }
+  }
+
+  /// Whether every file the plan was built from is still what it was.
+  #[must_use]
+  pub fn is_current(&self) -> bool {
+    self.sources.iter().all(|(file, then)| modified(file) == *then)
   }
 
   pub(crate) async fn get(
@@ -410,13 +445,13 @@ impl SessionPool {
             // published `FERRIDRIVER_BASE_URL`; sync the run env into the
             // reused session before any test or child process reads it.
             s.session()
-              .publish_env(&ferridriver_test::config::run_env())
+              .publish_env(&test_env(&self.variables))
               .await
               .map_err(|e| e.message)?;
             Arc::new(s)
           },
           None => Arc::new(
-            JsTestSession::load(bundle, &cwd, expected)
+            JsTestSession::load(bundle, &cwd, expected, &self.variables)
               .await
               .map_err(|e| e.to_string())?,
           ),
@@ -482,6 +517,10 @@ impl SessionPool {
   }
 }
 
+fn modified(file: &Path) -> Option<std::time::SystemTime> {
+  file.metadata().and_then(|file| file.modified()).ok()
+}
+
 /// The compiled bundle + collection snapshot a plan is built from.
 pub struct TsTestSource {
   pub bundle: Arc<CompiledBundle>,
@@ -509,6 +548,14 @@ pub struct ScriptSource {
 /// Fails when bundling, the collection session, or bundle evaluation
 /// fails.
 pub async fn load_ts_tests(config: &TestConfig, cwd: &Path) -> anyhow::Result<Option<TsTestSource>> {
+  load_ts_tests_with(config, cwd, &Variables::new()).await
+}
+
+async fn load_ts_tests_with(
+  config: &TestConfig,
+  cwd: &Path,
+  variables: &Variables,
+) -> anyhow::Result<Option<TsTestSource>> {
   let files = discover_test_files(config, cwd);
   let script_files = discover_script_files(config, cwd);
   if files.is_empty() && script_files.is_empty() {
@@ -554,11 +601,14 @@ pub async fn load_ts_tests(config: &TestConfig, cwd: &Path) -> anyhow::Result<Op
     browser: None,
     extensions: test_extensions(),
     host: ferridriver_script::ExtensionHost::Test,
-    caps: test_caps(),
+    caps: test_caps_with(variables),
     session: None,
   };
   let console = Arc::new(TestConsole::default());
-  let engine_config = test_engine_config(Some(Arc::clone(&console) as Arc<dyn ferridriver_script::ConsoleSink>));
+  let engine_config = test_engine_config(
+    Some(Arc::clone(&console) as Arc<dyn ferridriver_script::ConsoleSink>),
+    variables,
+  );
   let session = ferridriver_script::Session::create(engine_config, &run_ctx)
     .await
     .map_err(|e| anyhow::anyhow!("collection session: {}", e.message))?;
@@ -586,7 +636,21 @@ pub async fn load_ts_tests(config: &TestConfig, cwd: &Path) -> anyhow::Result<Op
 ///
 /// Propagates [`load_ts_tests`] and [`translate_tests`] failures.
 pub async fn build_ts_plan(config: &TestConfig, cwd: &Path) -> anyhow::Result<Option<(TestPlan, Arc<SessionPool>)>> {
-  let Some(mut source) = load_ts_tests(config, cwd).await? else {
+  build_ts_plan_with(config, cwd, Variables::new()).await
+}
+
+/// [`build_ts_plan`] for tests that see `variables` in `process.env` beside
+/// the run's own.
+///
+/// # Errors
+///
+/// As [`build_ts_plan`].
+pub async fn build_ts_plan_with(
+  config: &TestConfig,
+  cwd: &Path,
+  variables: std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<Option<(TestPlan, Arc<SessionPool>)>> {
+  let Some(mut source) = load_ts_tests_with(config, cwd, &variables).await? else {
     return Ok(None);
   };
   let pool = Arc::new(SessionPool::new(
@@ -594,6 +658,7 @@ pub async fn build_ts_plan(config: &TestConfig, cwd: &Path) -> anyhow::Result<Op
     cwd.to_path_buf(),
     Registrations::of(&source.collected),
     source.collected_session.take(),
+    variables,
     config.timeout,
   ));
   let plan = translate_tests(&source, config, cwd, &pool)?;
