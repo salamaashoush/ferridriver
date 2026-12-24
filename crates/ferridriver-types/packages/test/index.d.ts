@@ -3116,7 +3116,7 @@ export interface Page {
   title(): Promise<string>;
   content(options?: { includeShadow?: boolean }): Promise<string>;
   setContent(html: string, options?: SetContentOptions): Promise<void>;
-  close(options?: { runBeforeUnload?: boolean }): Promise<void>;
+  close(options?: { runBeforeUnload?: boolean; reason?: string }): Promise<void>;
   isClosed(): boolean;
   bringToFront(): Promise<void>;
 
