@@ -49,8 +49,12 @@ impl BrowserContext {
   /// Call `listener` with what each `event` of the context brings. Returns
   /// an id for [`Self::off`].
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// context.on(event::Page, |page| println!("opened {}", page.url()));
+  /// # Ok(())
+  /// # }
   /// ```
   pub fn on<K: crate::event::EventKey<crate::events::ContextEvent>>(
     &self,
@@ -649,12 +653,16 @@ impl BrowserContext {
   /// predicate) with `handler`, which must not block: [`Self::route_async`]
   /// is for one that waits.
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// context.route("**/api/user", |route| {
   ///   let _ = route.fulfill_json(&serde_json::json!({ "name": "Ada" }));
   /// })
   /// .times(1)
   /// .await?;
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// # Errors
@@ -817,7 +825,9 @@ impl BrowserContext {
   /// to a URL `matcher` takes goes to `handler`, which answers for the server
   /// or connects to it. The page waits for the handler before the socket opens.
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// context
   ///   .route_web_socket("**/chat", |socket| async move {
   ///     let answers = socket.clone();
@@ -827,6 +837,8 @@ impl BrowserContext {
   ///     });
   ///   })
   ///   .await?;
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// It holds for the pages open now and the ones opened later. A route of

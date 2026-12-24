@@ -1044,6 +1044,12 @@ pub struct WarmBrowserPool {
   inner: Arc<PoolInner<RealPoolBackend>>,
 }
 
+impl std::fmt::Debug for WarmBrowserPool {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("WarmBrowserPool").finish_non_exhaustive()
+  }
+}
+
 impl WarmBrowserPool {
   /// Create a new warm browser pool with `config`.
   #[must_use]
@@ -1129,6 +1135,14 @@ impl Default for WarmBrowserPool {
 /// [`Drop`] as a safety net).
 pub struct ContextLease {
   inner: LeaseInner<RealPoolBackend>,
+}
+
+impl std::fmt::Debug for ContextLease {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("ContextLease")
+      .field("context", self.context())
+      .finish_non_exhaustive()
+  }
 }
 
 impl ContextLease {

@@ -233,7 +233,7 @@ pub(crate) struct CoverageState {
 }
 
 /// Playwright: `page.coverage`.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Coverage {
   page: crate::page::Page,
 }

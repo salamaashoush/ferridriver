@@ -50,6 +50,12 @@ pub struct WebKitSession {
   page: WebKitPage,
 }
 
+impl std::fmt::Debug for WebKitSession {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("WebKitSession").finish_non_exhaustive()
+  }
+}
+
 impl WebKitSession {
   pub(crate) fn new(page: WebKitPage) -> Self {
     Self { page }

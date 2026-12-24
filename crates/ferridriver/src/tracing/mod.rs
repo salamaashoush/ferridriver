@@ -49,6 +49,12 @@ pub struct Tracing {
   backend: TracingBackend,
 }
 
+impl std::fmt::Debug for Tracing {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Tracing").finish_non_exhaustive()
+  }
+}
+
 impl Tracing {
   #[must_use]
   pub(crate) fn new(ctx: BrowserContext) -> Self {

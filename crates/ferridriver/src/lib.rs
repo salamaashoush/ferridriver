@@ -6,7 +6,9 @@
 //!
 //! # Quick Start
 //!
-//! ```ignore
+//! ```no_run
+//! # use ferridriver::prelude::*;
+//! # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
 //! use ferridriver::chromium;
 //!
 //! let browser = chromium().launch().await?;
@@ -19,6 +21,8 @@
 //! // Content extraction
 //! let title = page.title().await?;
 //! let md = page.markdown().await?;
+//! # Ok(())
+//! # }
 //! ```
 
 #![cfg_attr(
@@ -131,27 +135,41 @@ pub use page::Page;
 pub use url_matcher::{UrlMatcher, UrlPredicate};
 pub use video::Video;
 
-/// Commonly used browser automation types and entry points.
+/// What an ordinary program names: the entry points, the handles they lead to
+/// and the values its calls take.
 pub mod prelude {
+  pub use crate::backend::CookieData;
   pub use crate::browser::Browser;
   #[cfg(feature = "firefox")]
   pub use crate::browser_type::firefox;
   #[cfg(feature = "webkit")]
   pub use crate::browser_type::webkit;
   pub use crate::browser_type::{BrowserType, chromium};
+  pub use crate::console_message::ConsoleMessage;
   pub use crate::context::BrowserContext;
+  pub use crate::dialog::Dialog;
+  pub use crate::disposable::Disposable;
+  pub use crate::download::Download;
+  pub use crate::element_handle::{ElementHandle, ElementState};
   pub use crate::error::{FerriError, Result};
   pub use crate::event;
+  pub use crate::file_chooser::FileChooser;
   pub use crate::frame::Frame;
   pub use crate::http_client::{HttpClient, HttpResponse};
-  pub use crate::locator::Locator;
+  pub use crate::js_handle::JSHandle;
+  pub use crate::locator::{FrameLocator, Locator};
+  pub use crate::network::{Request, Response, WebSocket, WebSocketPayload};
   pub use crate::options::{
-    FilePayload, LoadState, MediaOverride, MouseButton, NewPageOptions, SelectOptionValue, StorageStateInput,
-    ViewportOption,
+    FilePayload, Geolocation, HttpCredentials, InitScriptSource, LoadState, MediaOverride, Modifier, MouseButton,
+    NetworkConditions, NewPageOptions, ScreenshotFormat, SelectOptionValue, StorageState, StorageStateInput,
+    ViewportOption, WaitState,
   };
   pub use crate::page::Page;
   pub use crate::route::{AbortReason, ContinueOverrides, FulfillResponse, Route};
   pub use crate::url_matcher::UrlMatcher;
+  pub use crate::web_error::WebError;
+  pub use crate::web_socket_route::{WebSocketRoute, WsMessage};
+  pub use crate::worker::Worker;
 }
 
 // ── Public lower-level modules (needed by MCP server and consumers) ──

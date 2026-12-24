@@ -203,6 +203,14 @@ pub struct WebSocketRoute {
   inner: Arc<WsRouteState>,
 }
 
+impl std::fmt::Debug for WebSocketRoute {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("WebSocketRoute")
+      .field("url", &self.inner.url)
+      .finish_non_exhaustive()
+  }
+}
+
 impl WebSocketRoute {
   fn new(id: String, url: String, protocols: Vec<String>, page: AnyPage, frame_id: Option<String>) -> Self {
     Self {
@@ -263,12 +271,16 @@ impl WebSocketRoute {
   /// goes to `handler`, one message after the other, instead of on to the
   /// server.
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame, socket: WebSocketRoute) -> Result<()> {
   /// let echo = socket.clone();
   /// socket.on_message(move |message| {
   ///   let echo = echo.clone();
   ///   async move { echo.send(message).await }
   /// });
+  /// # Ok(())
+  /// # }
   /// ```
   pub fn on_message<Fut: Future<Output = ()> + Send + 'static>(
     &self,
@@ -424,6 +436,14 @@ impl WebSocketRoute {
 #[derive(Clone)]
 pub struct WebSocketRouteServer {
   inner: Arc<WsRouteState>,
+}
+
+impl std::fmt::Debug for WebSocketRouteServer {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("WebSocketRouteServer")
+      .field("url", &self.inner.url)
+      .finish_non_exhaustive()
+  }
 }
 
 impl WebSocketRouteServer {

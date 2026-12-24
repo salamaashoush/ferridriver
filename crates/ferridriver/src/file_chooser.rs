@@ -9,13 +9,17 @@
 //!
 //! Usage:
 //!
-//! ```ignore
+//! ```no_run
+//! # use ferridriver::prelude::*;
+//! # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
 //! page.on_async(event::FileChooser, |chooser| async move {
-//!     let _ = chooser.set_files(InputFiles::Paths(vec!["/tmp/a.txt".into()]), None).await;
+//!     let _ = chooser.set_files("/tmp/a.txt").await;
 //! });
 //!
 //! let chooser = page.wait_for_event(event::FileChooser).await?;
-//! chooser.set_files(InputFiles::Paths(vec!["/tmp/a.txt".into()]), None).await?;
+//! chooser.set_files("/tmp/a.txt").await?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! Lifecycle rules (Playwright-faithful):

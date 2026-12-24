@@ -46,8 +46,12 @@ impl Page {
   /// Call `listener` with what each `event` brings. Returns an id for
   /// [`Self::off`].
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// page.on(event::Response, |response| println!("{} {}", response.status(), response.url()));
+  /// # Ok(())
+  /// # }
   /// ```
   pub fn on<K: EventKey<PageEvent>>(
     &self,
@@ -60,10 +64,14 @@ impl Page {
 
   /// [`Self::on`] with an async `listener`, each call a task of its own.
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// page.on_async(event::Dialog, |dialog| async move {
   ///   let _ = dialog.accept().await;
   /// });
+  /// # Ok(())
+  /// # }
   /// ```
   pub fn on_async<K: EventKey<PageEvent>, Fut: std::future::Future<Output = ()> + Send + 'static>(
     &self,
@@ -388,10 +396,14 @@ impl Page {
   /// otherwise. Listens from this call, so what the caller triggers before
   /// awaiting is not missed.
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// let download = page.wait_for_event(event::Download).timeout(5_000);
   /// page.click("#export").await?;
   /// download.await?.save_as("report.csv").await?;
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// A dialog that opens is the wait's: it stays open until accepted or

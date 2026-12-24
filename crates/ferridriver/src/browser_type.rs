@@ -7,11 +7,15 @@
 //! carries its own `name()` / `executable_path()` plus the shared
 //! plumbing for launch and connect.
 //!
-//! ```ignore
+//! ```no_run
+//! # use ferridriver::prelude::*;
+//! # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
 //! use ferridriver::{chromium, firefox, webkit};
 //!
 //! let browser = chromium().launch().await?;
 //! let firefox_browser = firefox().launch().await?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! The Chromium factory accepts an optional
@@ -198,8 +202,12 @@ impl BrowserType {
 
   /// Playwright: `browserType.launch(options?) -> Browser`.
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// let browser = chromium().launch().headless(false).slow_mo(50).await?;
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// # Errors

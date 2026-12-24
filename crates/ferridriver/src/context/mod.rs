@@ -528,9 +528,13 @@ impl BrowserContext {
   ///
   /// Playwright: `browserContext.newPage({ background?: boolean })`.
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// let page = context.new_page().await?;
   /// let beside = context.new_page().background(true).await?;
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// # Errors

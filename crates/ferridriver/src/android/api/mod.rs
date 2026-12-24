@@ -72,7 +72,7 @@ pub(super) const WEB_VIEW_POLL: std::time::Duration = std::time::Duration::from_
 
 /// What a device tells its listeners. Playwright: the `webview` and
 /// `close` events of `AndroidDevice`.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub enum AndroidDeviceEvent {
   /// A web view appeared on the device.
   WebView(AndroidWebView),
@@ -93,7 +93,7 @@ pub struct AndroidWebViewSelector {
 type Registry = Arc<std::sync::Mutex<Vec<AndroidDevice>>>;
 
 /// Playwright: `Android`, reached there as `playwright._android`.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Android {
   /// The devices handed out and not yet closed. A device listed again is
   /// the same object, as in Playwright's `Android._devices`.

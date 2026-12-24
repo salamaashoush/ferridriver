@@ -13,12 +13,16 @@ impl Page {
   /// predicate) with `handler`, which must not block: [`Self::route_async`]
   /// is for one that waits.
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// page.route("**/api/user", |route| {
   ///   let _ = route.fulfill_json(&serde_json::json!({ "name": "Ada" }));
   /// })
   /// .times(1)
   /// .await?;
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// # Errors
@@ -229,7 +233,9 @@ impl Page {
   /// to a URL `matcher` takes goes to `handler`, which answers for the server
   /// or connects to it. The page waits for the handler before the socket opens.
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// page
   ///   .route_web_socket("**/chat", |socket| async move {
   ///     let answers = socket.clone();
@@ -239,6 +245,8 @@ impl Page {
   ///     });
   ///   })
   ///   .await?;
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// # Errors
@@ -459,11 +467,15 @@ impl Page {
   /// gets a promise of what it answers, until the returned
   /// [`crate::disposable::Disposable`] is disposed of.
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// page
   ///   .expose_function("add", |(a, b): (f64, f64)| async move { Ok::<_, std::convert::Infallible>(a + b) })
   ///   .await?;
   /// // in the page: await window.add(20, 22)
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// # Errors
@@ -502,7 +514,9 @@ impl Page {
   /// [`Self::expose_function`] with a callback that is also told where the
   /// call came from.
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// page
   ///   .expose_binding("save", |source, (name,): (String,)| async move {
   ///     let from = source.live_frame().map(|frame| frame.url());
@@ -510,6 +524,8 @@ impl Page {
   ///   })
   ///   .await?;
   /// // in the page: await window.save("Ada")
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// # Errors
@@ -598,8 +614,12 @@ impl Page {
   /// Mirrors Playwright's `page.addInitScript(script, arg)` from
   /// `/tmp/playwright/packages/playwright-core/src/client/page.ts:520`.
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// page.add_init_script("window.beta = true").await?;
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// Accepts the full Playwright argument shape: a JS function body

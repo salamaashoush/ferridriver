@@ -10,13 +10,17 @@
 //!
 //! Usage:
 //!
-//! ```ignore
+//! ```no_run
+//! # use ferridriver::prelude::*;
+//! # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
 //! page.on_async(event::Download, |download| async move {
 //!     let _ = download.save_as("/tmp/saved.bin").await;
 //! });
 //!
 //! let download = page.wait_for_event(event::Download).await?;
 //! download.save_as("/tmp/x.bin").await?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! Lifecycle rules (Playwright-faithful):

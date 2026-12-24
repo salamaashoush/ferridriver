@@ -13,7 +13,9 @@ impl BrowserContext {
   /// [`Self::expose_function`] with a callback that is also told where the
   /// call came from.
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// context
   ///   .expose_binding("save", |source, (name,): (String,)| async move {
   ///     let from = source.live_frame().map(|frame| frame.url());
@@ -21,6 +23,8 @@ impl BrowserContext {
   ///   })
   ///   .await?;
   /// // in the page: await window.save("Ada")
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// # Errors
@@ -95,11 +99,15 @@ impl BrowserContext {
   /// `window[name]` with the arguments `function` takes, as a tuple, and
   /// gets a promise of what it answers.
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// context
   ///   .expose_function("add", |(a, b): (f64, f64)| async move { Ok::<_, std::convert::Infallible>(a + b) })
   ///   .await?;
   /// // in the page: await window.add(20, 22)
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// # Errors

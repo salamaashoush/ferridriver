@@ -1,13 +1,17 @@
 //! The events of a page, a context, a browser, a worker and a `WebSocket`,
 //! each by a name that knows what it brings:
 //!
-//! ```ignore
+//! ```no_run
+//! # use ferridriver::prelude::*;
+//! # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
 //! use ferridriver::event;
 //!
 //! page.on(event::Console, |message| println!("{}", message.text()));
 //! context.on(event::Page, |page| println!("opened {}", page.url()));
 //! let download = page.wait_for_event(event::Download).await?;
 //! let (popup, ()) = page.expect_event(event::Popup, || page.click("#open")).await?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! Where a name is only known at run time, its text does as well, and

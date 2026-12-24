@@ -2,10 +2,14 @@
 //! [`Action`] that runs when awaited, so the default path needs no option
 //! arguments and options chain as setters:
 //!
-//! ```ignore
+//! ```no_run
+//! # use ferridriver::prelude::*;
+//! # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame, url: &str) -> Result<()> {
 //! page.goto("https://example.com").await?;
 //! page.goto(url).wait_until(LoadState::NetworkIdle).timeout(10_000).await?;
 //! locator.click().button(MouseButton::Right).position((10.0, 20.0)).await?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! Bindings that already hold a parsed option bag lower it wholesale via
@@ -76,6 +80,14 @@ impl<O, T> Action<'_, O, T> {
   pub fn maybe_signal(mut self, signal: Option<crate::abort::AbortSignal>) -> Self {
     self.signal = signal.or(self.signal);
     self
+  }
+}
+
+impl<O: std::fmt::Debug, T> std::fmt::Debug for Action<'_, O, T> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Action")
+      .field("options", &self.opts)
+      .finish_non_exhaustive()
   }
 }
 

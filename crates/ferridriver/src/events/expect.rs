@@ -11,11 +11,15 @@ use crate::error::Result;
 /// the two. Awaited, it runs the action and answers with what the event
 /// brought and what the action did; it has listened since it was made.
 ///
-/// ```ignore
+/// ```no_run
+/// # use ferridriver::prelude::*;
+/// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
 /// let (download, ()) = page
 ///   .expect_event(event::Download, || page.click("#export"))
 ///   .timeout(5_000)
 ///   .await?;
+/// # Ok(())
+/// # }
 /// ```
 ///
 /// It fails with the action's error if that fails, and with the wait's when
@@ -24,6 +28,14 @@ use crate::error::Result;
 pub struct ExpectEvent<'a, E, T, R> {
   wait: EventWait<E, T>,
   action: Box<dyn FnOnce() -> ActionFuture<'a, R> + Send + 'a>,
+}
+
+impl<E, T, R> std::fmt::Debug for ExpectEvent<'_, E, T, R> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("ExpectEvent")
+      .field("wait", &self.wait)
+      .finish_non_exhaustive()
+  }
 }
 
 impl<'a, E: EmitterEvent, T: Send + 'static, R: Send + 'a> ExpectEvent<'a, E, T, R> {
@@ -74,8 +86,12 @@ macro_rules! expect_events {
       /// Listen for `event`, run `action`, and answer with what the event
       /// brought and what the action did.
       ///
-      /// ```ignore
-      /// let (event, done) = target.expect_event(event::Console, || page.click("button")).timeout(5_000).await?;
+      /// ```no_run
+      /// # use ferridriver::prelude::*;
+      /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
+      /// let (event, done) = page.expect_event(event::Console, || page.click("button")).timeout(5_000).await?;
+      /// # Ok(())
+      /// # }
       /// ```
       pub fn expect_event<'a, K, F, Fut, R>(
         &self,

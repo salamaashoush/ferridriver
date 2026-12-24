@@ -133,8 +133,12 @@ impl WebSocket {
   /// Call `listener` with what each `event` brings. Returns an id for
   /// [`Self::off`].
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame, socket: WebSocket) -> Result<()> {
   /// socket.on(event::FrameReceived, |payload| println!("{payload:?}"));
+  /// # Ok(())
+  /// # }
   /// ```
   pub fn on<K: EventKey<WebSocketEvent>>(
     &self,

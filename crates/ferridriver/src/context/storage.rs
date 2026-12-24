@@ -457,9 +457,13 @@ impl BrowserContext {
   /// })`. Without a filter every cookie goes; with one, those matching
   /// all of it. Filters chain as setters, each a string or regex:
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// context.clear_cookies().await?;
   /// context.clear_cookies().name("session").domain("example.com").await?;
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// # Errors

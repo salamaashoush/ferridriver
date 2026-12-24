@@ -205,7 +205,7 @@ impl CredentialStore {
 }
 
 /// `browserContext.credentials`.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Credentials {
   context: crate::context::BrowserContext,
 }

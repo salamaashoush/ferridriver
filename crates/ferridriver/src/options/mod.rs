@@ -442,7 +442,7 @@ pub struct WaitForUrlOptions {
 
 /// Playwright: `frame.waitForNavigation(options?: { timeout?, url?,
 /// waitUntil? })`.
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct WaitForNavigationOptions {
   pub timeout: Option<u64>,
   /// Only a navigation to a URL this matches ends the wait.

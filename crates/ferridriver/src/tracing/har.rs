@@ -29,7 +29,7 @@ pub enum HarMode {
 }
 
 /// Options bag for [`crate::tracing::Tracing::start_har`].
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct StartHarOptions {
   pub content: Option<HarContentPolicy>,
   pub mode: Option<HarMode>,

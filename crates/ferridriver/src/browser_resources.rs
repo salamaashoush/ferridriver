@@ -19,6 +19,12 @@ pub struct BrowserResources {
   cleanup: tokio::sync::Mutex<()>,
 }
 
+impl std::fmt::Debug for BrowserResources {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("BrowserResources").finish_non_exhaustive()
+  }
+}
+
 #[derive(Default)]
 struct Registry {
   closing: bool,

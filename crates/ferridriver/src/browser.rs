@@ -7,11 +7,15 @@
 //! `chromium.launch()` / `firefox.launch()` / `webkit.launch()` entry
 //! points.
 //!
-//! ```ignore
+//! ```no_run
+//! # use ferridriver::prelude::*;
+//! # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
 //! use ferridriver::chromium;
 //!
 //! let browser = chromium().launch().await?;
 //! let page = browser.new_page_with_url("https://example.com").await?;
+//! # Ok(())
+//! # }
 //! ```
 
 use crate::context::BrowserContext;
@@ -184,6 +188,15 @@ crate::events::expect_events!(Browser, BrowserEvent {
   /// [`Self::expect_event`] for the context `action` makes.
   expect_context: Context => BrowserContext;
 });
+
+impl std::fmt::Debug for Browser {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Browser")
+      .field("version", &self.version())
+      .field("connected", &self.is_connected())
+      .finish_non_exhaustive()
+  }
+}
 
 impl Browser {
   fn from_inner(inner: BrowserInner) -> Self {
@@ -888,8 +901,12 @@ impl Browser {
   /// Call `listener` with what each `event` of the browser brings. Returns
   /// an id for [`Self::off`].
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// browser.on(event::Disconnected, |_| println!("the browser went away"));
+  /// # Ok(())
+  /// # }
   /// ```
   pub fn on<K: crate::event::EventKey<crate::events::BrowserEvent>>(
     &self,
@@ -1274,8 +1291,12 @@ impl Browser {
 
   /// Start recording a Chromium `DevTools` performance trace.
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// browser.start_tracing().page(page.clone()).path("trace.json").await?;
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// Mirrors Playwright's `browser.startTracing(page?, { path?, screenshots?, categories? })`

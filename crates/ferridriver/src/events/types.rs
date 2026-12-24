@@ -466,7 +466,7 @@ pub type ContextEventEmitter = Emitter<ContextEvent>;
 // ── Browser-level event system ─────────────────────────────────────────
 
 /// Events emitted by a `Browser`: Playwright's `BrowserEventMap`.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub enum BrowserEvent {
   /// A new browser context was created on this browser. Carries the
   /// live [`crate::context::BrowserContext`]. Mirrors

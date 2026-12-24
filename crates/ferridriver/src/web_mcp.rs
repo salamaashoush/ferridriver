@@ -72,7 +72,7 @@ pub struct WebMcpTool {
   pub frame: WebMcpFrame,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct WebMcp {
   frame: Frame,
 }

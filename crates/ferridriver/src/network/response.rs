@@ -264,8 +264,13 @@ impl Response {
   /// Playwright: `response.json()`: the body read as `T`, or as a
   /// `serde_json::Value` when its shape is not known.
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # #[derive(serde::Deserialize)] struct User { name: String }
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame, response: Response) -> Result<()> {
   /// let user: User = response.json().await?;
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// # Errors

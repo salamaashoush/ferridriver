@@ -14,10 +14,14 @@
 //!
 //! Usage:
 //!
-//! ```ignore
+//! ```no_run
+//! # use ferridriver::prelude::*;
+//! # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
 //! page.on(event::PageError, |error| {
 //!     eprintln!("[{}] {}\n{}", error.error().name, error.error().message, error.error().stack);
 //! });
+//! # Ok(())
+//! # }
 //! ```
 
 use std::sync::Arc;

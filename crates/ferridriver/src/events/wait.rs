@@ -14,13 +14,17 @@ type Ready = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 /// between then and the `await` is not missed. A dialog that opens is the
 /// wait's to answer.
 ///
-/// ```ignore
+/// ```no_run
+/// # use ferridriver::prelude::*;
+/// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
 /// let response = page
 ///   .wait_for_event(event::Response)
 ///   .matching(|response| response.status() == 200)
 ///   .timeout(5_000);
 /// page.click("#save").await?;
 /// println!("{}", response.await?.url());
+/// # Ok(())
+/// # }
 /// ```
 #[must_use = "a wait does nothing until awaited"]
 pub struct EventWait<E, T> {
@@ -32,6 +36,15 @@ pub struct EventWait<E, T> {
   timeout_ms: u64,
   ready: Option<Ready>,
   settled: Option<Result<T>>,
+}
+
+impl<E, T> std::fmt::Debug for EventWait<E, T> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("EventWait")
+      .field("event", &self.name)
+      .field("timeout_ms", &self.timeout_ms)
+      .finish_non_exhaustive()
+  }
 }
 
 impl<E: EmitterEvent, T: Send + 'static> EventWait<E, T> {

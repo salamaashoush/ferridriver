@@ -3,10 +3,14 @@
 //! used anywhere a locator can — chaining a setter refines the options
 //! before the selector materializes:
 //!
-//! ```ignore
+//! ```no_run
+//! # use ferridriver::prelude::*;
+//! # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
 //! page.get_by_role("button").name("Save").click().await?;
-//! expect(&page.get_by_text("Welcome").exact(true)).to_be_visible().await?;
+//! page.get_by_text("Welcome").exact(true).wait_for().await?;
 //! let submit: Locator = page.get_by_role("button").name("Submit").into_locator();
+//! # Ok(())
+//! # }
 //! ```
 
 use std::sync::OnceLock;
@@ -21,6 +25,14 @@ pub struct LocatorBuilder<O> {
   opts: O,
   build: Box<dyn Fn(&O) -> Locator + Send + Sync>,
   cell: OnceLock<Locator>,
+}
+
+impl<O: std::fmt::Debug> std::fmt::Debug for LocatorBuilder<O> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("LocatorBuilder")
+      .field("options", &self.opts)
+      .finish_non_exhaustive()
+  }
 }
 
 impl<O: Default> LocatorBuilder<O> {

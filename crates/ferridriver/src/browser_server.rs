@@ -78,6 +78,14 @@ pub struct BrowserServer {
   proxy_answers: Option<tokio::task::JoinHandle<()>>,
 }
 
+impl std::fmt::Debug for BrowserServer {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("BrowserServer")
+      .field("local_addr", &self.local_addr)
+      .finish_non_exhaustive()
+  }
+}
+
 impl BrowserServer {
   /// Playwright: `browserServer.wsEndpoint()`. The URL a client dials,
   /// token included when the server has one.

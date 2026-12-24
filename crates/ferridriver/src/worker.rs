@@ -17,7 +17,7 @@ use crate::js_handle::{EvaluateResult, HandleRemote, JSHandle};
 use crate::protocol::{HandleId, SerializedArgument, SerializedValue};
 
 /// Events a [`Worker`] emits. Playwright's `WorkerEventMap`.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub enum WorkerEvent {
   /// The worker terminated, or its page closed or navigated away.
   Close(Worker),
@@ -144,8 +144,12 @@ impl Worker {
   /// Call `listener` with what each `event` brings. Returns an id for
   /// [`Self::off`].
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame, worker: Worker) -> Result<()> {
   /// worker.on(event::Console, |message| println!("{}", message.text()));
+  /// # Ok(())
+  /// # }
   /// ```
   pub fn on<K: EventKey<WorkerEvent>>(
     &self,
@@ -183,8 +187,12 @@ impl Worker {
   /// Listens from this call, so what the caller triggers before awaiting is
   /// not missed.
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame, worker: Worker) -> Result<()> {
   /// let logged = worker.wait_for_event(event::Console).timeout(5_000);
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// Fails for an event a worker does not have, at the timeout, and when the

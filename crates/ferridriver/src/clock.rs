@@ -116,9 +116,14 @@ impl Clock {
   /// `AbortSignal.timeout` are faked, auto-advancing from `time`,
   /// default: current system time).
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # use std::time::Duration;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// context.clock().install().time("2024-02-02T10:00:00Z").await?;
   /// context.clock().fast_forward(Duration::from_secs(30)).await?;
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// # Errors

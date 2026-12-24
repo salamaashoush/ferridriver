@@ -6,12 +6,9 @@
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
-use ferridriver::ElementState;
 use ferridriver::JSHandle;
-use ferridriver::backend::CookieData;
-use ferridriver::options::{ActionScroll, HttpCredentials, InitScriptSource};
+use ferridriver::options::ActionScroll;
 use ferridriver::prelude::*;
-use ferridriver::web_socket_route::WsMessage;
 
 const ORIGIN: &str = "http://rust-api.test";
 
@@ -325,6 +322,8 @@ async fn options(browser: &Browser) -> anyhow::Result<()> {
   context
     .set_http_credentials(HttpCredentials::new("ada", "secret"))
     .await?;
+  let shown = format!("{browser:?} {context:?} {page:?} {:?}", context.http_client());
+  ensure!(shown.contains("options.test") && !shown.contains("secret"), "{shown}");
   context.clear_http_credentials().await?;
   context.close().await?;
   Ok(())

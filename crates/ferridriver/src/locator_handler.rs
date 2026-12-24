@@ -31,13 +31,17 @@ impl crate::page::Page {
   /// for one, is visible as something on the page is about to be acted on.
   /// The action goes on once the overlay is hidden.
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// page
   ///   .add_locator_handler(&page.get_by_text("Subscribe?"), |overlay| async move {
   ///     overlay.get_by_role("button").name("No thanks").click().await
   ///   })
   ///   .times(1)
   ///   .await?;
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// # Errors

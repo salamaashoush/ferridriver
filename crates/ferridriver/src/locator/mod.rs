@@ -5,8 +5,12 @@
 //! when an action method (click, fill, etc.) is called.
 //!
 //! Locators can be chained to narrow scope:
-//! ```ignore
-//! page.locator("css=.form").get_by_role("textbox", &Default::default()).fill("hello").await?;
+//! ```no_run
+//! # use ferridriver::prelude::*;
+//! # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
+//! page.locator("css=.form").get_by_role("textbox").fill("hello").await?;
+//! # Ok(())
+//! # }
 //! ```
 
 use std::fmt::Write as _;
@@ -643,9 +647,13 @@ impl Locator {
   /// visible? }): Locator`. The options chain as setters on the returned
   /// builder, which derefs to the filtered [`Locator`]:
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// page.get_by_role("listitem").filter().has_text("Ship it").click().await?;
-  /// rows.filter().has(page.get_by_role("button").name("Delete")).first();
+  /// page.get_by_role("listitem").filter().has(page.get_by_role("button").name("Delete")).first();
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// See [`Self::filter_with`] for the selector encoding.

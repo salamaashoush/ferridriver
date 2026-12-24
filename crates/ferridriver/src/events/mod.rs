@@ -316,6 +316,14 @@ pub struct Emitter<E: EmitterEvent> {
   inner: Arc<dyn Held<E>>,
 }
 
+impl<E: EmitterEvent> std::fmt::Debug for Emitter<E> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Emitter")
+      .field("listening", &self.event_names())
+      .finish_non_exhaustive()
+  }
+}
+
 trait Held<E>: Send + Sync {
   fn get(&self) -> &EmitterInner<E>;
 }
@@ -757,6 +765,12 @@ pub struct EventSubscription<E> {
   rx: mpsc::UnboundedReceiver<StampedEvent<E>>,
   id: u64,
   shared: std::sync::Weak<EmitterShared<E>>,
+}
+
+impl<E> std::fmt::Debug for EventSubscription<E> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("EventSubscription").finish_non_exhaustive()
+  }
 }
 
 impl<E> Drop for EventSubscription<E> {

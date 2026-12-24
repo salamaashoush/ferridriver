@@ -451,6 +451,12 @@ pub struct Video {
   state: Arc<VideoState>,
 }
 
+impl std::fmt::Debug for Video {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Video").finish_non_exhaustive()
+  }
+}
+
 struct VideoState {
   /// Receiver half of the watch channel. `None` while recording is in
   /// progress; `Some(Ok(path))` once the encoder finishes successfully;

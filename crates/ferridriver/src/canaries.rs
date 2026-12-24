@@ -220,6 +220,15 @@ pub struct CanaryOverlay {
   applied: AtomicU64,
 }
 
+impl std::fmt::Debug for CanaryOverlay {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("CanaryOverlay")
+      .field("prompt_canaries", &self.prompt_canaries.len())
+      .field("dom_drift_canaries", &self.dom_drift_canaries.len())
+      .finish_non_exhaustive()
+  }
+}
+
 impl CanaryOverlay {
   /// Create an empty canary overlay.
   #[must_use]

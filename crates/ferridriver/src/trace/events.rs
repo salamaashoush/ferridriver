@@ -105,17 +105,29 @@ impl std::fmt::Display for StackFrame {
 
 /// Options bag for `tracing.startChunk`.
 ///
+impl std::fmt::Debug for TracingStartOptions {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("TracingStartOptions")
+      .field("name", &self.name)
+      .field("title", &self.title)
+      .field("screenshots", &self.screenshots)
+      .field("snapshots", &self.snapshots)
+      .field("sources", &self.sources)
+      .finish_non_exhaustive()
+  }
+}
+
 /// Playwright: `startChunk({ name?, title? })`. `name` renames the
 /// recording's stream — a runner gives each test its own name so a live
 /// viewer can address it; `title` is what the viewer labels the chunk.
-#[derive(Default, Clone)]
+#[derive(Debug, Default, Clone)]
 pub struct TracingChunkOptions {
   pub name: Option<String>,
   pub title: Option<String>,
 }
 
 /// Options bag for `tracing.stop` / `tracing.stopChunk`.
-#[derive(Default, Clone)]
+#[derive(Debug, Default, Clone)]
 pub struct TracingStopOptions {
   /// Where to write the `trace.zip`. Without a path the recording is
   /// discarded (Playwright semantics).

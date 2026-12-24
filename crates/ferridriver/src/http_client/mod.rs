@@ -10,14 +10,20 @@
 //! Each buffered call returns an [`HttpResponse`] with `status()`,
 //! `text()`, `json()`, `headers()`, `ok()`, and `body()`.
 //!
-//! ```ignore
-//! let ctx = HttpClient::new(HttpClientOptions {
+//! ```no_run
+//! # use ferridriver::prelude::*;
+//! # use ferridriver::http_client::HttpClientOptions;
+//! # #[derive(serde::Deserialize)] struct User { name: String }
+//! # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
+//! let api = HttpClient::new(HttpClientOptions {
 //!     base_url: Some("https://api.example.com".into()),
 //!     ..Default::default()
 //! });
-//! let resp = ctx.get("/users", None).await?;
-//! assert!(resp.ok());
-//! let users: Vec<User> = resp.json()?;
+//! let response = api.get("/users").param("page", "2").await?;
+//! assert!(response.ok());
+//! let users: Vec<User> = response.json()?;
+//! # Ok(())
+//! # }
 //! ```
 
 use std::sync::Arc;
@@ -390,6 +396,14 @@ pub struct HttpClient {
   mode: ClientMode,
   default_timeout: Duration,
   tracing: HttpClientTracing,
+}
+
+impl std::fmt::Debug for HttpClient {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("HttpClient")
+      .field("timeout", &self.default_timeout)
+      .finish_non_exhaustive()
+  }
 }
 
 /// Playwright's `rewriteCookies` (`server/network.ts`): a cookie given

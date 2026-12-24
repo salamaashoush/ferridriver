@@ -132,7 +132,7 @@ impl AndroidWebView {
 }
 
 /// Playwright: `AndroidInput`, reached as `androidDevice.input`.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct AndroidInput {
   pub(super) device: AndroidDevice,
 }
@@ -223,6 +223,12 @@ pub struct AndroidSocket {
   pub(super) writer: tokio::sync::Mutex<Option<tokio::net::tcp::OwnedWriteHalf>>,
   pub(super) data: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
   pub(super) reader: tokio::task::AbortHandle,
+}
+
+impl std::fmt::Debug for AndroidSocket {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("AndroidSocket").finish_non_exhaustive()
+  }
 }
 
 impl AndroidSocket {

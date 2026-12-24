@@ -8,10 +8,14 @@
 //!
 //! Usage:
 //!
-//! ```ignore
+//! ```no_run
+//! # use ferridriver::prelude::*;
+//! # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
 //! page.on_async(event::Dialog, |dialog| async move {
 //!     let _ = dialog.accept().await;
 //! });
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! Lifecycle rules (Playwright-faithful):

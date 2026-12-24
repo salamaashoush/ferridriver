@@ -8,7 +8,9 @@
 //! the `Route` without calling any method, the request is continued
 //! with no modifications (fail-open).
 //!
-//! ```ignore
+//! ```no_run
+//! # use ferridriver::prelude::*;
+//! # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame, route: Route) -> Result<()> {
 //! page.route("**/api/*", |route| {
 //!     if route.request().url.contains("block-me") {
 //!         route.abort_with(AbortReason::BlockedByClient);
@@ -16,6 +18,8 @@
 //!         route.fulfill(FulfillResponse::text("mocked").with_header("x-from", "route"));
 //!     }
 //! }).await?;
+//! # Ok(())
+//! # }
 //! ```
 
 use rustc_hash::FxHashMap;
@@ -500,6 +504,14 @@ pub struct Route {
   fail_closed: bool,
 }
 
+impl std::fmt::Debug for Route {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Route")
+      .field("request", &self.request)
+      .finish_non_exhaustive()
+  }
+}
+
 impl Route {
   /// Create a new Route with its response channel (fail-open on drop).
   #[must_use]
@@ -548,7 +560,9 @@ impl Route {
   /// intercepted request, with the options set layered over it, through the
   /// registering context's request client, under its network policy.
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame, route: Route) -> Result<()> {
   /// page
   ///   .route_async("**/api/user", |route| async move {
   ///     let Ok(answer) = route.fetch().timeout(5_000).await else { return route.abort() };
@@ -556,6 +570,8 @@ impl Route {
   ///     route.fulfill(answer.with_header("x-seen", "yes"));
   ///   })
   ///   .await?;
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// # Errors
@@ -649,8 +665,12 @@ impl Route {
 
   /// Playwright: `route.continue(options)`. Send the request on, changed.
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame, route: Route) -> Result<()> {
   /// route.continue_with(ContinueOverrides::default().with_method("POST").with_post_data("{}"));
+  /// # Ok(())
+  /// # }
   /// ```
   pub fn continue_with(self, overrides: ContinueOverrides) {
     self.answer(RouteAction::Continue(overrides));
@@ -800,6 +820,15 @@ pub struct RegisteredRoute {
   pub client: Option<crate::http_client::HttpClient>,
   /// Optional context-level network guard enforced on `route.fetch()`.
   pub net_guard: Option<crate::http_client::NetGuard>,
+}
+
+impl std::fmt::Debug for RegisteredRoute {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("RegisteredRoute")
+      .field("matcher", &self.matcher)
+      .field("scope", &self.scope)
+      .finish_non_exhaustive()
+  }
 }
 
 /// Stable identity of a route handler closure. `route`'s caller keeps

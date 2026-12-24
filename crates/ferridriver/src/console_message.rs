@@ -11,11 +11,14 @@
 //!
 //! Usage:
 //!
-//! ```ignore
+//! ```no_run
+//! # use ferridriver::prelude::*;
+//! # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
 //! page.on(event::Console, |message| {
 //!     println!("[{}] {}", message.type_str(), message.text());
-//!     for arg in message.args() { /* inspect */ }
 //! });
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! Lifecycle rules (Playwright-faithful):

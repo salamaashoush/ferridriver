@@ -446,8 +446,13 @@ impl Page {
   ///
   /// Playwright: `page.waitForLoadState(state?, options?: { timeout? })`.
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # use serde_json::json;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// page.wait_for_load_state().state(LoadState::NetworkIdle).timeout(5_000).await?;
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// # Errors
@@ -480,8 +485,13 @@ impl Page {
 
   /// Playwright: `page.dispatchEvent(selector, type, eventInit?, options?)`.
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # use serde_json::json;
+  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// page.dispatch_event("#menu", "keydown").event_init(json!({ "key": "Escape" })).await?;
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// # Errors

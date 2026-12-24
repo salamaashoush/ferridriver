@@ -75,6 +75,12 @@ impl std::fmt::Debug for Page {
 #[derive(Clone, Default)]
 pub struct WeakPage(std::sync::Weak<PageShared>);
 
+impl std::fmt::Debug for WeakPage {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("WeakPage").field("page", &self.upgrade()).finish()
+  }
+}
+
 impl WeakPage {
   /// The page, unless every handle to it is gone.
   #[must_use]

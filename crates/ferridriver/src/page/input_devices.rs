@@ -6,6 +6,7 @@ use crate::error::Result;
 // ── Keyboard ──────────────────────────────────────────────────────────────
 
 /// Keyboard interface for a page. Mirrors Playwright's `page.keyboard`.
+#[derive(Debug, Clone)]
 pub struct Keyboard<'a> {
   pub(super) page: &'a Page,
 }
@@ -160,6 +161,7 @@ impl<'a> Keyboard<'a> {
 // ── Mouse ─────────────────────────────────────────────────────────────────
 
 /// Mouse interface for a page. Mirrors Playwright's `page.mouse`.
+#[derive(Debug, Clone)]
 pub struct Mouse<'a> {
   pub(super) page: &'a Page,
 }
@@ -445,6 +447,7 @@ pub struct MouseUpOptions {
 // ── Touchscreen ───────────────────────────────────────────────────────────
 
 /// Touchscreen interface for a page. Mirrors Playwright's `page.touchscreen`.
+#[derive(Debug, Clone)]
 pub struct Touchscreen<'a> {
   pub(super) page: &'a Page,
 }
