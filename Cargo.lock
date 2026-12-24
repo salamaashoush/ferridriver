@@ -522,7 +522,6 @@ dependencies = [
  "ferridriver-bdd",
  "ferridriver-test",
  "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -1487,12 +1486,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "abd57806937c9cc163efc8ea3910e00a62e2aeb0b8119f1793a978088f8f6b04"
 
 [[package]]
-name = "diff"
-version = "0.1.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56254986775e3233ffa9c4d7d3faaf6d36a2c09d30b20687e9f88bc8bafc16c8"
-
-[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1747,7 +1740,6 @@ dependencies = [
  "image",
  "libc",
  "memchr",
- "pin-project-lite",
  "regex",
  "reqwest",
  "rustc-hash",
@@ -1762,7 +1754,6 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tracing",
- "tracing-subscriber",
  "url",
  "webp",
  "windows-sys 0.61.2",
@@ -1830,8 +1821,6 @@ name = "ferridriver-bdd"
 version = "0.9.0"
 dependencies = [
  "anyhow",
- "async-trait",
- "console",
  "criterion",
  "cucumber-expressions",
  "dashmap",
@@ -1840,7 +1829,6 @@ dependencies = [
  "ferridriver-expect",
  "ferridriver-script",
  "ferridriver-test",
- "futures",
  "gherkin",
  "glob",
  "inventory",
@@ -1885,7 +1873,6 @@ name = "ferridriver-cli"
 version = "0.9.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "axum",
  "base64 0.23.1",
  "clap",
@@ -1909,7 +1896,6 @@ dependencies = [
  "flate2",
  "futures",
  "json-strip-comments",
- "libc",
  "mimalloc",
  "percent-encoding",
  "regex",
@@ -1918,7 +1904,6 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "sha1 0.11.0",
  "sha2",
  "tar",
  "tempfile",
@@ -2004,7 +1989,6 @@ dependencies = [
  "ferridriver-audits",
  "ferridriver-config",
  "ferrijs-expect",
- "pretty_assertions",
  "regex",
  "serde",
  "serde_json",
@@ -2138,7 +2122,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "shellexpand",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -2219,8 +2202,6 @@ dependencies = [
  "ferridriver-test",
  "ferrijs",
  "ferrijs-bundle",
- "ferrijs-fetch",
- "ferrijs-permissions",
  "ferrijs-serde",
  "ferrijs-std",
  "ferrijs-testjs",
@@ -2233,7 +2214,6 @@ dependencies = [
  "rquickjs",
  "rustc-hash",
  "rustix",
- "schemars 1.2.3",
  "serde",
  "serde_json",
  "sha2",
@@ -2241,7 +2221,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "url",
  "which",
 ]
@@ -2337,13 +2316,10 @@ dependencies = [
  "anyhow",
  "dashmap",
  "ferridriver",
- "ferridriver-expect",
  "ferridriver-script",
  "ferridriver-test",
  "glob",
- "rustc-hash",
  "serde_json",
- "tempfile",
  "tokio",
  "tracing",
 ]
@@ -2406,7 +2382,6 @@ dependencies = [
  "ferridriver-trace",
  "mime_guess",
  "rustc-hash",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -5815,16 +5790,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pretty_assertions"
-version = "1.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ae130e2f271fbc2ac3a40fb1d07180839cdbbe443c7a27e1e3c13c5cac0116d"
-dependencies = [
- "diff",
- "yansi",
-]
-
-[[package]]
 name = "proc-macro-crate"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6424,7 +6389,6 @@ dependencies = [
  "ferridriver-test",
  "regex",
  "serde",
- "serde_json",
  "tokio",
 ]
 
@@ -8452,12 +8416,6 @@ name = "xxhash-rust"
 version = "0.8.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
-
-[[package]]
-name = "yansi"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 
 [[package]]
 name = "yasna"

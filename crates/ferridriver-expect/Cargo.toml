@@ -28,5 +28,4 @@ tokio = { workspace = true }
 similar = "3"
 
 [dev-dependencies]
-pretty_assertions = "1"
 tokio = { workspace = true, features = ["test-util"] }

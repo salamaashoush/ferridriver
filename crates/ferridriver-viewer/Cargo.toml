@@ -24,7 +24,6 @@ ferridriver-trace = { workspace = true }
 ferridriver = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 bytes = "1"
-serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, optional = true }
 tracing = { workspace = true }

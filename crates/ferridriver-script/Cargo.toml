@@ -35,9 +35,7 @@ ferridriver-expect = { workspace = true }
 ferridriver-test = { workspace = true }
 ferrijs = { workspace = true, features = ["schema"] }
 ferrijs-std = { workspace = true }
-ferrijs-fetch = { workspace = true }
 ferrijs-bundle = { workspace = true }
-ferrijs-permissions = { workspace = true }
 ferrijs-testjs = { workspace = true }
 ferrimock = { workspace = true, features = ["scripting"] }
 ferridriver-session = { workspace = true }
@@ -46,10 +44,6 @@ tokio = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-# `ScriptResult` is the wire contract of the MCP `run_script` tool, which
-# publishes it as an `outputSchema`; deriving the schema from the type keeps
-# the two from drifting.
-schemars = { workspace = true }
 async-trait = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
@@ -96,7 +90,6 @@ rustix = { workspace = true, features = ["fs"] }
 # The session tests drive a WebDriver contract server.
 ferridriver = { workspace = true, features = ["webdriver"] }
 tempfile = "3"
-tracing-subscriber = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 # Convert round-trip test drives rquickjs directly; it is a runtime dep
 # but integration tests are separate crates and cannot name a lib-only

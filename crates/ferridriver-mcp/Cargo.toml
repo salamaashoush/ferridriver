@@ -46,7 +46,6 @@ aws-lc-rs = { workspace = true }
 tracing = { workspace = true }
 dashmap = { workspace = true }
 arc-swap = { workspace = true }
-shellexpand = { workspace = true }
 dirs = { workspace = true }
 
 [dev-dependencies]

@@ -23,7 +23,6 @@ workspace = true
 profiling = ["ferridriver-test/profiling"]
 
 [dependencies]
-async-trait = { workspace = true }
 ferridriver-mcp = { workspace = true }
 ferridriver-script = { workspace = true }
 ferridriver-config = { workspace = true, features = ["yaml"] }
@@ -56,7 +55,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 rustc-hash = "2"
 base64 = { workspace = true }
-libc = { workspace = true }
 regex = { workspace = true }
 percent-encoding = "2"
 tracing = { workspace = true }
@@ -84,9 +82,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }
-sha1 = "0.11"
 base64 = { workspace = true }
 tokio-tungstenite = "0.30"
 futures = { workspace = true }
 tempfile = "3"
-libc = "0.2"

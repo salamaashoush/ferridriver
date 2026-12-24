@@ -38,7 +38,6 @@ mock = ["dep:ferrimock"]
 
 [dependencies]
 tokio = { workspace = true }
-pin-project-lite = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 futures = { workspace = true }
@@ -97,7 +96,6 @@ ferridriver = { path = ".", features = ["all-browsers"] }
 ferridriver-process = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 criterion = { version = "0.8", features = ["html_reports"] }
-tracing-subscriber = { workspace = true }
 
 [[bench]]
 name = "alloc_bench"
