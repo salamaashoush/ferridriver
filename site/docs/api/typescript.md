@@ -57,6 +57,18 @@ Every class mirrors Playwright's async API while keeping selector resolution, au
 - **`Route`, `Request`, `Response`**: `route.fulfill()`, `route.continue()`, `route.fallback()`, `route.abort()`, `route.fetch()`, `route.request()`; `response.status()`, `response.headers()`, `response.text()`, `response.json()`, `response.body()`
 - **Auxiliary classes**: `APIRequestContext`, `APIResponse`, `BrowserServer`, `CdpSession`, `Clock`, `Codegen`, `ConsoleMessage`, `Coverage`, `Credentials`, `Dialog`, `Disposable`, `Download`, `ElementHandle`, `FileChooser`, `HeapSnapshot`, `JsHandle`, `Keyboard`, `Mouse`, `Touchscreen`, `Tracing`, `Video`, `WebError`, `WebMCP`, `WebSocket`, `WebSocketRoute`, `WebStorage`, `Worker`
 
+### Errors
+
+A call that runs out of time rejects with an error whose `name` is `TimeoutError`, one whose page, context or browser closed with `TargetClosedError`, and one ended by its `signal` with `AbortError`, whose `cause` is the signal's reason. The classes are not exported, so compare the name:
+
+```ts
+try {
+  await page.getByRole('button', { name: 'Save' }).click({ timeout: 1_000 });
+} catch (error) {
+  if (!(error instanceof Error) || error.name !== 'TimeoutError') throw error;
+}
+```
+
 ### Android automation (`_android`)
 
 Drive real Android devices and emulators over ADB without a Playwright server:

@@ -260,7 +260,7 @@ See [MCP setup](/mcp/setup) for HTTP transport, bearer tokens, and `--auto-conne
 - **Custom test-ID attribute:** `testIdAttribute` in `use` / `ferridriver.toml`, `selectors.setTestIdAttribute('data-qa')`, and `BrowserContextOptions::test_id_attribute` all work like Playwright.
 - **Browser channels and installs:** `LaunchOptions::channel` (Rust) and `channel` (TS/config) accept `"chromium"` or `"chrome-for-testing"` to opt out of `chrome-headless-shell` into full Chromium. `"moz-firefox"`, `"moz-firefox-beta"` and `"moz-firefox-nightly"` run Mozilla's Firefox over WebDriver BiDi, as in Playwright. `ferridriver install firefox`, `moz-firefox`, `chromium`, `chromium-headless-shell`, and `webkit` all download directly into the local cache.
 - **Offline traces & UI mode:** `ferridriver trace view` opens Playwright-format `trace.zip` files in an embedded viewer with zero network or Node.js dependency. `ferridriver trace show` prints trace timelines right in the terminal.
-- **Event emitters:** `page`, `context`, and `browser` expose the Node-style `EventEmitter` surface (`on`, `once`, `off`, `removeAllListeners`) in TypeScript.
+- **Event emitters:** `page`, `context`, and `browser` expose the Node-style `EventEmitter` surface (`on`, `once`, `off`, `removeAllListeners`) in TypeScript. What a listener throws, or what the promise it returns rejects with, fails the running test, so an `expect()` in a listener counts.
 
 ## Migration checklist
 

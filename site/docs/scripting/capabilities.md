@@ -137,6 +137,8 @@ Persistent and interactive processes expose the following methods on `commands`:
 
 Entries match either an **exact host** (`api.acme.com`) or a **leading-wildcard suffix** (`*.acme.com`, which also matches the apex `acme.com`). Any non-matching host throws before any network I/O occurs.
 
+An `allow` that is not of the shape above, such as `net: 'api.acme.com'` instead of a list, refuses the tool when it is registered.
+
 The active policy follows the running handler: nested tool calls and concurrent handlers each receive their own attenuated `request` and `fetch` scoped to their declared `allow.net` list.
 
 ### What `allow.net` does not cover
