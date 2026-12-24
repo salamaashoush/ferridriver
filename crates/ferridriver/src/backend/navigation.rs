@@ -56,6 +56,8 @@ struct Document {
 struct Progress {
   at: Mark,
   documents: Recent<Document>,
+  /// Those that started, each with where to.
+  started: Recent<String>,
   moves: Recent<()>,
   /// Why each came to nothing.
   failures: Recent<String>,
@@ -71,7 +73,8 @@ struct Documents {
   /// Somebody tells of the requests and the documents they led to.
   followed: bool,
   requests: Recent<Request>,
-  shown: Recent<()>,
+  /// The address of each.
+  shown: Recent<String>,
 }
 
 /// What a navigation turned out to be.
@@ -134,9 +137,31 @@ impl Navigations {
     });
   }
 
-  /// A navigation started, which may yet come to nothing.
-  pub(crate) fn started(&self) {
-    self.progress.send_modify(|progress| progress.at.started += 1);
+  /// `navigation` to `url` started, which may yet come to nothing. Both are
+  /// empty where the browser only says that one did.
+  pub(crate) fn started(&self, navigation: &str, url: &str) {
+    self.progress.send_modify(|progress| {
+      progress.at.started += 1;
+      remember(&mut progress.started, navigation, url.to_string());
+    });
+  }
+
+  /// [`Self::fired_in`] of the document at `url`, for a browser that may name
+  /// it otherwise than when it committed. The name of another document is not
+  /// taken for it.
+  #[cfg(feature = "webdriver")]
+  pub(crate) fn fired_at(&self, navigation: &str, url: &str, lifecycle: NavLifecycle) {
+    self.progress.send_if_modified(|progress| {
+      let named = progress.documents.iter().rev().position(|(id, _)| id == navigation);
+      let shown = progress.documents.back().is_some_and(|(_, document)| match named {
+        Some(age) => age == 0,
+        None => document.url == url,
+      });
+      if shown {
+        progress.fired(lifecycle);
+      }
+      shown
+    });
   }
 
   /// `request` now fetches the main frame's next document: without it the
@@ -196,10 +221,11 @@ impl Navigations {
 
   /// The document of `navigation` is shown, so every request for it has been
   /// told of.
-  pub(crate) fn shown(&self, navigation: &str) {
+  pub(crate) fn shown(&self, navigation: &str, url: &str) {
+    let address = crate::network::without_fragment(url.to_string());
     self
       .documents
-      .send_modify(|documents| remember(&mut documents.shown, navigation, ()));
+      .send_modify(|documents| remember(&mut documents.shown, navigation, address));
   }
 }
 
@@ -225,6 +251,7 @@ impl Navigations {
   ) -> Result<Moved> {
     self
       .until(|progress| {
+        let navigation = progress.name_of(navigation, url, since);
         let documents = || last(&progress.documents, progress.at.documents - since.documents);
         if documents().any(|(id, _)| id == navigation) {
           return progress
@@ -277,14 +304,13 @@ impl Navigations {
     let Moved::NewDocument(navigation) = moved else {
       return None;
     };
-    let named = |(id, _): &&(String, _)| *id == navigation;
     let mut request = {
       let mut documents = self.documents.subscribe();
-      let shown = documents
-        .wait_for(|documents| !documents.followed || documents.shown.iter().any(|(id, ())| *id == navigation))
+      let documents = documents
+        .wait_for(|documents| !documents.followed || documents.address_of(&navigation).is_some())
         .await
         .ok()?;
-      shown.requests.iter().rev().find(named)?.1.clone()
+      documents.request_for(&navigation)?.clone()
     };
     while let Some(next) = request.redirected_to() {
       request = next;
@@ -326,6 +352,26 @@ impl Navigations {
   }
 }
 
+impl Documents {
+  fn address_of(&self, navigation: &str) -> Option<&str> {
+    let mut shown = self.shown.iter().rev();
+    let (_, address) = shown.find(|(id, _)| id == navigation)?;
+    Some(address)
+  }
+
+  /// The request of `navigation`, or the latest for its address by a name no
+  /// document came under: the navigation was started over after it was sent.
+  fn request_for(&self, navigation: &str) -> Option<&Request> {
+    let requests = || self.requests.iter().rev();
+    let named = requests().find(|(id, _)| id == navigation);
+    let (_, request) = named.or_else(|| {
+      let address = self.address_of(navigation)?;
+      requests().find(|(id, request)| request.url() == address && self.address_of(id).is_none())
+    })?;
+    Some(request)
+  }
+}
+
 impl Progress {
   fn fired(&mut self, lifecycle: NavLifecycle) {
     match lifecycle {
@@ -343,6 +389,20 @@ impl Progress {
     }
     self.at.failed += 1;
     remember(&mut self.failures, navigation, error.to_string());
+  }
+
+  /// The name of the navigation to `url` that a command since `since` answered
+  /// with a name for. A browser may start it over under another name, or give
+  /// one nothing ever starts under: unless that one has its document, the
+  /// latest to start for the same address is meant.
+  fn name_of<'a>(&'a self, answered: &'a str, url: &str, since: Mark) -> &'a str {
+    let mut committed = last(&self.documents, self.at.documents - since.documents);
+    if committed.any(|(id, _)| id == answered) {
+      return answered;
+    }
+    let started = last(&self.started, self.at.started - since.started);
+    let meant = started.filter(|(_, to)| to == url).last();
+    meant.map_or(answered, |(id, _)| id)
   }
 
   fn seen(&self, lifecycle: NavLifecycle) -> bool {
@@ -432,6 +492,37 @@ mod tests {
     assert_eq!(loaded.await.expect("loaded"), new("next"));
     page.fired(Load);
     assert_eq!(reloaded.await.expect("loaded"), new("next"));
+  }
+
+  /// Firefox, over `WebDriver BiDi`, answers so when a page is left while it
+  /// loads.
+  #[cfg(feature = "webdriver")]
+  #[tokio::test]
+  async fn a_navigation_started_under_another_name_is_the_one_asked_for() {
+    let page = Navigations::default();
+    page.started("first", URL);
+    page.committed("first", URL);
+    let since = page.mark();
+    page.failed("first", "left while it loads");
+    page.fired_at("made up", URL, DomContentLoaded);
+    assert!(
+      page
+        .reached("first", URL, Mark::default(), DomContentLoaded)
+        .await
+        .is_ok()
+    );
+
+    let next = "https://example.com/next";
+    let mut loaded = Box::pin(page.reached("made up", next, since, Load));
+    assert!(poll!(&mut loaded).is_pending(), "nothing has started");
+    page.started("made up", next);
+    page.started("next", next);
+    page.committed("next", next);
+    page.fired_at("first", next, Load);
+    page.fired_at("another", URL, Load);
+    assert!(poll!(&mut loaded).is_pending());
+    page.fired_at("next", next, Load);
+    assert_eq!(loaded.await.expect("loaded"), new("next"));
   }
 
   #[tokio::test]
@@ -560,14 +651,21 @@ mod tests {
     let last = request("https://example.com/b", Some(first));
     page.requested("next", last.clone());
     page.requested("by script", request("https://example.com/c", None));
-    page.shown("next");
-    page.shown("by script");
+    page.shown("next", "https://example.com/b");
+    page.shown("by script", "https://example.com/c");
     assert!(poll!(&mut response).is_pending());
     answer(&last, 200).await;
     assert_eq!(response.await.expect("answered").url(), "https://example.com/b");
 
-    page.shown("blank");
+    page.shown("blank", "about:blank");
     assert!(page.response(new("blank")).await.is_none());
+
+    page.shown("back", "https://example.com/b#restored");
+    assert!(page.response(new("back")).await.is_none(), "that was another visit");
+    let renamed = request("https://example.com/b", None);
+    answer(&renamed, 200).await;
+    page.requested("given up", renamed);
+    assert!(page.response(new("back")).await.is_some());
     assert!(page.response(Moved::WithinDocument).await.is_none());
   }
 }

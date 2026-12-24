@@ -157,6 +157,12 @@ the layer you are about to change.
 
 - **The `wait` of `browsingContext.navigate` is for that one document.** A
   navigation is sent with `none` and waited for by its events.
+- **Firefox renames a navigation that leaves a page while it loads.** The
+  answer to `browsingContext.navigate` and the `load` of the page that was left
+  carry one id, sometimes with a `navigationStarted` of its own, and what
+  commits is another one that started for the same address. About one such goto
+  in forty did so on a loaded machine, and the request keeps the first name.
+  `Navigations` takes the latest to start for the address.
 - **Firefox leaves out an unfinished UTF-8 character at the end of a body.**
   `network.getData` calls such a body a string and gives it without those
   bytes; anywhere else they make it base64.

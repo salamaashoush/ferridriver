@@ -95,14 +95,17 @@ pub(super) fn frame_observer(
 fn main_frame_moved(context: &str, navigations: &Navigations, event: &BidiEvent) {
   let name = |navigation: &Option<String>| navigation.clone().unwrap_or_default();
   match event {
+    BidiEvent::BrowsingContextNavigationStarted(to) if to.context == context => {
+      navigations.started(&name(&to.navigation), &to.url);
+    },
     BidiEvent::BrowsingContextNavigationCommitted(to) if to.context == context => {
       navigations.committed(&name(&to.navigation), &to.url);
     },
     BidiEvent::BrowsingContextDomContentLoaded(of) if of.context == context => {
-      navigations.fired_in(&name(&of.navigation), NavLifecycle::DomContentLoaded);
+      navigations.fired_at(&name(&of.navigation), &of.url, NavLifecycle::DomContentLoaded);
     },
     BidiEvent::BrowsingContextLoad(of) if of.context == context => {
-      navigations.fired_in(&name(&of.navigation), NavLifecycle::Load);
+      navigations.fired_at(&name(&of.navigation), &of.url, NavLifecycle::Load);
     },
     BidiEvent::BrowsingContextFragmentNavigated(to) if to.context == context => {
       navigations.moved_within(&name(&to.navigation));

@@ -428,7 +428,7 @@ impl CdpPage {
             frames.remove(&event.session_id);
           },
           CdpEvent::PageFrameNavigated(event) if event.frame.parent_id.is_none() => {
-            navigations.shown(&event.frame.loader_id);
+            navigations.shown(&event.frame.loader_id, &event.frame.url);
           },
           CdpEvent::NetworkRequestWillBeSent(event) => {
             tracker

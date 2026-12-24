@@ -722,7 +722,7 @@ impl CdpDispatcher {
       CdpEvent::NetworkLoadingFailed(event) => navigations.request_failed(&event.request_id, &event.error_text),
       // Of any frame: which one is waited for is up to whoever asks, and a
       // child's costs it no more than its bounded wait.
-      CdpEvent::PageFrameStartedNavigating(_) => navigations.started(),
+      CdpEvent::PageFrameStartedNavigating(_) => navigations.started("", ""),
       CdpEvent::PageLifecycleEvent(event) => match event.name.as_str() {
         "DOMContentLoaded" => navigations.fired_in(&event.loader_id, NavLifecycle::DomContentLoaded),
         "load" => navigations.fired_in(&event.loader_id, NavLifecycle::Load),

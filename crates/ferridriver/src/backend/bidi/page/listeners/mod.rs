@@ -158,7 +158,7 @@ impl PageEventLoop {
         self.on_navigation_committed(&committed.context, &committed.url);
         if *committed.context == *self.page.context_id {
           let navigation = committed.navigation.as_deref().unwrap_or_default();
-          self.page.navigations.shown(navigation);
+          self.page.navigations.shown(navigation, &committed.url);
         }
       },
       BidiEvent::BrowsingContextDomContentLoaded(loaded) if self.has(&loaded.context) => {

@@ -472,7 +472,7 @@ fn handle_main_frame_commit(ctx: &TargetListenerCtx, frame: &page::Frame) {
     return;
   }
   ctx.navigations.committed(&frame.loader_id, &frame.url);
-  ctx.navigations.shown(&frame.loader_id);
+  ctx.navigations.shown(&frame.loader_id, &frame.url);
   ctx.engine_injected.document_replaced();
   *ctx
     .global_object_id

@@ -137,7 +137,7 @@ impl JugglerPage {
       JugglerEvent::PageNavigationCommitted(document) => {
         if self.documents.is_main(&document.frame_id) {
           let navigation = document.navigation_id.as_deref().unwrap_or_default();
-          self.documents.navigations.shown(navigation);
+          self.documents.navigations.shown(navigation, &document.url);
         }
         self.workers_leave(Some(&document.frame_id));
         self.events.emit(PageEvent::FrameNavigated(FrameInfo {
