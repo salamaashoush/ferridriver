@@ -155,3 +155,73 @@ pub(crate) async fn errors(browser: &Browser) -> anyhow::Result<()> {
   context.close().await?;
   Ok(())
 }
+
+/// Values are taken in the form they are written: paths, whole numbers, an
+/// address for a proxy, a closure for a URL.
+pub(crate) async fn conversions(browser: &Browser) -> anyhow::Result<()> {
+  let dir = tempfile::tempdir()?;
+  let (one, two) = (dir.path().join("one.txt"), dir.path().join("two.txt"));
+  std::fs::write(&one, "1")?;
+  std::fs::write(&two, "2")?;
+  let context = browser.new_context().record_video(dir.path().join("video")).await?;
+  context
+    .route(format!("{ORIGIN}/**"), |route| {
+      let html = "<input type=file multiple><script>onclick = event => window.at = [event.x, event.y]</script>";
+      route.fulfill().content_type("text/html").body(html)
+    })
+    .await?;
+  let page = context.new_page().await?;
+  page.goto(format!("{ORIGIN}/")).await?;
+
+  let (first, second) = (one.display().to_string(), two.display().to_string());
+  let chosen = async || {
+    page
+      .evaluate::<Vec<String>>("() => [...document.querySelector('input').files].map(file => file.name)")
+      .await
+  };
+  let input = page.locator("input");
+  input.set_input_files(&one).await?;
+  ensure!(chosen().await? == ["one.txt"]);
+  input.set_input_files(second.clone()).await?;
+  ensure!(chosen().await? == ["two.txt"]);
+  input.set_input_files([&one, &two]).await?;
+  ensure!(chosen().await? == ["one.txt", "two.txt"]);
+  input.set_input_files(vec![second.as_str()]).await?;
+  ensure!(chosen().await? == ["two.txt"]);
+  input
+    .set_input_files([FilePayload {
+      name: "made.txt".into(),
+      mime_type: "text/plain".into(),
+      buffer: b"made".to_vec(),
+    }])
+    .await?;
+  ensure!(chosen().await? == ["made.txt"]);
+
+  page.locator("html").click().position((40, 60)).await?;
+  let at: (f64, f64) = page.evaluate("() => window.at").await?;
+  let html: (f64, f64) = page
+    .evaluate("() => { const box = document.documentElement.getBoundingClientRect(); return [box.x, box.y]; }")
+    .await?;
+  ensure!((at.0 - html.0, at.1 - html.1) == (40.0, 60.0), "{at:?} in {html:?}");
+
+  let post = page.wait_for_request(|request: &Request| request.method() == "POST");
+  let answer = page.wait_for_response(|response: &Response| response.url().ends_with("/second"));
+  page
+    .evaluate::<()>("async () => { await fetch('/first'); await fetch('/second', { method: 'POST' }); history.pushState({}, '', '/done'); }")
+    .await?;
+  ensure!(post.await?.url().ends_with("/second"));
+  ensure!(answer.await?.status() == 200);
+  page
+    .wait_for_url(|url: &str| url.ends_with("/done"))
+    .timeout(5_000)
+    .await?;
+  let video = page.video().ok_or_else(|| anyhow::anyhow!("no video"))?;
+  context.close().await?;
+  ensure!(video.path().await?.starts_with(dir.path().join("video")));
+
+  let elsewhere = browser.new_context().proxy("http://127.0.0.1:9").await?;
+  let unreached = elsewhere.new_page().await?.goto("http://proxied.test/").await;
+  ensure!(matches!(unreached, Err(FerriError::Navigation { .. })), "{unreached:?}");
+  elsewhere.close().await?;
+  Ok(())
+}

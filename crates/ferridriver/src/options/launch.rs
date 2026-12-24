@@ -573,6 +573,32 @@ pub struct RecordVideoOptions {
   pub fps: Option<u32>,
 }
 
+macro_rules! videos_in {
+  ($($dir:ty),+) => {
+    $(
+      /// Videos in this directory, of the default size and frame rate.
+      impl From<$dir> for RecordVideoOptions {
+        fn from(dir: $dir) -> Self {
+          Self {
+            dir: dir.into(),
+            size: None,
+            fps: None,
+          }
+        }
+      }
+    )+
+  };
+}
+
+videos_in!(
+  &str,
+  String,
+  &String,
+  &std::path::Path,
+  std::path::PathBuf,
+  &std::path::PathBuf
+);
+
 /// Video frame dimensions for [`RecordVideoOptions::size`]. Matches
 /// `recordVideo.size: { width, height }` shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

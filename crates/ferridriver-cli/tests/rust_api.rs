@@ -894,6 +894,9 @@ async fn drives(browser: BrowserType) -> anyhow::Result<()> {
   Box::pin(ergonomics::strings(&context)).await.context("strings")?;
   Box::pin(ergonomics::answers(&context)).await.context("answers")?;
   Box::pin(ergonomics::errors(&browser)).await.context("errors")?;
+  Box::pin(ergonomics::conversions(&browser))
+    .await
+    .context("conversions")?;
   browser.close().await?;
   Ok(())
 }

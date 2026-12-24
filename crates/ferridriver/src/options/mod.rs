@@ -807,6 +807,15 @@ impl From<(f64, f64)> for Point {
   }
 }
 
+impl From<(i32, i32)> for Point {
+  fn from((x, y): (i32, i32)) -> Self {
+    Self {
+      x: x.into(),
+      y: y.into(),
+    }
+  }
+}
+
 /// Playwright: `page.addLocatorHandler(locator, handler, options?: { times?,
 /// noWaitAfter? })`.
 #[derive(Debug, Clone, Copy, Default)]

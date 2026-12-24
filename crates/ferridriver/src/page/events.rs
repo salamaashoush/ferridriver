@@ -433,25 +433,66 @@ impl Page {
     }
   }
 
-  /// Wait for a request to a URL that `matcher` takes: a glob, a `Regex`, or
-  /// a predicate. Listens from this call, so what the caller triggers before
-  /// awaiting is not missed.
+  /// Playwright: `page.waitForRequest(urlOrPredicate)`. Wait for a request
+  /// to a URL (a glob, a `Regex` or a [`UrlMatcher`](crate::UrlMatcher)), or
+  /// one a closure takes. Listens from this call, so what the caller triggers
+  /// before awaiting is not missed.
+  ///
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(page: Page) -> Result<()> {
+  /// let saved = page.wait_for_request(|request: &Request| request.method() == "POST");
+  /// page.click("#save").await?;
+  /// println!("{}", saved.await?.url());
+  /// # Ok(())
+  /// # }
+  /// ```
   pub fn wait_for_request(
     &self,
-    matcher: impl Into<crate::url_matcher::UrlMatcher>,
+    wanted: impl Into<Wanted<crate::network::Request>>,
   ) -> EventWait<PageEvent, crate::network::Request> {
-    let matcher = matcher.into();
-    let request = self.wait_for_event(event::Request);
-    request.matching(move |request| matcher.matches(request.url()))
+    self.wait_for_event(event::Request).matching(wanted.into().0)
   }
 
   /// [`Self::wait_for_request`] for a response.
   pub fn wait_for_response(
     &self,
-    matcher: impl Into<crate::url_matcher::UrlMatcher>,
+    wanted: impl Into<Wanted<crate::network::Response>>,
   ) -> EventWait<PageEvent, crate::network::Response> {
-    let matcher = matcher.into();
-    let response = self.wait_for_event(event::Response);
-    response.matching(move |response| matcher.matches(response.url()))
+    self.wait_for_event(event::Response).matching(wanted.into().0)
   }
+}
+
+/// Which request or response to wait for: by its URL, or by a closure that
+/// looks at it.
+pub struct Wanted<T>(Box<dyn Fn(&T) -> bool + Send + Sync>);
+
+impl<T> std::fmt::Debug for Wanted<T> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Wanted").finish_non_exhaustive()
+  }
+}
+
+impl<T, F: Fn(&T) -> bool + Send + Sync + 'static> From<F> for Wanted<T> {
+  fn from(wanted: F) -> Self {
+    Self(Box::new(wanted))
+  }
+}
+
+macro_rules! wanted_by_url {
+  ($($of:ty: $($url:ty),+;)+) => {
+    $($(
+      impl From<$url> for Wanted<$of> {
+        fn from(url: $url) -> Self {
+          let matcher = crate::url_matcher::UrlMatcher::from(url);
+          Self(Box::new(move |told| matcher.matches(told.url())))
+        }
+      }
+    )+)+
+  };
+}
+
+wanted_by_url! {
+  crate::network::Request: &str, String, &String, regex::Regex, crate::url_matcher::UrlMatcher;
+  crate::network::Response: &str, String, &String, regex::Regex, crate::url_matcher::UrlMatcher;
 }

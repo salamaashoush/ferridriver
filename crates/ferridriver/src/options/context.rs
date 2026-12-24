@@ -381,6 +381,22 @@ pub struct ProxyConfig {
   pub password: Option<String>,
 }
 
+/// The proxy at `server`, without credentials.
+impl From<&str> for ProxyConfig {
+  fn from(server: &str) -> Self {
+    Self::from(server.to_owned())
+  }
+}
+
+impl From<String> for ProxyConfig {
+  fn from(server: String) -> Self {
+    Self {
+      server,
+      ..Self::default()
+    }
+  }
+}
+
 impl ProxyConfig {
   /// The credentials that answer this proxy's authentication challenge.
   /// Playwright's `proxyCredentials()`: present when a username is.

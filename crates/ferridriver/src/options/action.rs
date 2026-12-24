@@ -289,27 +289,36 @@ pub enum InputFiles {
   Payloads(Vec<FilePayload>),
 }
 
-impl From<&std::path::Path> for InputFiles {
-  fn from(path: &std::path::Path) -> Self {
-    Self::Paths(vec![path.to_path_buf()])
+macro_rules! one_file {
+  ($($path:ty),+) => {
+    $(
+      impl From<$path> for InputFiles {
+        fn from(path: $path) -> Self {
+          Self::Paths(vec![path.into()])
+        }
+      }
+    )+
+  };
+}
+
+one_file!(
+  &str,
+  String,
+  &String,
+  &std::path::Path,
+  std::path::PathBuf,
+  &std::path::PathBuf
+);
+
+impl<P: Into<std::path::PathBuf>> From<Vec<P>> for InputFiles {
+  fn from(paths: Vec<P>) -> Self {
+    Self::Paths(paths.into_iter().map(Into::into).collect())
   }
 }
 
-impl From<std::path::PathBuf> for InputFiles {
-  fn from(path: std::path::PathBuf) -> Self {
-    Self::Paths(vec![path])
-  }
-}
-
-impl From<Vec<std::path::PathBuf>> for InputFiles {
-  fn from(paths: Vec<std::path::PathBuf>) -> Self {
-    Self::Paths(paths)
-  }
-}
-
-impl From<&str> for InputFiles {
-  fn from(path: &str) -> Self {
-    Self::Paths(vec![std::path::PathBuf::from(path)])
+impl<P: Into<std::path::PathBuf>, const N: usize> From<[P; N]> for InputFiles {
+  fn from(paths: [P; N]) -> Self {
+    Self::Paths(paths.into_iter().map(Into::into).collect())
   }
 }
 
@@ -322,6 +331,12 @@ impl From<FilePayload> for InputFiles {
 impl From<Vec<FilePayload>> for InputFiles {
   fn from(payloads: Vec<FilePayload>) -> Self {
     Self::Payloads(payloads)
+  }
+}
+
+impl<const N: usize> From<[FilePayload; N]> for InputFiles {
+  fn from(payloads: [FilePayload; N]) -> Self {
+    Self::Payloads(payloads.into())
   }
 }
 

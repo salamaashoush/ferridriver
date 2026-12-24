@@ -113,6 +113,13 @@ impl From<&String> for UrlCondition {
   }
 }
 
+/// A closure asked about the URL as text: `|url: &str| url.ends_with("/done")`.
+impl<F: Fn(&str) -> bool + Send + Sync + 'static> From<F> for UrlCondition {
+  fn from(predicate: F) -> Self {
+    Self::Matcher(UrlMatcher::from(predicate))
+  }
+}
+
 impl fmt::Debug for UrlCondition {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.write_str(&self.describe())
@@ -425,6 +432,13 @@ impl From<&String> for UrlMatcher {
 impl From<regex::Regex> for UrlMatcher {
   fn from(re: regex::Regex) -> Self {
     Self::Regex(re)
+  }
+}
+
+/// A closure asked about the URL as text: `|url: &str| url.contains("/api/")`.
+impl<F: Fn(&str) -> bool + Send + Sync + 'static> From<F> for UrlMatcher {
+  fn from(predicate: F) -> Self {
+    Self::Predicate(Arc::new(predicate))
   }
 }
 

@@ -6,6 +6,7 @@
 mod capture;
 mod eval;
 mod events;
+pub use events::Wanted;
 mod extract;
 mod input_devices;
 mod inspector;
