@@ -697,6 +697,8 @@ pub struct CdpPageInner {
   /// an answer.
   navigations: Arc<Navigations>,
   network: Arc<NetworkTracker>,
+  /// Where console messages are kept, once somebody listens.
+  console_log: Arc<std::sync::OnceLock<Arc<RwLock<Vec<crate::console_message::ConsoleMessage>>>>>,
   /// Manager for lazy engine injection.
   injected_script: Arc<InjectedScriptManager>,
   /// Idempotency latch for `Page.setInterceptFileChooserDialog`.
@@ -1081,6 +1083,7 @@ impl CdpPageInner {
       seeded_frame_tree: Arc::default(),
       navigations,
       network: Arc::new(network),
+      console_log: Arc::default(),
       injected_script: Arc::new(InjectedScriptManager::new()),
       file_chooser_intercept_enabled: Arc::default(),
       screencast_hub: super::screencast::ScreencastHub::default(),

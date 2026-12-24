@@ -244,7 +244,9 @@ impl CdpBrowser {
     } else {
       None
     };
-    if !waiting && worker_conditions.is_none() {
+    // The page this worker belongs to tells of its requests, the first too.
+    let of_page = target.r#type == "worker" && message.session().is_some();
+    if !waiting && worker_conditions.is_none() && !of_page {
       return;
     }
     // Fire-and-forget (Playwright's `_sendMayFail`): a worker can
@@ -258,9 +260,18 @@ impl CdpBrowser {
       if let Some((offline, conditions)) = worker_conditions {
         apply_worker_network_conditions(&transport, &session_id, offline, conditions).await;
       }
-      if waiting {
-        let _ = transport.send(Some(&session_id), &RunIfWaitingForDebugger {}).await;
-      }
+      let enable = async {
+        if of_page {
+          let enable = ferridriver_cdp_proto::network::Enable::default();
+          let _ = transport.send(Some(&session_id), &enable).await;
+        }
+      };
+      let resume = async {
+        if waiting {
+          let _ = transport.send(Some(&session_id), &RunIfWaitingForDebugger {}).await;
+        }
+      };
+      tokio::join!(enable, resume);
     });
   }
 

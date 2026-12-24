@@ -482,7 +482,8 @@ impl PageEventLoop {
     // behind a slow DOM round-trip.
     let manager = self.page.file_chooser_manager.clone();
     let backref = self.page.page_backref.clone();
-    let ctx = Arc::clone(&self.page.context_id);
+    // That of the frame the input is in.
+    let ctx = Arc::from(opened.context.as_str());
     let session = Arc::clone(&self.page.session);
     tokio::spawn(async move {
       let Some(page) = backref.upgrade() else {

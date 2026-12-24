@@ -71,12 +71,14 @@ impl CdpPage {
     {
       return Ok(());
     }
-    let _ = self
-      .send_typed(&SetInterceptFileChooserDialog {
-        enabled: true,
-        ..SetInterceptFileChooserDialog::default()
-      })
-      .await;
+    let intercept = SetInterceptFileChooserDialog {
+      enabled: true,
+      ..SetInterceptFileChooserDialog::default()
+    };
+    let _ = self.send_typed(&intercept).await;
+    for renderer in self.renderer_pages() {
+      let _ = renderer.send_typed(&intercept).await;
+    }
     Ok(())
   }
 

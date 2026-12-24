@@ -230,6 +230,41 @@ mod tests {
     }
   }
 
+  /// A goto costs what its one command does: nothing is asked before it, and
+  /// everything it waits for the browser tells unasked.
+  #[tokio::test(flavor = "current_thread")]
+  async fn a_goto_is_one_round_trip() {
+    use serde_json::json;
+    let dispatcher = Arc::new(CdpDispatcher::new());
+    let (write_tx, mut queued) = tokio::sync::mpsc::channel(8);
+    let transport = Arc::new(CdpTransport::from_pipe(
+      write_tx,
+      Arc::clone(&dispatcher),
+      crate::backend::transport_tasks::TransportTasks::new(tokio::sync::watch::channel(false).0, Vec::new()),
+    ));
+    let page = context_test_page(Arc::clone(&transport), "session");
+    transport.register_lifecycle_tracker("session", page.navigation_tracker());
+    let url = "http://example.com/";
+    let mut goto = Box::pin(page.goto(url, crate::backend::NavLifecycle::Load, 0, None));
+    assert!(futures::poll!(&mut goto).is_pending());
+    let message = queued.try_recv().unwrap();
+    let request: serde_json::Value = serde_json::from_slice(message.strip_suffix(&[0]).unwrap()).unwrap();
+    assert_eq!(request["method"], "Page.navigate");
+    for event in [
+      json!({"id":request["id"],"result":{"frameId":"page","loaderId":"loader"}}),
+      json!({"sessionId":"session","method":"Page.frameNavigated",
+        "params":{"frame":{"id":"page","loaderId":"loader","url":url}}}),
+      json!({"sessionId":"session","method":"Page.lifecycleEvent",
+        "params":{"frameId":"page","loaderId":"loader","name":"load","timestamp":1}}),
+    ] {
+      assert!(futures::poll!(&mut goto).is_pending());
+      dispatcher.dispatch_message(&serde_json::to_vec(&event).unwrap());
+    }
+    assert!(goto.await.unwrap().is_none());
+    assert!(queued.try_recv().is_err(), "goto sent more than its navigation");
+    page.dispose_local();
+  }
+
   #[tokio::test(flavor = "current_thread")]
   async fn existing_contexts_are_available_when_a_page_observer_attaches_late() {
     use serde_json::json;

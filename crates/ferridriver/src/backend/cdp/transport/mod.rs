@@ -335,6 +335,14 @@ impl CdpTransport {
     self.dispatcher.tap_all_events(session_id)
   }
 
+  /// Lossless, wire-ordered tap of what the page of `session_id` and its
+  /// frames and workers in other processes say of the network, with the
+  /// documents of the page itself and the coming and going of the others.
+  #[must_use]
+  pub fn tap_requests(&self, session_id: Option<&str>) -> tokio::sync::mpsc::UnboundedReceiver<Arc<CdpMessage>> {
+    self.dispatcher.tap_requests(session_id)
+  }
+
   #[must_use]
   pub fn tap_iframe_targets(&self) -> IframeTargetSubscription {
     self.dispatcher.tap_iframe_targets()
@@ -668,6 +676,9 @@ fn lock_or_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub(crate) struct EventTap {
   session: Option<String>,
   tx: tokio::sync::mpsc::UnboundedSender<Arc<CdpMessage>>,
+  /// Also of the sessions attached through this one: the frames and workers
+  /// of a page that live in other processes.
+  tree: bool,
   /// Strict taps match the event's `sessionId` exactly — browser-scoped
   /// events (empty sid) do NOT pass a page-session filter. Used by the
   /// public `CDPSession` wildcard stream, where an attached session must

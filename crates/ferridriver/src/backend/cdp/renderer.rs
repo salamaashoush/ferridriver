@@ -3,9 +3,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ferridriver_cdp_proto::page::{
   AddScriptToEvaluateOnNewDocument, FrameDetachedReason, GetFrameTree, RemoveScriptToEvaluateOnNewDocument,
+  SetInterceptFileChooserDialog,
 };
 use ferridriver_cdp_proto::runtime::RunIfWaitingForDebugger;
-use ferridriver_cdp_proto::{CdpEvent, Command, page, runtime};
+use ferridriver_cdp_proto::{CdpEvent, Command, network, page, runtime};
 use rustc_hash::FxHashMap;
 use tokio::sync::Notify;
 
@@ -97,6 +98,8 @@ impl Renderers {
 }
 
 struct Renderer {
+  /// Its console, errors and file choosers are listened to.
+  heard: AtomicBool,
   frame: String,
   main_frame: Arc<tokio::sync::OnceCell<String>>,
   session: Arc<str>,
@@ -115,6 +118,7 @@ struct Renderer {
 impl Renderer {
   fn new(frame: String, session: Arc<str>, parent_session: Option<Arc<str>>) -> Self {
     Self {
+      heard: AtomicBool::new(false),
       main_frame: Arc::new(tokio::sync::OnceCell::new_with(Some(frame.clone()))),
       frame,
       session,
@@ -505,6 +509,26 @@ impl CdpPage {
     }
   }
 
+  /// Hear what the renderers there are say to the console, throw and ask for,
+  /// each once.
+  pub(super) fn hear_renderers(&self) {
+    for renderer in self.current_renderers() {
+      self.hear_renderer(&renderer);
+    }
+  }
+
+  fn hear_renderer(&self, renderer: &Renderer) {
+    if let Some(log) = self.console_log.get()
+      && !renderer.heard.swap(true, Ordering::AcqRel)
+    {
+      let page = self.renderer_page(renderer);
+      page_task(
+        &renderer.tasks,
+        page.spawn_session_event_listener(Arc::clone(log), true),
+      );
+    }
+  }
+
   fn accept_renderer_target(&self, message: &CdpMessage) {
     let parent_session = message.session();
     let belongs = parent_session == self.session_id.as_deref() || {
@@ -613,10 +637,18 @@ impl CdpPage {
         frame_observer: observer,
       },
     );
+    self.hear_renderer(renderer);
     let (enable_page, enable_runtime) = (page::Enable::default(), runtime::Enable {});
+    let enable_network = network::Enable::default();
+    let choosers = SetInterceptFileChooserDialog {
+      enabled: self.file_chooser_intercept_enabled.load(Ordering::Acquire),
+      ..SetInterceptFileChooserDialog::default()
+    };
     tokio::try_join!(
       page.send_typed(&enable_page),
       page.send_typed(&enable_runtime),
+      page.send_typed(&enable_network),
+      page.send_typed(&choosers),
       page.send_typed(&settings::AUTO_ATTACH),
     )?;
     let tree = page.send_typed(&GetFrameTree {}).await?;
@@ -633,7 +665,8 @@ impl CdpPage {
         .attach(frame);
     }
     page.ensure_engine_injected().await?;
-    if !page.routes.read().await.is_empty() || page.http_credentials.read().await.is_some() {
+    let credentials = page.http_credentials.read().await.is_some() || page.proxy_credentials.read().await.is_some();
+    if credentials || !page.routes.read().await.is_empty() {
       page.ensure_fetch_enabled_current().await?;
     }
     self.start_renderer_document(renderer).await

@@ -16,8 +16,9 @@ use crate::error::{FerriError, Result};
 
 use super::{
   AtomicU64, CdpDispatcher, CdpMessage, CdpResult, EVENT_BROADCAST_CAPACITY, EventTap, IframeTargetEvent,
-  IframeTargetSubscription, LifecycleTracker, PendingCommand, PendingEntry, RttStats, SessionDirty, global_rtt_stats,
-  is_clean_session_command, lock_or_recover, rtt_stats_enabled, send_to_taps, send_to_taps_read, truncate_for_log,
+  IframeTargetSubscription, LifecycleTracker, PendingCommand, PendingEntry, RttStats, SessionDirty, attached_session,
+  global_rtt_stats, is_clean_session_command, lock_or_recover, rtt_stats_enabled, send_to_taps, send_to_taps_read,
+  truncate_for_log,
 };
 
 impl CdpDispatcher {
@@ -122,6 +123,7 @@ impl CdpDispatcher {
       self.method_taps.entry(method).or_default().push(EventTap {
         session: session_id.map(str::to_string),
         tx: tx.clone(),
+        tree: false,
         strict: false,
       });
     }
@@ -141,6 +143,7 @@ impl CdpDispatcher {
       taps.push(EventTap {
         session: Some(session_id.to_string()),
         tx,
+        tree: false,
         strict: true,
       });
       self.has_wildcard_taps.store(true, Ordering::Release);
@@ -158,6 +161,7 @@ impl CdpDispatcher {
       self.domain_taps.entry(domain).or_default().push(EventTap {
         session: session_id.map(str::to_string),
         tx: tx.clone(),
+        tree: false,
         strict: false,
       });
     }
@@ -165,6 +169,71 @@ impl CdpDispatcher {
       self.domain_taps.clear();
     }
     rx
+  }
+
+  /// See [`CdpTransport::tap_requests`]. Frames that are there already are
+  /// replayed as if they attached now.
+  pub(crate) fn tap_requests(&self, session_id: Option<&str>) -> tokio::sync::mpsc::UnboundedReceiver<Arc<CdpMessage>> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let targets = lock_or_recover(&self.iframe_targets);
+    for (domain, tree) in [("Page", false), ("Network", true), ("Target", true)] {
+      self.domain_taps.entry(domain).or_default().push(EventTap {
+        session: session_id.map(str::to_string),
+        tx: tx.clone(),
+        tree,
+        strict: false,
+      });
+    }
+    let mut tree = vec![session_id];
+    for message in &targets.attached {
+      if let Some(child) = attached_session(message)
+        && tree.contains(&message.session())
+      {
+        tree.push(Some(child));
+        self.grow_taps(message.session(), child, Some(&tx));
+        let _ = tx.send(Arc::clone(message));
+      }
+    }
+    drop(targets);
+    if self.is_disconnected() {
+      self.domain_taps.clear();
+    }
+    rx
+  }
+
+  /// Have the taps of `parent` that follow its tree, or `only` that one, hear
+  /// of `child` as well.
+  fn grow_taps(
+    &self,
+    parent: Option<&str>,
+    child: &str,
+    only: Option<&tokio::sync::mpsc::UnboundedSender<Arc<CdpMessage>>>,
+  ) {
+    for domain in ["Network", "Target"] {
+      let Some(mut taps) = self.domain_taps.get_mut(domain) else {
+        continue;
+      };
+      let grown: Vec<EventTap> = taps
+        .iter()
+        .filter(|tap| tap.tree && tap.session.is_some() && tap.session.as_deref() == parent)
+        .filter(|tap| only.is_none_or(|only| only.same_channel(&tap.tx)))
+        .map(|tap| EventTap {
+          session: Some(child.to_string()),
+          tx: tap.tx.clone(),
+          tree: true,
+          strict: true,
+        })
+        .collect();
+      taps.extend(grown);
+    }
+  }
+
+  fn cut_taps(&self, session: &str) {
+    for domain in ["Network", "Target"] {
+      if let Some(mut taps) = self.domain_taps.get_mut(domain) {
+        taps.retain(|tap| !tap.tree || tap.session.as_deref() != Some(session));
+      }
+    }
   }
 
   pub(crate) fn register_lifecycle_tracker(&self, session_id: &str, tracker: LifecycleTracker) {
@@ -551,9 +620,16 @@ impl CdpDispatcher {
       self.dispatch_lifecycle(&message, sid_str);
     }
     if is_target {
-      lock_or_recover(&self.iframe_targets).dispatch(&message);
+      let mut targets = lock_or_recover(&self.iframe_targets);
+      targets.dispatch(&message);
+      if let Some(child) = attached_session(&message) {
+        self.grow_taps(message.session(), child, None);
+      }
     }
     self.fanout_event(&message, sid_str, listeners);
+    if let Some(CdpEvent::TargetDetachedFromTarget(gone)) = message.event() {
+      self.cut_taps(&gone.session_id);
+    }
   }
 
   /// Who listens for an event of `method` on the session `sid`.

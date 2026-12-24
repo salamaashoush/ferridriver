@@ -17,6 +17,16 @@ the layer you are about to change.
   `browserVersion` from the `session.new` capabilities; WebKit reports
   `webkit-playwright/{revision}` from the launcher; CDP reports what the
   protocol returns, unreshaped.
+- **A page may leave before it has loaded.** The document a navigation asked
+  for then never fires `load`, so a wait for that document alone never ends.
+  `backend/navigation.rs` waits for the load of it or of any that came after,
+  and answers with the response of the one asked for, by the browser's name for
+  the navigation. A failed one is remembered by name too: Chromium commits its
+  error page when the next `goto` may already be under way.
+- **`navigations.shown` closes the requests of a document.** The readers of
+  navigations and of requests differ, so `goto` waits until the reader of the
+  requests has passed the commit. A page nobody listens to has no such reader:
+  `follow_requests` says there is one.
 
 ## CDP
 
@@ -32,6 +42,15 @@ the layer you are about to change.
   a fresh iframe document resolves against a map that has not caught up,
   misroutes to the main frame, and strands the caller's promise. Resolution
   happens inline in the tracker loop; the user callback is spawned.
+- **A frame of another site and a worker speak through sessions of their own.**
+  The request for such a frame's document starts in the session of its parent
+  and ends in its own, so one consumer reads them all in wire order
+  (`tap_requests`). A worker attaches through the browser and through its page;
+  only the second counts. Chromium keeps two loopback sites in one process
+  unless it is launched with `--site-per-process`.
+- **`Fetch.requestPaused` calls a `fetch()` "XHR".** Only
+  `Network.requestWillBeSent` tells the two apart, and it comes from another
+  process, before or after.
 - **WebKit kills its network process over a download cancelled too early.**
   `Playwright.downloadFilenameSuggested` comes before the file is created. A
   cancel in between makes the UI process treat `DidCreateDestination` as an
@@ -125,8 +144,20 @@ the layer you are about to change.
   gives it to whoever starts asking later, in Playwright too. Firefox is the
   other way round: a later request fails and an open watch hears nothing.
 
+- **Another process numbers its frames and contexts afresh.** What was kept by
+  frame or context id must go when a provisional target commits, or a frame of
+  the new page runs its scripts in a context of the old one and never answers.
+  It must not go before: until the commit the old page is alive, its workers
+  with it.
+- **`Network.requestIntercepted` does not say what the request is for.** The
+  `Network.requestWillBeSent` just ahead of it does. `Page.loadEventFired`
+  comes for child frames as well, and names the frame.
+
 ## BiDi
 
+- **The `wait` of `browsingContext.navigate` is for that one document.** A
+  navigation is sent with `none` and waited for by its events.
+- **Firefox tells the page nothing of a mouse move to where the mouse is.**
 - **BiDi marks referenced elements with `data-fdref="<id>"`.** `innerHTML`
   serialises as `<b data-fdref="4">world</b>` where CDP and WebKit return
   `<b>world</b>`. Assert on substrings.

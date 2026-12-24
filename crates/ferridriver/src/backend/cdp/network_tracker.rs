@@ -233,6 +233,10 @@ impl NetworkTracker {
     }
   }
 
+  pub(super) fn main_frame(&self) -> &str {
+    &self.main_frame
+  }
+
   pub(super) fn transport(&self) -> &Arc<CdpTransport> {
     &self.transport
   }
@@ -257,7 +261,8 @@ impl NetworkTracker {
 
   pub(super) async fn on_request_will_be_sent(
     &self,
-    session: Option<&Arc<str>>,
+    session: Option<&str>,
+    frame: Option<&str>,
     event: &RequestWillBeSentEvent,
     network_log: &RwLock<Vec<NetworkRequest>>,
   ) {
@@ -293,7 +298,8 @@ impl NetworkTracker {
       is_navigation_request,
       post_data: post_data(request),
       headers,
-      frame_id: event.frame_id.clone(),
+      // A worker's requests name none.
+      frame_id: event.frame_id.as_deref().or(frame).map(str::to_owned),
       page_guid: None,
       redirected_from,
       // `wallTime` is epoch seconds, the one wall-clock sample CDP has of a
@@ -331,7 +337,7 @@ impl NetworkTracker {
     }
   }
 
-  pub(super) async fn on_response_received(&self, session: Option<&Arc<str>>, event: &ResponseReceivedEvent) {
+  pub(super) async fn on_response_received(&self, session: Option<&str>, event: &ResponseReceivedEvent) {
     let request_id = event.request_id.as_str();
     let Some(open) = self.requests.get(request_id) else {
       return;
@@ -420,7 +426,7 @@ impl NetworkTracker {
     }
   }
 
-  fn build_response(&self, session: Option<&Arc<str>>, open: &Open, told: &ToldResponse, request_id: &str) -> Response {
+  fn build_response(&self, session: Option<&str>, open: &Open, told: &ToldResponse, request_id: &str) -> Response {
     let headers: Headers = told.headers.clone().into_iter().collect();
     let port = told.remote_port.and_then(|port| u16::try_from(port).ok()).unwrap_or(0);
     let remote_addr = told
@@ -464,9 +470,9 @@ impl NetworkTracker {
     })
   }
 
-  fn make_response_body_fn(&self, session: Option<&Arc<str>>, request_id: &str) -> BodyFn {
+  fn make_response_body_fn(&self, session: Option<&str>, request_id: &str) -> BodyFn {
     let transport = Arc::clone(&self.transport);
-    let session_id = session.cloned();
+    let session_id = session.map(str::to_owned);
     let request_id = request_id.to_string();
     Arc::new(move || {
       let transport = Arc::clone(&transport);
@@ -680,6 +686,7 @@ mod tests {
     tracker
       .on_request_will_be_sent(
         None,
+        None,
         &told(json!({
           "loaderId": "loader",
           "initiator": { "type": "script" },
@@ -761,7 +768,7 @@ mod tests {
       });
       self
         .tracker
-        .on_request_will_be_sent(None, &told(event), &self.log)
+        .on_request_will_be_sent(None, None, &told(event), &self.log)
         .await;
     }
 
@@ -773,7 +780,7 @@ mod tests {
       });
       self
         .tracker
-        .on_request_will_be_sent(None, &told(event), &self.log)
+        .on_request_will_be_sent(None, None, &told(event), &self.log)
         .await;
     }
 
@@ -1024,6 +1031,7 @@ mod tests {
 
     tracker
       .on_request_will_be_sent(
+        None,
         None,
         &told(json!({
           "loaderId": "loader",

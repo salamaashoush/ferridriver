@@ -44,7 +44,8 @@ impl CdpPage {
     // broadcast listeners before spawning tasks that feed them.
     self.shared.register_emitter_bridges();
 
-    tasks.push(self.spawn_session_event_listener(console_log));
+    tasks.push(self.spawn_session_event_listener(Arc::clone(&console_log), false));
+    let _ = self.console_log.set(console_log);
     tasks.push(Self::spawn_network_listener(
       Arc::clone(&self.network),
       self.session_id.clone(),
@@ -69,6 +70,7 @@ impl CdpPage {
       self.page_backref.clone(),
     ));
     tasks.extend(self.spawn_renderer_tracker());
+    self.hear_renderers();
     tasks.push(self.spawn_target_gone_listener());
 
     if let Ok(mut guard) = self.listener_tasks.lock() {
@@ -87,8 +89,12 @@ impl CdpPage {
   /// channels per CDP page. Async follow-ups (frame owner `DOM.getFrameOwner`
   /// and file-chooser `DOM.resolveNode`) are spawned per event so they never
   /// stall the receive loop.
-  fn spawn_session_event_listener(&self, console_log: Arc<RwLock<Vec<ConsoleMessage>>>) -> tokio::task::AbortHandle {
-    const METHODS: &[&str] = &[
+  pub(super) fn spawn_session_event_listener(
+    &self,
+    console_log: Arc<RwLock<Vec<ConsoleMessage>>>,
+    of_renderer: bool,
+  ) -> tokio::task::AbortHandle {
+    const OF_THE_PAGE: &[&str] = &[
       "Runtime.consoleAPICalled",
       "Runtime.exceptionThrown",
       "Page.loadEventFired",
@@ -100,10 +106,21 @@ impl CdpPage {
       "Page.frameNavigated",
       "Page.fileChooserOpened",
     ];
+    // Its loads are those of a child frame, and with it goes no page.
+    const OF_A_RENDERER: &[&str] = &[
+      "Runtime.consoleAPICalled",
+      "Runtime.exceptionThrown",
+      "Target.attachedToTarget",
+      "Target.detachedFromTarget",
+      "Page.frameAttached",
+      "Page.frameNavigated",
+      "Page.fileChooserOpened",
+    ];
     // Tapped here, not in the task: the tap delivers only what arrives
     // after it exists, and a task is not polled the moment it is
     // spawned. An event in between would never be seen.
-    let mut rx = self.transport.tap_event_methods(METHODS, self.session_id.as_deref());
+    let methods = if of_renderer { OF_A_RENDERER } else { OF_THE_PAGE };
+    let mut rx = self.transport.tap_event_methods(methods, self.session_id.as_deref());
     let transport = Arc::clone(&self.transport);
     let session_id = self.session_id.clone();
     let emitter = self.events.clone();
@@ -291,8 +308,17 @@ impl CdpPage {
     // Resolve backendNodeId -> AnyElement -> ElementHandle asynchronously so
     // rapid file-picker triggers never stall the session event loop.
     let manager_clone = file_chooser_manager.clone();
+    let frame = event.frame_id.clone();
     tokio::spawn(async move {
-      let Ok(element) = page.inner().resolve_backend_node(backend_node_id, "filechooser").await else {
+      let crate::backend::AnyPage::Cdp(cdp) = page.inner() else {
+        return;
+      };
+      let renderer = match &frame {
+        Some(frame) => cdp.page_for_frame(frame).await.ok().flatten(),
+        None => None,
+      };
+      let owner = renderer.as_deref().unwrap_or(cdp);
+      let Ok(element) = owner.resolve_backend_node(backend_node_id, "filechooser").await else {
         // Frame/context may have gone away mid-resolve; Playwright
         // has the same guard and silently returns.
         return;
@@ -373,28 +399,45 @@ impl CdpPage {
     navigations: Arc<crate::backend::navigation::Navigations>,
     emitter: crate::events::EventEmitter,
   ) -> tokio::task::AbortHandle {
-    // `Page` rides the same tap so a document's commit is seen in wire
-    // order after its request: that is what lets a navigation waiter
-    // tell "no request" from "request not processed yet".
-    let mut rx = tracker
-      .transport()
-      .tap_event_domains(&["Network", "Page"], session_id.as_deref());
+    // One tap for the page, its frames and its workers: the request for the
+    // document of a frame starts in the session of its parent and ends in its
+    // own. The page's documents ride along, so that each commit is seen after
+    // its request.
+    let mut rx = tracker.transport().tap_requests(session_id.as_deref());
     navigations.follow_requests();
     tokio::spawn(async move {
-      while let Some(message) = next_of(&mut rx, session_id.as_deref()).await {
+      // The frame each other session belongs to.
+      let mut frames: FxHashMap<String, String> = FxHashMap::default();
+      while let Some(message) = rx.recv().await {
+        let session = message.session();
+        let frame = session.and_then(|session| frames.get(session)).cloned();
+        if frame.is_none() && session != session_id.as_deref() {
+          continue;
+        }
         let Some(event) = message.event() else { continue };
         match event {
+          CdpEvent::TargetAttachedToTarget(event) => {
+            let target = &event.target_info;
+            let frame = match target.r#type.as_str() {
+              "iframe" => target.target_id.clone(),
+              _ => frame.unwrap_or_else(|| tracker.main_frame().to_string()),
+            };
+            frames.insert(event.session_id.clone(), frame);
+          },
+          CdpEvent::TargetDetachedFromTarget(event) => {
+            frames.remove(&event.session_id);
+          },
           CdpEvent::PageFrameNavigated(event) if event.frame.parent_id.is_none() => {
             navigations.shown(&event.frame.loader_id);
           },
           CdpEvent::NetworkRequestWillBeSent(event) => {
             tracker
-              .on_request_will_be_sent(session_id.as_ref(), event, &network_log)
+              .on_request_will_be_sent(session, frame.as_deref(), event, &network_log)
               .await;
           },
           CdpEvent::NetworkRequestWillBeSentExtraInfo(event) => tracker.on_request_extra_info(event).await,
           CdpEvent::NetworkRequestServedFromCache(event) => tracker.on_served_from_cache(event),
-          CdpEvent::NetworkResponseReceived(event) => tracker.on_response_received(session_id.as_ref(), event).await,
+          CdpEvent::NetworkResponseReceived(event) => tracker.on_response_received(session, event).await,
           CdpEvent::NetworkResponseReceivedExtraInfo(event) => tracker.on_response_extra_info(event).await,
           CdpEvent::NetworkLoadingFinished(event) => tracker.on_loading_finished(event).await,
           CdpEvent::NetworkLoadingFailed(event) => tracker.on_loading_failed(event).await,
