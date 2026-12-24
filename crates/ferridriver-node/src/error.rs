@@ -1,17 +1,13 @@
 //! Bridge from core [`FerriError`] to `napi::Error`.
 //!
-//! napi-rs's `Status` enum is closed (no `Custom` variant), so we cannot set
-//! an arbitrary `error.code` on the JS side. Instead we follow the same
-//! convention Playwright uses for its TypeScript errors: prefix the message
-//! with `"<ErrorName>: "` for the distinguishable variants. A small TS
-//! wrapper in `crates/ferridriver-types/packages/test` then parses the prefix and
-//! rethrows a real class instance (`class TimeoutError extends Error`),
-//! giving JS consumers both `err instanceof TimeoutError` and
-//! `err.name === 'TimeoutError'` — parity with Playwright.
+//! napi-rs's `Status` enum is closed (no `Custom` variant), so an error
+//! cannot say what it is but in its message, which starts with
+//! `"<ErrorName>: "` where Playwright has a class. The class wrapper in
+//! [`crate::abort`] turns that into `error.name === 'TimeoutError'` and a
+//! message without the prefix.
 //!
-//! Unnamed variants (`Backend`, `Io`, etc.) pass through unprefixed; they
-//! surface as plain `Error` on the JS side, which matches Playwright's
-//! behaviour for non-class errors.
+//! Unnamed variants (`Backend`, `Io`, etc.) surface as a plain `Error`,
+//! as Playwright's own do.
 //!
 //! The orphan rule prevents `impl From<FerriError> for napi::Error` in this
 //! crate, so we expose [`to_napi`] plus the [`IntoNapi`] extension trait.

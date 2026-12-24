@@ -1,4 +1,8 @@
-//! Playwright's `signal` option on every method that takes an option bag.
+//! What only the JS side can give a method: Playwright's `signal` option,
+//! and errors told apart by `name`.
+//!
+//! [`crate::error`] names an error in its message, since a napi error has no
+//! other place for it. The wrapped method moves the name to `error.name`.
 //!
 //! The JS `AbortSignal` cannot cross into the tokio task a method runs
 //! on, so each class prototype's methods are wrapped once at module
@@ -145,6 +149,28 @@ mod load {
   const WRAP_CLASSES: &str = r"((arm, exports) => {
   const text = reason =>
     reason !== null && typeof reason === 'object' && typeof reason.message === 'string' ? reason.message : String(reason);
+  const typed = (error, signal) => {
+    const [prefix, name] = (error instanceof Error && /^(TimeoutError|TargetClosedError|AbortError): /.exec(error.message)) || [];
+    if (!prefix) return error;
+    const { message, stack } = error;
+    error.name = name;
+    error.message = message.slice(prefix.length);
+    if (typeof stack === 'string') error.stack = stack.replace('Error: ' + message, () => message);
+    if (signal && name === 'AbortError') error.cause = signal.reason;
+    return error;
+  };
+  const settled = (call, signal) => {
+    let result;
+    try {
+      result = call();
+    } catch (error) {
+      throw typed(error, signal);
+    }
+    if (!(result instanceof Promise)) return result;
+    return result.catch(error => {
+      throw typed(error, signal);
+    });
+  };
   const wrap = proto => {
     for (const key of Object.getOwnPropertyNames(proto)) {
       if (key === 'constructor') continue;
@@ -160,25 +186,15 @@ mod load {
             break;
           }
         }
-        if (at < 0) return original.apply(this, args);
+        if (at < 0) return settled(() => original.apply(this, args));
         const signal = args[at].signal;
         const { handle, fire } = arm(signal.aborted, signal.aborted ? text(signal.reason) : '');
         args[at] = { ...args[at], signal: handle };
-        const result = original.apply(this, args);
+        const result = settled(() => original.apply(this, args), signal);
         if (!(result instanceof Promise)) return result;
         const onAbort = () => fire(text(signal.reason));
         signal.addEventListener('abort', onAbort, { once: true });
-        return result.then(
-          value => {
-            signal.removeEventListener('abort', onAbort);
-            return value;
-          },
-          error => {
-            signal.removeEventListener('abort', onAbort);
-            if (error instanceof Error && error.message.startsWith('AbortError: ')) error.cause = signal.reason;
-            throw error;
-          },
-        );
+        return result.finally(() => signal.removeEventListener('abort', onAbort));
       } });
     }
   };

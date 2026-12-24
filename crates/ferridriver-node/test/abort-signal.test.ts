@@ -40,7 +40,8 @@ describe(`[${backend}] signal option`, () => {
     const reason = new Error("foo bar");
     controller.abort(reason);
     const error = (await promise) as Error;
-    expect(error.message).toStartWith("AbortError: foo bar");
+    expect(error.name).toBe("AbortError");
+    expect(error.message).toStartWith("foo bar");
     expect(error.message).toMatch(/Call log:[\s\S]*operation was aborted: foo bar/);
     expect(error.cause).toBe(reason);
   });
@@ -52,7 +53,8 @@ describe(`[${backend}] signal option`, () => {
     controller.abort("aborted by user");
     const error = (await promise.catch((e: Error) => e)) as Error;
     expect(error).toBeInstanceOf(Error);
-    expect(error.message).toStartWith("AbortError: aborted by user");
+    expect(error.name).toBe("AbortError");
+    expect(error.message).toStartWith("aborted by user");
     expect(error.cause).toBe("aborted by user");
   });
 
@@ -65,7 +67,8 @@ describe(`[${backend}] signal option`, () => {
       .locator("button")
       .click({ signal: controller.signal })
       .catch((e: Error) => e)) as Error;
-    expect(error.message).toStartWith("AbortError: The operation was aborted");
+    expect(error.name).toBe("AbortError");
+    expect(error.message).toStartWith("The operation was aborted");
     expect(error.cause).toBe(reason);
     expect(await page.evaluate("window.clicked")).toBeFalsy();
   });
@@ -78,7 +81,8 @@ describe(`[${backend}] signal option`, () => {
       setTimeout(() => controller.abort(reason), 200);
       const error = (await promise) as Error;
       expect(error).toBeInstanceOf(Error);
-      expect(error.message).toStartWith(`AbortError: ${reason}`);
+      expect(error.name).toBe("AbortError");
+      expect(error.message).toStartWith(`${reason}`);
       expect(error.cause).toBe(reason);
     };
     await aborted(signal => page.waitForSelector("#never", { signal, timeout: 0 }), "stop the selector");
@@ -107,7 +111,8 @@ describe(`[${backend}] signal option`, () => {
       const goto = page.goto(`http://127.0.0.1:${server.port}/held`, { signal: controller.signal }).catch((e: Error) => e);
       setTimeout(() => controller.abort(reason), 200);
       const error = (await goto) as Error;
-      expect(error.message).toStartWith("AbortError: navigation cancelled");
+      expect(error.name).toBe("AbortError");
+      expect(error.message).toStartWith("navigation cancelled");
       expect(error.cause).toBe(reason);
     } finally {
       release();
