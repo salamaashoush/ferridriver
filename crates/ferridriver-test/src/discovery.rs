@@ -352,43 +352,6 @@ fn attach_rust_hooks(suites: &mut rustc_hash::FxHashMap<String, TestSuite>) {
   }
 }
 
-/// Discover test files on disk using glob patterns.
-///
-/// # Errors
-///
-/// Returns an error if glob pattern is invalid.
-pub fn find_test_files(root: &str, patterns: &[String], ignore: &[String]) -> Result<Vec<String>, String> {
-  let mut files = Vec::new();
-
-  for pattern in patterns {
-    let full_pattern = if pattern.starts_with('/') || pattern.starts_with('.') {
-      pattern.clone()
-    } else {
-      format!("{root}/{pattern}")
-    };
-
-    let entries = glob::glob(&full_pattern).map_err(|e| format!("invalid glob pattern '{full_pattern}': {e}"))?;
-
-    for entry in entries {
-      let path = entry.map_err(|e| format!("glob error: {e}"))?;
-      let path_str = path.display().to_string();
-
-      // Check ignore patterns.
-      let ignored = ignore
-        .iter()
-        .any(|ig| glob::Pattern::new(ig).is_ok_and(|p| p.matches(&path_str)));
-
-      if !ignored {
-        files.push(path_str);
-      }
-    }
-  }
-
-  files.sort();
-  files.dedup();
-  Ok(files)
-}
-
 /// Apply grep, tag, and other filters to a test plan.
 fn apply_filters(mut plan: TestPlan, _config: &TestConfig) -> TestPlan {
   // Grep is applied at runtime via CLI, not from config file typically.

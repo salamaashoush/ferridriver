@@ -379,15 +379,6 @@ impl FeatureSet {
     Ok(Self { features: vec![parsed] })
   }
 
-  /// Discover and parse in one step.
-  ///
-  /// # Errors
-  ///
-  /// As [`Self::discover`] and [`Self::parse`].
-  pub fn discover_and_parse(patterns: &[String], ignore: &[FilePattern]) -> Result<Self> {
-    Self::discover_and_parse_with_language(patterns, ignore, None)
-  }
-
   /// Discover and parse `.feature` files with an optional default Gherkin language.
   ///
   /// # Errors

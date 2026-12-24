@@ -124,15 +124,6 @@ impl CachedPayload {
     }
   }
 
-  /// Unwrap the [`CompiledBundle`] if this entry is [`Self::Module`].
-  #[must_use]
-  pub fn as_module(&self) -> Option<&Arc<CompiledBundle>> {
-    match self {
-      Self::Module(bundle) => Some(bundle),
-      _ => None,
-    }
-  }
-
   /// Unwrap the prepared script source if this entry is [`Self::Script`].
   #[must_use]
   pub fn as_script(&self) -> Option<&Arc<str>> {

@@ -26,7 +26,6 @@ pub mod types;
 pub mod verify;
 
 use std::fmt::Write as _;
-use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -926,12 +925,6 @@ pub fn write_flow(out: &mut String, flow: &flow::Flow, pin: &Annotation) {
     pin.note.trim()
   };
   let _ = writeln!(out, "- As a test:\n\n```ts\n{}\n```", flow.code(title).trim_end());
-}
-
-/// Read an artifact image from disk if present.
-#[must_use]
-pub fn read_batch_image(path: Option<&Path>) -> Option<Vec<u8>> {
-  std::fs::read(path?).ok()
 }
 
 /// Refuse a page nobody could annotate.

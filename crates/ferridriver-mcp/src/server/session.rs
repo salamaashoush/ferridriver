@@ -958,16 +958,6 @@ impl McpServer {
     page
   }
 
-  /// Get raw `AnyPage` (for low-level ops that Page doesn't cover yet).
-  ///
-  /// # Errors
-  ///
-  /// Returns an error if the browser instance cannot be launched or the active page
-  /// for the given context cannot be retrieved.
-  pub async fn raw_page(&self, context: &str) -> Result<AnyPage, ErrorData> {
-    Box::pin(self.ensure_active_page(context)).await
-  }
-
   /// Get a `Page` and `BrowserContext` for a session in a single operation.
   ///
   /// This is the primary entry point for BDD integration -- provides both

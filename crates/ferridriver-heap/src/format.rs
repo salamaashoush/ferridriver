@@ -13,7 +13,6 @@
 //! an error rather than a default, because guessing produces a graph
 //! that parses and means nothing.
 
-use rustc_hash::FxHashMap;
 use serde::Deserialize;
 
 use crate::error::{HeapError, Result};
@@ -612,17 +611,6 @@ impl Snapshot {
       )));
     }
     Ok(index / self.node_layout.field_count)
-  }
-
-  /// String index -> the first ordinal that uses it, for the naming
-  /// rules that look strings up rather than nodes.
-  #[must_use]
-  pub fn string_index(&self) -> FxHashMap<&str, usize> {
-    let mut out = FxHashMap::default();
-    for (at, value) in self.strings.iter().enumerate() {
-      out.entry(value.as_str()).or_insert(at);
-    }
-    out
   }
 }
 

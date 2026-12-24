@@ -192,22 +192,6 @@ pub fn usize_to_f64(v: usize) -> f64 {
   u64_to_f64(u64::try_from(v).unwrap_or(u64::MAX))
 }
 
-/// A duration in whole milliseconds as the JS `number` it crosses as.
-#[expect(
-  clippy::cast_precision_loss,
-  reason = "a JS number is an f64; a value past 2^53 rounds exactly as it would in JS"
-)]
-#[must_use]
-pub fn duration_ms_to_f64(d: std::time::Duration) -> f64 {
-  d.as_millis() as f64
-}
-
-/// A duration in whole milliseconds, saturating at `u64::MAX`.
-#[must_use]
-pub fn duration_ms_to_u64(d: std::time::Duration) -> u64 {
-  u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
-}
-
 /// Parse a `waitForEvent`-style trailing argument: a bare timeout
 /// number (documented ferridriver extension) or Playwright's
 /// `{ timeout }` options bag. Returns `None` when omitted so callers

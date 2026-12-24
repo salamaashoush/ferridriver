@@ -19,7 +19,6 @@ use crate::feature::FeatureSet;
 use crate::hook::HookPoint;
 use crate::registry::StepRegistry;
 use crate::scenario::{self, ScenarioExecution, ScenarioStep, StepStatus};
-use crate::step::MatchError;
 use crate::world::BrowserWorld;
 
 /// Translate parsed Gherkin features into a `TestPlan` for the core test runner.
@@ -639,66 +638,6 @@ pub fn ambiguous_step_message(text: &str, matches: &[crate::step::StepLocation],
     let _ = write!(msg, "\n  {}. {} ({})", i + 1, expr, loc);
   }
   msg
-}
-
-/// Execute a single BDD step: match against registry, extract params, call handler.
-///
-/// # Errors
-///
-/// When no definition matches (pending unless `strict`), several do, the handler fails,
-/// or it runs past `timeout`.
-pub async fn execute_bdd_step(
-  registry: &StepRegistry,
-  world: &mut BrowserWorld,
-  text: &str,
-  step: &ScenarioStep,
-  timeout: Duration,
-  strict: bool,
-) -> Result<(), crate::step::StepError> {
-  // Match step text against registry.
-  let step_match = match registry.find_match(text) {
-    Ok(m) => m,
-    Err(MatchError::Undefined { text: t, suggestions }) => {
-      let msg = undefined_step_message(step, &t, &suggestions);
-      if strict {
-        return Err(crate::step::StepError::from(msg));
-      }
-      return Err(crate::step::StepError::pending(msg));
-    },
-    Err(MatchError::Ambiguous {
-      text: t,
-      matches,
-      expressions,
-    }) => {
-      return Err(crate::step::StepError::from(ambiguous_step_message(
-        &t,
-        &matches,
-        &expressions,
-      )));
-    },
-    Err(e @ MatchError::ParamParse { .. }) => {
-      return Err(crate::step::StepError::from(e.to_string()));
-    },
-  };
-
-  // Prepare data table and docstring.
-  let table_data = step.table.as_ref();
-  let docstring = step.docstring.as_deref();
-
-  // Execute with timeout.
-  let handler = &step_match.def.handler;
-  let params = step_match.params;
-
-  let result = ferridriver::pause::run_within(timeout, handler(world, params, table_data, docstring)).await;
-
-  match result {
-    Ok(Ok(())) => Ok(()),
-    Ok(Err(e)) => Err(e),
-    Err(_) => Err(crate::step::StepError::from(format!(
-      "step timed out after {}ms",
-      timeout.as_millis()
-    ))),
-  }
 }
 
 /// Deterministic Fisher-Yates shuffle using a simple splitmix64 PRNG.

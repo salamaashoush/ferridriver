@@ -379,11 +379,6 @@ impl ProvenanceResolver {
     &self.source_maps
   }
 
-  /// Mutably borrow the internal [`SourceMapCache`].
-  pub fn source_maps_mut(&mut self) -> &mut SourceMapCache {
-    &mut self.source_maps
-  }
-
   /// Resolve all 3 tiers (Tier-1 source/handlers, Tier-2 CSS/tokens/box/layout, Tier-3 AX)
   /// for a DOM element identified by `backend_node_id`.
   pub(crate) async fn resolve_element(

@@ -13,7 +13,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Action, DomFingerprint, LocatorBundle};
+use crate::model::{Action, DomFingerprint};
 
 /// Minimum confidence required before emitting a candidate.
 const MIN_CONFIDENCE: f64 = 0.65;
@@ -612,28 +612,12 @@ fn format_get_by_text(text: &str) -> String {
   format!("getByText({})", js_single_quoted(text))
 }
 
-/// Helper to build a [`LocatorBundle`] with only semantic fields populated in
-/// tests and external callers.
-#[must_use]
-pub fn bundle_from_fingerprint(fp: &DomFingerprint, css: Option<String>) -> LocatorBundle {
-  LocatorBundle {
-    role: fp.aria_role.clone(),
-    name: fp.accessible_name.clone(),
-    label: element_label(fp).map(ToString::to_string),
-    test_id: element_test_id(fp).map(ToString::to_string),
-    placeholder: non_empty_attr(fp, "placeholder").map(ToString::to_string),
-    text: fp.accessible_name.clone(),
-    css,
-    tag: (!fp.tag.is_empty()).then(|| fp.tag.clone()),
-    landmark: fp.ancestor_roles.first().cloned(),
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use std::collections::BTreeMap;
 
   use super::*;
+  use crate::model::LocatorBundle;
 
   fn fp_with(
     tag: &str,

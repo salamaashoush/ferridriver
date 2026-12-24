@@ -813,12 +813,6 @@ impl ExtensionSnapshot {
   pub fn is_empty(&self) -> bool {
     self.hosts.values().all(HostRegistrations::is_empty)
   }
-
-  /// Why the file failed to evaluate under `host`, if it did.
-  #[must_use]
-  pub fn host_error(&self, host: &str) -> Option<&str> {
-    self.hosts.get(host).and_then(|h| h.error.as_deref())
-  }
 }
 
 /// Cache payload envelope. The snapshot's shape is going to grow, and a

@@ -12,13 +12,6 @@ pub mod recorder;
 
 pub use ferridriver_types::{OutputLanguage, Scaffold};
 
-/// The emitter that writes `language`'s script scaffolding around a body of
-/// recorded or echoed action lines.
-#[must_use]
-pub fn emitter_for_language(language: OutputLanguage) -> std::sync::Arc<dyn emitter::CodeEmitter> {
-  emitter_for(language, Scaffold::Script)
-}
-
 /// The emitter for an explicit [`OutputLanguage`] and [`Scaffold`].
 #[must_use]
 pub fn emitter_for(language: OutputLanguage, scaffold: Scaffold) -> std::sync::Arc<dyn emitter::CodeEmitter> {
@@ -212,27 +205,6 @@ impl RecordedAction {
 }
 
 impl Action {
-  /// The selector and its readable locator, for an action that targets an
-  /// element.
-  pub fn target_mut(&mut self) -> Option<(&mut String, &mut String)> {
-    match self {
-      Self::Click { selector, locator, .. }
-      | Self::Dblclick { selector, locator, .. }
-      | Self::Hover { selector, locator }
-      | Self::Fill { selector, locator, .. }
-      | Self::Press { selector, locator, .. }
-      | Self::Select { selector, locator, .. }
-      | Self::Check { selector, locator }
-      | Self::Uncheck { selector, locator }
-      | Self::Upload { selector, locator, .. }
-      | Self::AssertVisible { selector, locator }
-      | Self::AssertText { selector, locator, .. }
-      | Self::AssertValue { selector, locator, .. }
-      | Self::AssertChecked { selector, locator, .. } => Some((selector, locator)),
-      Self::Navigate { .. } | Self::AssertUrl { .. } | Self::AssertTitle { .. } => None,
-    }
-  }
-
   /// The selector of an action that targets an element.
   #[must_use]
   pub fn selector(&self) -> Option<&str> {

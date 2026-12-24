@@ -540,13 +540,6 @@ impl TestRunner {
     Ok(edits)
   }
 
-  /// Handle for cancelling an in-flight `execute` cooperatively (see
-  /// [`RunStop`]).
-  #[must_use]
-  pub fn stop_handle(&self) -> RunStop {
-    self.run_stop.clone()
-  }
-
   /// Append an additional reporter after construction (e.g., NAPI `ResultCollector`).
   pub fn add_reporter(&mut self, reporter: Box<dyn crate::reporter::Reporter>) {
     self.reporters.add(reporter);
@@ -633,11 +626,6 @@ impl TestRunner {
   /// Clear a previous cancellation before starting a new run.
   pub fn reset_stop(&self) {
     self.run_stop.reset();
-  }
-
-  /// Follow this run's traces as they are recorded (a UI is watching).
-  pub fn set_live_traces(&mut self, live: bool) {
-    self.live_traces = live;
   }
 
   /// Build the event bus for one run, wiring the configured reporters

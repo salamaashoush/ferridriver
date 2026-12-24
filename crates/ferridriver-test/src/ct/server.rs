@@ -70,39 +70,3 @@ impl ComponentServer {
     let _ = self.handle.await;
   }
 }
-
-/// The minimal HTML wrapper that loads a WASM component.
-/// Sets `data-mounted="true"` on body after WASM init completes.
-#[must_use]
-pub fn wasm_html_wrapper(wasm_js_path: &str) -> String {
-  format!(
-    r#"<!DOCTYPE html>
-<html>
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
-<body>
-<div id="app"></div>
-<script type="module">
-import init from './{wasm_js_path}';
-await init();
-document.body.setAttribute('data-mounted', 'true');
-</script>
-</body>
-</html>"#
-  )
-}
-
-/// The minimal HTML wrapper that loads a JS component (from Vite).
-/// The Vite dev server handles HMR and bundling; this just provides the shell.
-#[must_use]
-pub fn vite_html_wrapper(entry_path: &str) -> String {
-  format!(
-    r#"<!DOCTYPE html>
-<html>
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
-<body>
-<div id="app"></div>
-<script type="module" src="{entry_path}"></script>
-</body>
-</html>"#
-  )
-}

@@ -146,21 +146,3 @@ pub async fn unmount(page: &ferridriver::Page) -> Result<(), TestFailure> {
     })?;
   Ok(())
 }
-
-/// The browser-side JavaScript that sets up the import registry.
-/// Framework adapters append their `registerSource` after this.
-pub const INJECTED_REGISTRY_JS: &str = r"
-// ferridriver CT: import registry + component deserializer.
-window.__ferriRegistry = {};
-
-window.__ferriRegister = function(id, importFn) {
-  window.__ferriRegistry[id] = importFn;
-};
-
-// Resolve an importRef to the actual module.
-window.__ferriResolve = async function(ref) {
-  const loader = window.__ferriRegistry[ref.id];
-  if (!loader) throw new Error(`Component not registered: ${ref.id}`);
-  return await loader();
-};
-";

@@ -2297,25 +2297,6 @@ impl WarmWorker {
     }
   }
 
-  /// Convenience wrapper around [`Self::run_test`] for a standalone
-  /// [`crate::model::TestCase`] with no suite hooks (`attempt: 1`,
-  /// `SuiteMode::Parallel`).
-  pub async fn run_test_case(&mut self, test: crate::model::TestCase) -> SingleTestRun {
-    let suite_key = test
-      .id
-      .suite
-      .as_ref()
-      .map_or_else(|| test.id.file.clone(), |s| format!("{}::{s}", test.id.file));
-    let assignment = TestAssignment {
-      test,
-      attempt: 1,
-      suite_key,
-      hooks: Arc::new(Hooks::default()),
-      suite_mode: crate::model::SuiteMode::Parallel,
-    };
-    self.run_test(assignment).await
-  }
-
   /// Run `afterAll` for every activated suite, tear down fixture pools
   /// (including owned `FixtureScope::Global` fixtures), drain pre-warmed
   /// browser contexts, and close the browser handle cleanly.

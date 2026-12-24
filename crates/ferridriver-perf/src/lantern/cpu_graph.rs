@@ -8,7 +8,7 @@
 //! time. These nodes put that time back: each is one schedulable task,
 //! wired to the requests it waited on and the requests it started.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::event::{MILLIS_TO_MICROS, Micro, TraceEvent};
 use crate::handlers::network::NetworkRequest;
@@ -392,18 +392,4 @@ fn prune(graph: &mut Graph, node: NodeId) {
       graph.add_dependency(*dependent, *dependency);
     }
   }
-}
-
-/// Whether the graph has any main-thread work in it, for callers that
-/// report the difference.
-#[must_use]
-pub fn has_cpu_nodes(graph: &Graph) -> bool {
-  graph.nodes.iter().any(|node| matches!(node.kind, NodeKind::Cpu { .. }))
-}
-
-/// Nodes unreachable from the root contribute nothing and would only
-/// slow the simulation down.
-#[must_use]
-pub fn reachable_set(graph: &Graph) -> FxHashSet<NodeId> {
-  graph.reachable().into_iter().collect()
 }

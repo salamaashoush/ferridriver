@@ -49,11 +49,6 @@ pub struct GatedExtensions {
 }
 
 impl GatedExtensions {
-  /// Blocking issues only — the ones that held a package back.
-  pub fn blocking_issues(&self) -> impl Iterator<Item = &RequirementIssue> {
-    self.issues.iter().filter(|i| i.blocking)
-  }
-
   /// Issues worth reporting that did not block anything.
   pub fn warnings(&self) -> impl Iterator<Item = &RequirementIssue> {
     self.issues.iter().filter(|i| !i.blocking)

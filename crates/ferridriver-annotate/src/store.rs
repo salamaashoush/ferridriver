@@ -546,13 +546,6 @@ impl AnnotationStore {
       .cloned()
   }
 
-  /// Return the longest-waiting [`AnnotationBatchState::Pending`] batch.
-  #[must_use]
-  pub fn oldest_pending(&self) -> Option<AnnotationBatch> {
-    let guard = read(&self.state.batches);
-    guard.iter().find(|b| b.state == AnnotationBatchState::Pending).cloned()
-  }
-
   /// Look up a batch by its `id`.
   #[must_use]
   pub fn get(&self, batch_id: &str) -> Option<AnnotationBatch> {

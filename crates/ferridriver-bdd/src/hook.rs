@@ -141,30 +141,6 @@ impl HookRegistry {
     self.by_point[point.index()].iter().collect()
   }
 
-  /// Run all global hooks for a given point.
-  ///
-  /// `After*` hooks run to completion even if one fails, collecting all errors.
-  ///
-  /// # Errors
-  ///
-  /// The first error for `Before*` hooks, or all errors combined for `After*` hooks.
-  pub async fn run_global(&self, point: HookPoint) -> Result<()> {
-    let run_all = point.is_after();
-    let mut errors = Vec::new();
-    for hook in self.get_global(point) {
-      if let HookHandler::Global(handler) = &hook.handler
-        && let Err(e) = handler().await
-      {
-        if run_all {
-          errors.push(e);
-        } else {
-          return Err(e);
-        }
-      }
-    }
-    combine_hook_errors(errors)
-  }
-
   /// Run all scenario hooks for a given point with the given world and tags.
   ///
   /// Supports both world-aware (`HookHandler::Scenario`) and parameterless

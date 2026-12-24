@@ -99,23 +99,6 @@ pub fn json_field<'a>(data: &'a [u8], key: &[u8]) -> &'a [u8] {
   &[]
 }
 
-/// Extract numeric "id" field from CDP JSON. Returns 0 if not found.
-#[must_use]
-pub fn json_id(data: &[u8]) -> u64 {
-  let slice = json_field(data, b"id");
-  if slice.is_empty() {
-    return 0;
-  }
-  let mut n: u64 = 0;
-  for &c in slice {
-    if !c.is_ascii_digit() {
-      break;
-    }
-    n = n * 10 + u64::from(c - b'0');
-  }
-  n
-}
-
 /// Strip surrounding quotes from a JSON string value. Returns empty if not
 /// a quoted string.
 #[must_use]

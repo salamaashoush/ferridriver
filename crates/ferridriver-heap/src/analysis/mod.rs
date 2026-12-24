@@ -232,11 +232,6 @@ impl Analysis {
     self.flags[ordinal] & FLAG_DETACHED_DOM_TREE_NODE != 0
   }
 
-  #[must_use]
-  pub fn is_page_object(&self, ordinal: usize) -> bool {
-    self.flags[ordinal] & FLAG_PAGE_OBJECT != 0
-  }
-
   /// The name `DevTools` shows, which is the raw name only for the
   /// nodes that need no help.
   ///

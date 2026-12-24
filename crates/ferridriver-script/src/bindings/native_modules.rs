@@ -221,12 +221,6 @@ fn seal_aliases() {
   ALIASES_SEALED.store(true, std::sync::atomic::Ordering::Release);
 }
 
-/// Whether the alias table has been read by a resolver / cache key yet.
-#[must_use]
-pub fn aliases_sealed() -> bool {
-  ALIASES_SEALED.load(std::sync::atomic::Ordering::Acquire)
-}
-
 #[must_use]
 pub fn module_aliases() -> Arc<[(String, String)]> {
   MODULE_ALIASES
@@ -247,36 +241,6 @@ pub fn canonical_native_name(specifier: &str) -> Option<String> {
     .iter()
     .find(|(from, _)| from == specifier)
     .map(|(_, to)| to.clone())
-}
-
-/// True when the specifier is served natively (directly or via alias) —
-/// the single predicate the rolldown externals check.
-#[must_use]
-pub fn is_native_specifier(specifier: &str) -> bool {
-  canonical_native_name(specifier).is_some()
-}
-
-/// Stable fingerprint of the alias map, folded into every bundle cache
-/// key: adding or removing an alias flips a specifier between "external
-/// bare import" and "resolved into the chunk", which changes the output
-/// for byte-identical inputs.
-#[must_use]
-pub fn alias_fingerprint() -> u64 {
-  use std::hash::{Hash, Hasher};
-  // Sorted: the table is merged from several sources, so declaration
-  // order varies between runs that mean exactly the same thing — and an
-  // order-sensitive fingerprint would invalidate every cached bundle.
-  // Reading it seals the table (a bundle keyed now must not be served
-  // under a table that changes afterwards).
-  seal_aliases();
-  let mut entries: Vec<(String, String)> = module_aliases().to_vec();
-  entries.sort();
-  let mut h = std::collections::hash_map::DefaultHasher::new();
-  for (from, to) in &entries {
-    from.hash(&mut h);
-    to.hash(&mut h);
-  }
-  h.finish()
 }
 
 /// Register ferridriver's modules and the configured aliases into the

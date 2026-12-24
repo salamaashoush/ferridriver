@@ -461,27 +461,6 @@ impl TestInfo {
     std::future::ready(self.open_handle_step(title, category, None, location))
   }
 
-  /// Begin a nested step (child of a parent step).
-  pub fn begin_child_step(
-    &self,
-    title: impl Into<String>,
-    category: StepCategory,
-    parent_step_id: &str,
-  ) -> impl std::future::Future<Output = StepHandle> {
-    std::future::ready(self.open_handle_step(title, category, Some(parent_step_id), None))
-  }
-
-  /// [`Self::begin_child_step`] with the child's own source location.
-  pub fn begin_child_step_at(
-    &self,
-    title: impl Into<String>,
-    category: StepCategory,
-    parent_step_id: &str,
-    location: Option<StepLocation>,
-  ) -> impl std::future::Future<Output = StepHandle> {
-    std::future::ready(self.open_handle_step(title, category, Some(parent_step_id), location))
-  }
-
   /// A step its opener holds and ends itself (a hook, a BDD step). While
   /// it is open, steps opened through [`Self::open_step_now`] with no
   /// scoped step inside it belong to it — Playwright's

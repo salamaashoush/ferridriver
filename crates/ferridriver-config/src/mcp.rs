@@ -583,13 +583,6 @@ impl McpConfig {
     self.routing().resolve_connect(instance)
   }
 
-  /// Drop every cached instance-command result. For an operator whose
-  /// environment changed (new DNS mapping, restarted browser) and who
-  /// should not have to wait out the TTL.
-  pub fn flush_command_cache(&self) {
-    self.command_cache.flush();
-  }
-
   /// MCP server display name from config or the default.
   #[must_use]
   pub fn server_name(&self) -> &str {

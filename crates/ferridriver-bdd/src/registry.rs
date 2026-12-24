@@ -159,14 +159,6 @@ impl StepRegistry {
     registry
   }
 
-  /// Eagerly build the two-tier step matching index.
-  ///
-  /// Calling this is optional; [`Self::find_match`] builds and caches the index
-  /// lazily on first use.
-  pub fn compile_index(&self) {
-    let _ = self.get_or_build_index();
-  }
-
   fn get_or_build_index(&self) -> &StepIndex {
     self.index.get_or_init(|| StepIndex::build(&self.steps))
   }
