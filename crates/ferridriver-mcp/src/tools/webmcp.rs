@@ -7,8 +7,10 @@ use crate::params::{WebMcpCallParams, WebMcpSource, WebMcpToolsParams};
 use crate::server::McpServer;
 use aws_lc_rs::hmac;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use ferridriver::FerriError;
 use ferridriver::Page;
-use ferridriver::page_tools::PageToolGroup;
+use ferridriver::action_gate::canonical_input_hash;
+use ferridriver::page_tools::{PageTool, PageToolGroup};
 use ferridriver::web_mcp::{WebMcpOptions, WebMcpTool};
 use rmcp::{
   ErrorData,
@@ -301,55 +303,6 @@ fn signing_message(nonce_hex: &str, expires_at: u64, session: &str, tool_name: &
   format!("{HMAC_DOMAIN}\0{nonce_hex}\0{expires_at}\0{session}\0{tool_name}\0{input_hash}")
 }
 
-/// Deterministic SHA-256 hex digest of a JSON value with recursively sorted
-/// object keys, so `{ "a": 1, "b": 2 }` and `{ "b": 2, "a": 1 }` hash
-/// identically.
-#[must_use]
-pub fn canonical_input_hash(value: &serde_json::Value) -> String {
-  let mut buf = String::new();
-  write_canonical_json(value, &mut buf);
-  let digest: [u8; 32] = Sha256::digest(buf.as_bytes()).into();
-  encode_hex(&digest)
-}
-
-fn write_canonical_json(value: &serde_json::Value, out: &mut String) {
-  match value {
-    serde_json::Value::Object(map) => {
-      let mut keys: Vec<&String> = map.keys().collect();
-      keys.sort();
-      out.push('{');
-      for (idx, key) in keys.into_iter().enumerate() {
-        if idx > 0 {
-          out.push(',');
-        }
-        let escaped = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_owned());
-        out.push_str(&escaped);
-        out.push(':');
-        if let Some(child) = map.get(key) {
-          write_canonical_json(child, out);
-        } else {
-          out.push_str("null");
-        }
-      }
-      out.push('}');
-    },
-    serde_json::Value::Array(items) => {
-      out.push('[');
-      for (idx, item) in items.iter().enumerate() {
-        if idx > 0 {
-          out.push(',');
-        }
-        write_canonical_json(item, out);
-      }
-      out.push(']');
-    },
-    other => {
-      let serialized = serde_json::to_string(other).unwrap_or_else(|_| "null".to_owned());
-      out.push_str(&serialized);
-    },
-  }
-}
-
 fn encode_hex(bytes: &[u8]) -> String {
   let mut out = String::with_capacity(bytes.len() * 2);
   for b in bytes {
@@ -384,25 +337,20 @@ fn format_json_value(value: &serde_json::Value) -> String {
   serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
 }
 
-async fn execute_devtools_3p(
-  page: &Arc<Page>,
-  name: &str,
-  input: Option<serde_json::Value>,
-) -> ferridriver::Result<serde_json::Value> {
-  match page.execute_developer_tool(name, input.clone()).await {
-    Ok(val) => Ok(val),
-    Err(first_err) => {
-      // `window.__dtmcp` is populated by `developer_tools()`. If the caller
-      // jumped straight to `webmcp_call` without listing tools first, run
-      // discovery once and retry when the tool is present.
-      if let Ok(groups) = page.developer_tools().await
-        && groups.iter().any(|g| g.tools.iter().any(|t| t.name == name))
-      {
-        return page.execute_developer_tool(name, input).await;
-      }
-      Err(first_err)
-    },
-  }
+/// What a developer tool says of itself, of those a page offers.
+fn developer_tool<'a>(groups: &'a [PageToolGroup], name: &str) -> Option<&'a PageTool> {
+  groups
+    .iter()
+    .flat_map(|group| &group.tools)
+    .find(|tool| tool.name == name)
+}
+
+fn is_consequential(tool: &PageTool) -> bool {
+  let hints = tool.annotations.as_ref();
+  hints
+    .and_then(|hints| hints.get("consequential"))
+    .and_then(serde_json::Value::as_bool)
+    == Some(true)
 }
 
 #[tool_router(router = webmcp_router, vis = "pub")]
@@ -460,74 +408,45 @@ impl McpServer {
   async fn webmcp_call(&self, Parameters(p): Parameters<WebMcpCallParams>) -> Result<CallToolResult, ErrorData> {
     self
       .on_page(p.session.as_opt(), async |page, s| {
-        let input_map = p.input.unwrap_or_default();
-        let input_value = serde_json::Value::Object(input_map.clone());
-        let confirm_consequential = self.config.confirm_consequential();
-        let has_action_gate = page.action_gate().await.is_some();
-        let require_precall_check = confirm_consequential || has_action_gate;
+        let input = serde_json::Value::Object(p.input.unwrap_or_default());
+        // Core asks the context's gate about every call, which then stands in
+        // for the confirmation below.
+        let gated = page.action_gate().await.is_some();
+        let confirm = self.config.confirm_consequential() && !gated;
+        let token = p.confirmation_token.as_deref();
+        let any_source = p.source.is_none() && p.frame.is_none();
 
         if p.source == Some(WebMcpSource::DevTools3p) {
-          if require_precall_check {
-            // Fail closed: never invoke a 3P developer tool without verified
-            // discovery metadata when an ActionGate or consequential confirmation
-            // policy is active.
-            let groups = page.developer_tools().await.map_err(|e| {
+          let listed = if gated {
+            Ok(Vec::new())
+          } else {
+            page.developer_tools().await
+          };
+          if confirm {
+            // Fail closed: a tool nothing is known of is not called.
+            let unverified = |why: String| {
               Self::err(format!(
-                "Cannot verify safety annotations for 3P developer tool \"{}\": pre-call discovery failed ({e})",
+                "Cannot verify safety annotations for 3P developer tool \"{}\": {why}",
                 p.name
               ))
-            })?;
-            let tool = groups
-              .into_iter()
-              .flat_map(|g| g.tools)
-              .find(|t| t.name == p.name)
-              .ok_or_else(|| {
-                Self::err(format!(
-                  "Cannot verify safety annotations for 3P developer tool \"{}\": tool not found during pre-call discovery",
-                  p.name
-                ))
-              })?;
-            let consequential_hint = tool
-              .annotations
-              .as_ref()
-              .and_then(|a| a.get("consequential"))
-              .and_then(serde_json::Value::as_bool);
-            let page_url = page.url();
-            if has_action_gate {
-              if let Some(challenge) = self
-                .evaluate_page_action_gate(
-                  &page,
-                  &p.name,
-                  &page_url,
-                  Some(&tool.description),
-                  consequential_hint,
-                  &input_value,
-                )
-                .await?
-              {
-                return Ok(challenge);
-              }
-            } else if confirm_consequential
-              && consequential_hint == Some(true)
+            };
+            let groups = listed.map_err(|e| unverified(format!("pre-call discovery failed ({e})")))?;
+            let tool = developer_tool(&groups, &p.name)
+              .ok_or_else(|| unverified("tool not found during pre-call discovery".to_owned()))?;
+            if is_consequential(tool)
               && let Some(challenge) = self.check_consequential_confirmation(
                 &s,
                 &p.name,
-                &page_url,
+                &page.url(),
                 Some(&tool.description),
-                &input_value,
-                p.confirmation_token.as_deref(),
+                &input,
+                token,
               )?
             {
               return Ok(challenge);
             }
           }
-
-          let params_val = if input_map.is_empty() { None } else { Some(input_value) };
-          let val = execute_devtools_3p(&page, &p.name, params_val)
-            .await
-            .map_err(Self::err)?;
-          let body = self.maybe_wrap_untrusted(&page.url(), format_json_value(&val));
-          return Ok(self.ok_text(body));
+          return self.call_developer_tool(&page, &p.name, input).await;
         }
 
         let (webmcp, all_frames) = match p.frame.as_deref() {
@@ -541,235 +460,165 @@ impl McpServer {
           },
           None => (page.webmcp(), true),
         };
+        let options = WebMcpOptions {
+          timeout: p.timeout,
+          all_frames,
+        };
 
-        if require_precall_check {
+        if confirm {
           // Fail closed when pre-call discovery fails or returns no matching tool.
-          let webmcp_disc = webmcp
-            .tools(WebMcpOptions {
-              timeout: p.timeout,
-              all_frames,
-            })
-            .await;
-
-          let matched_webmcp = match &webmcp_disc {
-            Ok(tools) => tools.iter().find(|t| t.name == p.name).cloned(),
-            Err(_) => None,
+          let discovered = webmcp.tools(options).await;
+          let unverified = |what: &str, why: String| {
+            Self::err(format!(
+              "Cannot verify safety annotations for {what} tool \"{}\": {why}",
+              p.name
+            ))
           };
-
-          if let Some(tool) = matched_webmcp {
+          let known = discovered
+            .as_ref()
+            .ok()
+            .and_then(|tools| tools.iter().find(|tool| tool.name == p.name));
+          if let Some(tool) = known {
             let page_url = page.url();
-            let origin = origin_label(
-              tool.origin.as_deref(),
-              if tool.frame.url.is_empty() {
-                &page_url
-              } else {
-                &tool.frame.url
-              },
-            );
-            let consequential_hint = tool.annotations.as_ref().and_then(|a| a.consequential);
-            if has_action_gate {
-              if let Some(challenge) = self
-                .evaluate_page_action_gate(
-                  &page,
-                  &p.name,
-                  &origin,
-                  Some(&tool.description),
-                  consequential_hint,
-                  &input_value,
-                )
-                .await?
-              {
-                return Ok(challenge);
-              }
-            } else if confirm_consequential
-              && consequential_hint == Some(true)
-              && let Some(challenge) = self.check_consequential_confirmation(
-                &s,
-                &p.name,
-                &origin,
-                Some(&tool.description),
-                &input_value,
-                p.confirmation_token.as_deref(),
-              )?
+            let frame_url = Some(&tool.frame.url).filter(|url| !url.is_empty()).unwrap_or(&page_url);
+            let origin = origin_label(tool.origin.as_deref(), frame_url);
+            if tool.annotations.as_ref().and_then(|hints| hints.consequential) == Some(true)
+              && let Some(challenge) =
+                self.check_consequential_confirmation(&s, &p.name, &origin, Some(&tool.description), &input, token)?
             {
               return Ok(challenge);
             }
-          } else if p.source.is_none() && p.frame.is_none() {
-            // Auto mode: check 3P developer tools before failing closed.
-            let groups = page.developer_tools().await.map_err(|dt_err| {
-              let webmcp_note = match &webmcp_disc {
-                Err(e) => format!("WebMCP: {e}; "),
-                Ok(_) => String::new(),
-              };
-              Self::err(format!(
-                "Cannot verify safety annotations for page tool \"{}\": pre-call discovery failed ({webmcp_note}3P DevTools: {dt_err})",
-                p.name
-              ))
+          } else if any_source {
+            let groups = page.developer_tools().await.map_err(|error| {
+              let webmcp = discovered
+                .as_ref()
+                .err()
+                .map_or_else(String::new, |e| format!("WebMCP: {e}; "));
+              unverified(
+                "page",
+                format!("pre-call discovery failed ({webmcp}3P DevTools: {error})"),
+              )
             })?;
-            let tool = groups
-              .into_iter()
-              .flat_map(|g| g.tools)
-              .find(|t| t.name == p.name)
-              .ok_or_else(|| {
-                let reason = match &webmcp_disc {
-                  Err(e) => format!("WebMCP discovery failed ({e}) and tool not found in 3P developer tools"),
-                  Ok(_) => "tool not found during pre-call discovery".to_owned(),
-                };
-                Self::err(format!(
-                  "Cannot verify safety annotations for page tool \"{}\": {reason}",
-                  p.name
-                ))
-              })?;
-            let consequential_hint = tool
-              .annotations
-              .as_ref()
-              .and_then(|a| a.get("consequential"))
-              .and_then(serde_json::Value::as_bool);
-            let page_url = page.url();
-            if has_action_gate {
-              if let Some(challenge) = self
-                .evaluate_page_action_gate(
-                  &page,
-                  &p.name,
-                  &page_url,
-                  Some(&tool.description),
-                  consequential_hint,
-                  &input_value,
-                )
-                .await?
-              {
-                return Ok(challenge);
-              }
-            } else if confirm_consequential
-              && consequential_hint == Some(true)
+            let tool = developer_tool(&groups, &p.name).ok_or_else(|| {
+              let why = match &discovered {
+                Err(e) => format!("WebMCP discovery failed ({e}) and tool not found in 3P developer tools"),
+                Ok(_) => "tool not found during pre-call discovery".to_owned(),
+              };
+              unverified("page", why)
+            })?;
+            if is_consequential(tool)
               && let Some(challenge) = self.check_consequential_confirmation(
                 &s,
                 &p.name,
-                &page_url,
+                &page.url(),
                 Some(&tool.description),
-                &input_value,
-                p.confirmation_token.as_deref(),
+                &input,
+                token,
               )?
             {
               return Ok(challenge);
             }
-            let params_val = if input_map.is_empty() { None } else { Some(input_value) };
-            let val = page
-              .execute_developer_tool(&p.name, params_val)
-              .await
-              .map_err(Self::err)?;
-            let body = self.maybe_wrap_untrusted(&page.url(), format_json_value(&val));
-            return Ok(self.ok_text(body));
+            return self.call_developer_tool(&page, &p.name, input).await;
           } else {
-            return match webmcp_disc {
-              Err(e) => Err(Self::err(format!(
-                "Cannot verify safety annotations for WebMCP tool \"{}\": pre-call discovery failed ({e})",
-                p.name
-              ))),
-              Ok(_) => Err(Self::err(format!(
-                "Cannot verify safety annotations for WebMCP tool \"{}\": tool not found during pre-call discovery",
-                p.name
-              ))),
+            let why = match discovered {
+              Err(e) => format!("pre-call discovery failed ({e})"),
+              Ok(_) => "tool not found during pre-call discovery".to_owned(),
             };
+            return Err(unverified("WebMCP", why));
           }
         }
 
-        let input_arg = ferridriver::protocol::argument_from_serde(&input_map).map_err(Self::err)?;
-        let webmcp_res = webmcp
-          .call_tool(
-            &p.name,
-            input_arg,
-            WebMcpOptions {
-              timeout: p.timeout,
-              all_frames,
-            },
-          )
-          .await;
-
-        match webmcp_res {
+        let argument = ferridriver::protocol::argument_from_serde(&input).map_err(Self::err)?;
+        let error = match webmcp.call_tool(&p.name, argument, options).await {
           Ok(result) => {
             let text = result
               .to_json_like()
               .map_or_else(|| "undefined".to_owned(), |value| format_json_value(&value));
             let body = self.maybe_wrap_untrusted(&page.url(), text);
-            Ok(self.ok_text(body))
+            return Ok(self.ok_text(body));
           },
-          Err(webmcp_err) if p.source.is_none() && p.frame.is_none() => {
-            if let Ok(groups) = page.developer_tools().await
-              && groups.iter().flat_map(|g| &g.tools).any(|t| t.name == p.name)
-            {
-              let params_val = if input_map.is_empty() { None } else { Some(input_value) };
-              let val = page
-                .execute_developer_tool(&p.name, params_val)
-                .await
-                .map_err(Self::err)?;
-              let body = self.maybe_wrap_untrusted(&page.url(), format_json_value(&val));
-              return Ok(self.ok_text(body));
-            }
-            Err(Self::err(webmcp_err))
-          },
-          Err(webmcp_err) => Err(Self::err(webmcp_err)),
+          Err(error) => error,
+        };
+        let stopped = matches!(error, FerriError::ActionDenied { .. } | FerriError::ApprovalRequired(_));
+        // Only a name WebMCP does not know is looked for elsewhere: a tool that
+        // was turned down or failed is not swapped for another one, and what was
+        // confirmed above is the tool that was found there.
+        let listed = webmcp.tools(options).await.unwrap_or_default();
+        let known = listed.iter().find(|tool| tool.name == p.name);
+        if any_source
+          && !confirm
+          && !stopped
+          && known.is_none()
+          && let Ok(groups) = page.developer_tools().await
+          && developer_tool(&groups, &p.name).is_some()
+        {
+          return self.call_developer_tool(&page, &p.name, input).await;
         }
+        self.refused(&p.name, known.map(|tool| tool.description.as_str()), input, error)
       })
       .await
   }
 }
 
 impl McpServer {
-  /// Consult any attached context [`ferridriver::action_gate::ActionGate`]
-  /// directly — always invoked whenever an `ActionGate` is attached to the
-  /// context, even when `confirm_consequential == false` or the tool omitted
-  /// `consequential: true`.
-  async fn evaluate_page_action_gate(
+  async fn call_developer_tool(
     &self,
     page: &Arc<Page>,
-    tool_name: &str,
-    frame_origin: &str,
-    description: Option<&str>,
-    consequential_hint: Option<bool>,
-    input: &serde_json::Value,
-  ) -> Result<Option<CallToolResult>, ErrorData> {
-    let Some(gate) = page.action_gate().await else {
-      return Ok(None);
-    };
-    let hint_label = match consequential_hint {
-      Some(true) => "true",
-      Some(false) => "false",
-      None => "unspecified",
-    };
-    let req = ferridriver::action_gate::ActionGateRequest {
-      kind: ferridriver::action_gate::ActionKind::WebMcpCall,
-      origin: ferridriver::action_gate::origin_from_url(frame_origin),
-      url: page.url(),
-      method: Some(tool_name.to_owned()),
-      selector: None,
-      summary: format!("WebMCP tool call \"{tool_name}\" (consequential={hint_label})"),
-      input_hash: Some(canonical_input_hash(input)),
-    };
-    match gate.evaluate(req).await {
-      ferridriver::action_gate::ActionGateDecision::Allow => Ok(None),
-      ferridriver::action_gate::ActionGateDecision::Deny(reason) => Err(Self::err(format!(
-        "WebMCP tool \"{tool_name}\" denied by ActionGate: {reason}"
-      ))),
-      ferridriver::action_gate::ActionGateDecision::RequireOutOfBandApproval { approval_id, reason } => {
-        let payload = ConfirmationRequiredPayload {
-          status: "confirmation_required".to_owned(),
-          tool: tool_name.to_owned(),
-          frame_origin: frame_origin.to_owned(),
-          description: description.filter(|d| !d.is_empty()).map(str::to_owned),
-          reason,
-          input: input.clone(),
-          confirmation_token: None,
-          approval_id: Some(approval_id),
-          expires_in_seconds: self.confirmation_gate.ttl_secs(),
+    name: &str,
+    input: serde_json::Value,
+  ) -> Result<CallToolResult, ErrorData> {
+    let params = input.as_object().filter(|fields| !fields.is_empty());
+    let params = params.is_some().then(|| input.clone());
+    match page.execute_developer_tool(name, params).await {
+      Ok(value) => {
+        let body = self.maybe_wrap_untrusted(&page.url(), format_json_value(&value));
+        Ok(self.ok_text(body))
+      },
+      Err(error) => {
+        let held = matches!(error, FerriError::ApprovalRequired(_));
+        let groups = if held {
+          page.developer_tools().await.unwrap_or_default()
+        } else {
+          Vec::new()
         };
-        let mut value =
-          serde_json::to_value(&payload).map_err(|e| Self::err(format!("serialize confirmation payload: {e}")))?;
-        self.redact_json(&mut value);
-        let rendered = format_json_value(&value);
-        Ok(Some(CallToolResult::success(vec![ContentBlock::text(rendered)])))
+        let description = developer_tool(&groups, name).map(|tool| tool.description.as_str());
+        self.refused(name, description, input, error)
       },
     }
+  }
+
+  /// A call that did not go through: the challenge an agent can act on where
+  /// the context's gate wants it approved first, and the error otherwise.
+  fn refused(
+    &self,
+    tool_name: &str,
+    description: Option<&str>,
+    input: serde_json::Value,
+    error: FerriError,
+  ) -> Result<CallToolResult, ErrorData> {
+    let FerriError::ApprovalRequired(held) = error else {
+      return Err(Self::err(error));
+    };
+    self.challenge(&ConfirmationRequiredPayload {
+      status: "confirmation_required".to_owned(),
+      tool: tool_name.to_owned(),
+      frame_origin: held.origin,
+      description: description.filter(|d| !d.is_empty()).map(str::to_owned),
+      reason: held.reason,
+      input,
+      confirmation_token: None,
+      approval_id: Some(held.approval_id),
+      expires_in_seconds: self.confirmation_gate.ttl_secs(),
+    })
+  }
+
+  fn challenge(&self, payload: &ConfirmationRequiredPayload) -> Result<CallToolResult, ErrorData> {
+    let mut value =
+      serde_json::to_value(payload).map_err(|e| Self::err(format!("serialize confirmation payload: {e}")))?;
+    self.redact_json(&mut value);
+    Ok(CallToolResult::success(vec![ContentBlock::text(format_json_value(
+      &value,
+    ))]))
   }
 
   /// Check or mint a single-use consequential confirmation challenge.
@@ -831,11 +680,7 @@ impl McpServer {
       approval_id,
       expires_in_seconds: self.confirmation_gate.ttl_secs(),
     };
-    let mut value =
-      serde_json::to_value(&payload).map_err(|e| Self::err(format!("serialize confirmation payload: {e}")))?;
-    self.redact_json(&mut value);
-    let rendered = format_json_value(&value);
-    Ok(Some(CallToolResult::success(vec![ContentBlock::text(rendered)])))
+    self.challenge(&payload).map(Some)
   }
 
   /// The main frame's `WebMCP` and 3P developer tools as a section of a
@@ -932,7 +777,10 @@ fn describe_tools(webmcp_tools: &[WebMcpTool], devtools_groups: &[PageToolGroup]
 
 #[cfg(test)]
 mod tests {
+  use std::sync::atomic::AtomicUsize;
+
   use super::*;
+  use ferridriver::action_gate::{ActionGate, ActionGateDecision, ActionGateFuture, ActionGateRequest};
   use ferridriver::backend::BackendKind;
   use ferridriver::page_tools::PageTool;
   use ferridriver::state::ConnectMode;
@@ -1195,5 +1043,182 @@ mod tests {
       spent_len <= MAX_CONFIRMATION_ENTRIES,
       "spent must stay capped at {MAX_CONFIRMATION_ENTRIES}, got {spent_len}"
     );
+  }
+
+  #[derive(Debug)]
+  struct Recording {
+    decision: ActionGateDecision,
+    asked: AtomicUsize,
+  }
+
+  impl ActionGate for Recording {
+    fn evaluate(&self, _request: ActionGateRequest) -> ActionGateFuture<'_> {
+      self.asked.fetch_add(1, Ordering::SeqCst);
+      let decision = self.decision.clone();
+      Box::pin(async move { decision })
+    }
+  }
+
+  struct Gated {
+    root: std::path::PathBuf,
+    gate: Option<Arc<Recording>>,
+  }
+
+  impl crate::server::McpServerConfig for Gated {
+    fn script_root(&self) -> std::path::PathBuf {
+      self.root.join("scripts")
+    }
+
+    fn artifacts_root(&self) -> std::path::PathBuf {
+      self.root.join("artifacts")
+    }
+
+    fn instance_overrides(&self, _instance: &str) -> Result<ferridriver::options::InstanceOverrides, String> {
+      Ok(ferridriver::options::InstanceOverrides {
+        args: vec!["--enable-features=WebMCP".to_owned()],
+        ..Default::default()
+      })
+    }
+
+    fn confirm_consequential(&self) -> bool {
+      true
+    }
+
+    fn default_context_options(&self) -> Option<ferridriver::options::BrowserContextOptions> {
+      Some(ferridriver::options::BrowserContextOptions {
+        action_gate: self.gate.clone().map(|gate| gate as Arc<dyn ActionGate>),
+        ..Default::default()
+      })
+    }
+  }
+
+  const TOOLS: &str = "<!doctype html><script>window.ran = [];\
+    document.modelContext.registerTool({ name: 'buy', description: 'Buys', annotations: { consequentialHint: true },\
+      execute: async () => { ran.push('buy'); return { bought: true }; } });\
+    document.modelContext.registerTool({ name: 'fails', description: 'Fails',\
+      execute: async () => { ran.push('fails'); throw new Error('sold out'); } });\
+    window.addEventListener('devtoolstooldiscovery', event => event.respondWith({ name: 'shop', tools: [\
+      { name: 'sell', description: 'Sells', inputSchema: {}, annotations: { consequential: true },\
+        execute: () => { ran.push('sell'); return { sold: true }; } },\
+      { name: 'fails', description: 'Another one', inputSchema: {},\
+        execute: () => { ran.push('other'); return {}; } }] }));</script>";
+
+  /// A server whose page offers [`TOOLS`], under `decision`.
+  async fn offering(
+    root: &tempfile::TempDir,
+    decision: Option<ActionGateDecision>,
+  ) -> (McpServer, Option<Arc<Recording>>) {
+    let gate = decision.map(|decision| {
+      Arc::new(Recording {
+        decision,
+        asked: AtomicUsize::new(0),
+      })
+    });
+    let config = Gated {
+      root: root.path().to_path_buf(),
+      gate: gate.clone(),
+    };
+    let server = McpServer::with_options(ConnectMode::Launch, BackendKind::CdpPipe, true, Arc::new(config));
+    server
+      .on_opened_page(None, async |page, _| {
+        let matcher = ferridriver::url_matcher::UrlMatcher::glob("http://127.0.0.1:47839/").map_err(McpServer::err)?;
+        page
+          .route(matcher, |route| {
+            route.fulfill(ferridriver::route::FulfillResponse {
+              status: 200,
+              headers: vec![("content-type".to_owned(), "text/html".to_owned())],
+              body: TOOLS.as_bytes().to_vec(),
+              ..Default::default()
+            });
+          })
+          .await
+          .map_err(McpServer::err)?;
+        page.goto("http://127.0.0.1:47839/").await.map_err(McpServer::err)?;
+        Ok(())
+      })
+      .await
+      .unwrap();
+    (server, gate)
+  }
+
+  async fn call(server: &McpServer, name: &str, token: Option<String>) -> Result<String, String> {
+    let params = serde_json::from_value(json!({ "name": name, "confirmation_token": token })).unwrap();
+    let result = server.webmcp_call(Parameters(params)).await;
+    result
+      .map(|result| result.content[0].as_text().unwrap().text.clone())
+      .map_err(|error| error.message.into_owned())
+  }
+
+  async fn ran(server: &McpServer) -> Vec<String> {
+    let seen = server.on_page(None, async |page, _| {
+      page.eval("() => window.ran").await.map_err(McpServer::err)
+    });
+    seen.await.unwrap()
+  }
+
+  #[tokio::test(flavor = "multi_thread")]
+  async fn a_gate_that_wants_approval_is_asked_once_and_rendered_as_a_challenge() {
+    let root = tempfile::tempdir().unwrap();
+    let held = ActionGateDecision::RequireOutOfBandApproval {
+      approval_id: "approval-7".into(),
+      reason: "ask first".into(),
+    };
+    let (server, gate) = offering(&root, Some(held)).await;
+    let gate = gate.unwrap();
+    for (name, description) in [("buy", "Buys"), ("sell", "Sells")] {
+      let said = call(&server, name, None).await.unwrap();
+      let payload: ConfirmationRequiredPayload = serde_json::from_str(&said).unwrap();
+      assert_eq!(payload.status, "confirmation_required");
+      assert_eq!(payload.tool, name);
+      assert_eq!(payload.approval_id.as_deref(), Some("approval-7"));
+      assert_eq!(payload.description.as_deref(), Some(description));
+      assert_eq!(payload.frame_origin, "http://127.0.0.1:47839");
+      assert!(payload.confirmation_token.is_none());
+      assert_eq!(gate.asked.swap(0, Ordering::SeqCst), 1, "{name}");
+    }
+    assert_eq!(ran(&server).await, Vec::<String>::new());
+  }
+
+  #[tokio::test(flavor = "multi_thread")]
+  async fn a_gate_that_denies_is_asked_once_and_nothing_runs_instead() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, gate) = offering(&root, Some(ActionGateDecision::Deny("not today".into()))).await;
+    let gate = gate.unwrap();
+    // `fails` is also the name of a developer tool.
+    for name in ["buy", "sell", "fails"] {
+      let refused = call(&server, name, None).await.unwrap_err();
+      assert!(refused.contains("denied by ActionGate: not today"), "{refused}");
+      assert_eq!(gate.asked.swap(0, Ordering::SeqCst), 1, "{name}");
+    }
+    assert_eq!(ran(&server).await, Vec::<String>::new());
+  }
+
+  #[tokio::test(flavor = "multi_thread")]
+  async fn a_gate_that_allows_is_asked_once_and_a_failed_tool_is_not_swapped() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, gate) = offering(&root, Some(ActionGateDecision::Allow)).await;
+    let gate = gate.unwrap();
+    assert!(call(&server, "buy", None).await.unwrap().contains("bought"));
+    assert_eq!(gate.asked.swap(0, Ordering::SeqCst), 1);
+    assert!(call(&server, "sell", None).await.unwrap().contains("sold"));
+    assert_eq!(gate.asked.swap(0, Ordering::SeqCst), 1);
+    assert!(call(&server, "fails", None).await.unwrap_err().contains("sold out"));
+    assert_eq!(gate.asked.swap(0, Ordering::SeqCst), 1);
+    assert_eq!(ran(&server).await, ["buy", "sell", "fails"]);
+  }
+
+  #[tokio::test(flavor = "multi_thread")]
+  async fn without_a_gate_a_consequential_tool_still_wants_its_token() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, _) = offering(&root, None).await;
+    for name in ["buy", "sell"] {
+      let said = call(&server, name, None).await.unwrap();
+      let payload: ConfirmationRequiredPayload = serde_json::from_str(&said).unwrap();
+      assert!(!ran(&server).await.contains(&name.to_owned()));
+      call(&server, name, payload.confirmation_token).await.unwrap();
+      assert!(ran(&server).await.contains(&name.to_owned()));
+    }
+    let unknown = call(&server, "nothing", None).await.unwrap_err();
+    assert!(unknown.contains("Cannot verify safety annotations"), "{unknown}");
   }
 }

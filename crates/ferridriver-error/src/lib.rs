@@ -101,6 +101,15 @@ pub enum FerriError {
     expected: &'static str,
   },
 
+  /// The context's action gate turned an action down.
+  #[error("{action} denied by ActionGate: {reason}")]
+  ActionDenied { action: String, reason: String },
+
+  /// The context's action gate holds an action until it is approved out of
+  /// band. It has not run.
+  #[error("{0}")]
+  ApprovalRequired(Box<ApprovalRequired>),
+
   /// Feature requested is valid Playwright API but not yet implemented for
   /// the active backend.
   #[error("unsupported operation: {0}")]
@@ -314,6 +323,18 @@ impl FerriError {
   pub fn is_unsupported(&self) -> bool {
     matches!(self, Self::Unsupported(_))
   }
+}
+
+/// What an action gate holds back, for whoever is to approve it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{action} requires out-of-band approval (approvalId={approval_id}): {reason}")]
+pub struct ApprovalRequired {
+  pub action: String,
+  /// The origin the action would have acted on.
+  pub origin: String,
+  /// The host's own name for the request.
+  pub approval_id: String,
+  pub reason: String,
 }
 
 fn format_call_log(lines: &[String]) -> String {

@@ -150,6 +150,97 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
   out
 }
 
+/// Deterministic SHA-256 hex digest of a JSON value with recursively sorted
+/// object keys, so `{ "a": 1, "b": 2 }` and `{ "b": 2, "a": 1 }` hash
+/// identically.
+#[must_use]
+pub fn canonical_input_hash(value: &serde_json::Value) -> String {
+  let mut buf = String::new();
+  write_canonical_json(value, &mut buf);
+  sha256_hex(buf.as_bytes())
+}
+
+fn write_canonical_json(value: &serde_json::Value, out: &mut String) {
+  match value {
+    serde_json::Value::Object(map) => {
+      let mut keys: Vec<&String> = map.keys().collect();
+      keys.sort();
+      out.push('{');
+      for (idx, key) in keys.into_iter().enumerate() {
+        if idx > 0 {
+          out.push(',');
+        }
+        let escaped = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_owned());
+        out.push_str(&escaped);
+        out.push(':');
+        if let Some(child) = map.get(key) {
+          write_canonical_json(child, out);
+        } else {
+          out.push_str("null");
+        }
+      }
+      out.push('}');
+    },
+    serde_json::Value::Array(items) => {
+      out.push('[');
+      for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+          out.push(',');
+        }
+        write_canonical_json(item, out);
+      }
+      out.push(']');
+    },
+    other => {
+      let serialized = serde_json::to_string(other).unwrap_or_else(|_| "null".to_owned());
+      out.push_str(&serialized);
+    },
+  }
+}
+
+/// A tool the page offers, about to be called.
+pub(crate) struct ToolCall<'a> {
+  pub(crate) name: &'a str,
+  pub(crate) origin: String,
+  pub(crate) url: String,
+  /// The page's own word on whether the call has consequences.
+  pub(crate) consequential: Option<bool>,
+  pub(crate) input_hash: String,
+}
+
+/// Ask `gate` about a call of a page's tool. Only
+/// [`ActionGateDecision::Allow`] lets the caller go on.
+pub(crate) async fn allow_tool_call(gate: &dyn ActionGate, call: ToolCall<'_>) -> crate::error::Result<()> {
+  let consequential = match call.consequential {
+    Some(true) => "true",
+    Some(false) => "false",
+    None => "unspecified",
+  };
+  let action = format!("WebMCP tool \"{}\"", call.name);
+  let origin = call.origin.clone();
+  let request = ActionGateRequest {
+    kind: ActionKind::WebMcpCall,
+    origin: call.origin,
+    url: call.url,
+    method: Some(call.name.to_owned()),
+    selector: None,
+    summary: format!("WebMCP tool call \"{}\" (consequential={consequential})", call.name),
+    input_hash: Some(call.input_hash),
+  };
+  match gate.evaluate(request).await {
+    ActionGateDecision::Allow => Ok(()),
+    ActionGateDecision::Deny(reason) => Err(crate::error::FerriError::ActionDenied { action, reason }),
+    ActionGateDecision::RequireOutOfBandApproval { approval_id, reason } => Err(
+      crate::error::FerriError::ApprovalRequired(Box::new(crate::error::ApprovalRequired {
+        action,
+        origin,
+        approval_id,
+        reason,
+      })),
+    ),
+  }
+}
+
 /// Extract an RFC 6454 origin string from `url`, falling back to the raw URL
 /// when opaque or unparseable.
 #[must_use]

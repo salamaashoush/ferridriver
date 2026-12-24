@@ -476,12 +476,41 @@ impl Page {
   /// # Errors
   ///
   /// Returns [`crate::error::FerriError::Backend`] where the page
-  /// exposes no tools, the named tool does not exist, or the tool threw.
+  /// exposes no tools, the named tool does not exist, or the tool threw,
+  /// and [`crate::error::FerriError::ActionDenied`] or
+  /// [`crate::error::FerriError::ApprovalRequired`] where the context's
+  /// action gate does not allow the call.
   pub async fn execute_developer_tool(
     self: &Arc<Self>,
     name: &str,
     params: Option<serde_json::Value>,
   ) -> Result<serde_json::Value> {
+    if let Some(gate) = self.action_gate().await {
+      // Asked of the page now: the gate is told what the tool says of itself,
+      // and one that cannot be found is not called.
+      let groups = self.developer_tools().await?;
+      let tool = groups
+        .iter()
+        .flat_map(|group| &group.tools)
+        .find(|tool| tool.name == name)
+        .ok_or_else(|| {
+          crate::error::FerriError::backend(format!("the page offers no developer tool named \"{name}\""))
+        })?;
+      let url = self.url();
+      let no_input = serde_json::json!({});
+      let call = crate::action_gate::ToolCall {
+        name,
+        origin: crate::action_gate::origin_from_url(&url),
+        url,
+        consequential: tool
+          .annotations
+          .as_ref()
+          .and_then(|hints| hints.get("consequential"))
+          .and_then(serde_json::Value::as_bool),
+        input_hash: crate::action_gate::canonical_input_hash(params.as_ref().unwrap_or(&no_input)),
+      };
+      crate::action_gate::allow_tool_call(gate.as_ref(), call).await?;
+    }
     let call = serde_json::json!({ "name": name, "params": params });
     let value = self
       .evaluate(
