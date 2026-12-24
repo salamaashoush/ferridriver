@@ -1,12 +1,16 @@
 //! What calling a function in the page takes and gives, by type:
 //!
-//! ```ignore
+//! ```no_run
+//! # use ferridriver::prelude::*;
+//! # async fn example(page: Page) -> Result<()> {
 //! let title: String = page.evaluate("() => document.title").await?;
 //! let items: u32 = page.evaluate("sel => document.querySelectorAll(sel).length").arg("li").await?;
 //! page.evaluate::<()>("() => window.scrollTo(0, 0)").await?;
 //!
 //! let list = page.evaluate_handle("() => window.list").await?;
 //! let third: Option<String> = page.evaluate("([list, n]) => list[n]").arg((&list, 2)).await?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! The source is a function or an expression. Its result has to fit the

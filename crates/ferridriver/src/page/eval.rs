@@ -327,9 +327,13 @@ impl Page {
   /// (`packages/playwright-core/src/client/page.ts`), in the main frame.
   /// See [`crate::evaluate`].
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(page: Page) -> Result<()> {
   /// let title: String = page.evaluate("() => document.title").await?;
   /// let hit: bool = page.evaluate("sel => !!document.querySelector(sel)").arg("#app").await?;
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// # Errors

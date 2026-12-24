@@ -17,9 +17,13 @@ impl Frame {
   /// (`packages/playwright-core/src/client/frame.ts`). See
   /// [`crate::evaluate`].
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(frame: Frame) -> Result<()> {
   /// let count: u32 = frame.evaluate("() => document.images.length").await?;
   /// let hit: bool = frame.evaluate("sel => !!document.querySelector(sel)").arg("#app").await?;
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// # Errors

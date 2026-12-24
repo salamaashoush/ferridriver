@@ -12,6 +12,25 @@
 //! # }
 //! ```
 //!
+//! An action is turned into a future by the `.await`, and is none itself: its
+//! options would then be part of every future that awaits it. What wants a
+//! [`Future`], as `tokio::spawn`, `join!` and `join_all` do, is given
+//! [`into_future()`](IntoFuture::into_future):
+//!
+//! ```no_run
+//! # use ferridriver::prelude::*;
+//! # async fn example(page: Page, pages: Vec<Page>, locator: Locator) -> Result<()> {
+//! let answer = tokio::spawn(page.goto("https://example.com").timeout(5_000).into_future());
+//! let (first, second) = tokio::join!(
+//!   locator.first().inner_text().into_future(),
+//!   locator.nth(1).inner_text().into_future(),
+//! );
+//! let reloads = pages.iter().map(|page| page.reload().into_future());
+//! let answers = futures::future::join_all(reloads).await;
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! Bindings that already hold a parsed option bag lower it wholesale via
 //! [`Action::options`] / [`Action::maybe_options`].
 

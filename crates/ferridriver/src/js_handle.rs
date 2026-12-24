@@ -360,8 +360,12 @@ impl JSHandle {
   /// Playwright: `jsHandle.evaluate(pageFunction, arg?): Promise<R>`.
   /// The function is called with the object, then with the argument:
   ///
-  /// ```ignore
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(list: JSHandle) -> Result<()> {
   /// let nth: String = list.evaluate("(list, n) => list[n]").arg(2).await?;
+  /// # Ok(())
+  /// # }
   /// ```
   ///
   /// # Errors
