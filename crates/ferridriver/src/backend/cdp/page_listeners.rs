@@ -46,13 +46,11 @@ impl CdpPage {
 
     tasks.push(self.spawn_session_event_listener(console_log));
     tasks.push(Self::spawn_network_listener(
-      Arc::clone(&self.transport),
+      Arc::clone(&self.network),
       self.session_id.clone(),
-      Arc::clone(&self.target_id),
       network_log,
-      self.events.clone(),
       Arc::clone(&self.navigations),
-      Arc::clone(&self.shared.scoped_secrets),
+      self.events.clone(),
     ));
     tasks.push(Self::spawn_dialog_listener(
       Arc::clone(&self.transport),
@@ -369,43 +367,37 @@ impl CdpPage {
   }
 
   pub(super) fn spawn_network_listener(
-    transport: Arc<CdpTransport>,
+    tracker: Arc<NetworkTracker>,
     session_id: Option<Arc<str>>,
-    target_id: Arc<str>,
     network_log: Arc<RwLock<Vec<NetworkRequest>>>,
-    emitter: crate::events::EventEmitter,
     navigations: Arc<crate::backend::navigation::Navigations>,
-    scoped_secrets: Arc<arc_swap::ArcSwapOption<crate::secret_fill::ScopedSecretStore>>,
+    emitter: crate::events::EventEmitter,
   ) -> tokio::task::AbortHandle {
     // `Page` rides the same tap so a document's commit is seen in wire
     // order after its request: that is what lets a navigation waiter
     // tell "no request" from "request not processed yet".
-    let mut rx = transport.tap_event_domains(&["Network", "Page"], session_id.as_deref());
+    let mut rx = tracker
+      .transport()
+      .tap_event_domains(&["Network", "Page"], session_id.as_deref());
     navigations.follow_requests();
-    let shown = Arc::clone(&navigations);
-    let tracker: Arc<NetworkTracker> = Arc::new(NetworkTracker::new(
-      transport,
-      session_id.clone(),
-      target_id,
-      navigations,
-      scoped_secrets,
-    ));
     tokio::spawn(async move {
       while let Some(message) = next_of(&mut rx, session_id.as_deref()).await {
         let Some(event) = message.event() else { continue };
         match event {
           CdpEvent::PageFrameNavigated(event) if event.frame.parent_id.is_none() => {
-            shown.shown(&event.frame.loader_id);
+            navigations.shown(&event.frame.loader_id);
           },
           CdpEvent::NetworkRequestWillBeSent(event) => {
-            tracker.on_request_will_be_sent(event, &network_log, &emitter).await;
+            tracker
+              .on_request_will_be_sent(session_id.as_ref(), event, &network_log)
+              .await;
           },
           CdpEvent::NetworkRequestWillBeSentExtraInfo(event) => tracker.on_request_extra_info(event).await,
           CdpEvent::NetworkRequestServedFromCache(event) => tracker.on_served_from_cache(event),
-          CdpEvent::NetworkResponseReceived(event) => tracker.on_response_received(event, &emitter).await,
+          CdpEvent::NetworkResponseReceived(event) => tracker.on_response_received(session_id.as_ref(), event).await,
           CdpEvent::NetworkResponseReceivedExtraInfo(event) => tracker.on_response_extra_info(event).await,
-          CdpEvent::NetworkLoadingFinished(event) => tracker.on_loading_finished(event, &emitter).await,
-          CdpEvent::NetworkLoadingFailed(event) => tracker.on_loading_failed(event, &emitter).await,
+          CdpEvent::NetworkLoadingFinished(event) => tracker.on_loading_finished(event).await,
+          CdpEvent::NetworkLoadingFailed(event) => tracker.on_loading_failed(event).await,
           CdpEvent::NetworkWebSocketCreated(event) => tracker.on_websocket_created(event, &emitter),
           CdpEvent::NetworkWebSocketFrameSent(event) => {
             tracker.on_websocket_frame(&event.request_id, &event.response, WebSocket::emit_frame_sent);

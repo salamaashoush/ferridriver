@@ -305,6 +305,15 @@ mod tests {
     assert!(!contexts.read().unwrap().contains_key("child"));
   }
 
+  fn tracker(
+    transport: Arc<CdpTransport>,
+    navigations: &Arc<crate::backend::navigation::Navigations>,
+  ) -> Arc<super::super::NetworkTracker> {
+    let page: Arc<str> = Arc::from("page");
+    let requests = crate::backend::SharedPageState::new(&page).requests(Arc::clone(&page), navigations);
+    Arc::new(super::super::NetworkTracker::new(transport, requests, page))
+  }
+
   #[tokio::test(flavor = "current_thread")]
   async fn fetch_listener_captures_requests_before_its_task_is_polled()
   -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -316,7 +325,7 @@ mod tests {
       crate::backend::transport_tasks::TransportTasks::new(tokio::sync::watch::channel(false).0, Vec::new()),
     ));
     let listener = super::super::CdpPage::spawn_fetch_listener(
-      transport,
+      tracker(transport, &Arc::default()),
       Some(Arc::from("session")),
       Arc::new(tokio::sync::RwLock::new(Vec::new())),
       super::super::Credentials {
@@ -353,13 +362,11 @@ mod tests {
     let log = Arc::new(tokio::sync::RwLock::new(Vec::new()));
     let navigation = Arc::new(crate::backend::navigation::Navigations::default());
     let listener = super::super::CdpPage::spawn_network_listener(
-      transport,
+      tracker(transport, &navigation),
       Some(Arc::from("session")),
-      Arc::from("page"),
       Arc::clone(&log),
-      crate::events::EventEmitter::new(),
       Arc::clone(&navigation),
-      Arc::new(arc_swap::ArcSwapOption::empty()),
+      crate::events::EventEmitter::new(),
     );
     for event in [
       serde_json::json!({

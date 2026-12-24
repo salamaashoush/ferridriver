@@ -165,7 +165,7 @@ impl BidiPage {
         if body_size > 0
           && let Some(bytes) = session2.get_request_body(&request_id_owned).await
         {
-          intercepted.post_data = Some(String::from_utf8_lossy(&bytes).into_owned());
+          intercepted.post_data = Some(bytes);
         }
         let action = crate::route::run_route_chain(&routes2, intercepted).await;
         let network = network.lock().map_or_default(|settings| settings.clone());

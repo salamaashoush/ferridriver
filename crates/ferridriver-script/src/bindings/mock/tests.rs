@@ -123,7 +123,7 @@ async fn assert_mounted_dsl_routes_serve_http_mcp_and_ai(
       headers: mcp_headers,
       post_data: Some(
         r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"lookup_order","arguments":{"orderId":"ORD-42"}}}"#
-          .to_owned(),
+          .into(),
       ),
       resource_type: ferridriver::network::ResourceType::Fetch,
     },
@@ -155,9 +155,7 @@ async fn assert_mounted_dsl_routes_serve_http_mcp_and_ai(
       url: "https://api.openai.com/v1/chat/completions".to_owned(),
       method: "POST".to_owned(),
       headers: ai_headers,
-      post_data: Some(
-        r#"{"model":"gpt-5-mini","stream":true,"messages":[{"role":"user","content":"hello"}]}"#.to_owned(),
-      ),
+      post_data: Some(r#"{"model":"gpt-5-mini","stream":true,"messages":[{"role":"user","content":"hello"}]}"#.into()),
       resource_type: ferridriver::network::ResourceType::Fetch,
     },
   )

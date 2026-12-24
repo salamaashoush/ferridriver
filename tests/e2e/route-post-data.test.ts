@@ -24,6 +24,28 @@ describe('route request body', () => {
     expect(outcome).toEqual(['sent', 'failed']);
   });
 
+  test('a body that is no text reaches the page events, the handler and the server as it was sent', async ({ page }) => {
+    await page.goto('/fx/landed');
+    const sent = [0, 255, 128, 10, 193, 65];
+    const seen: number[][] = [];
+    page.on('request', request => {
+      if (request.url().endsWith('/fx/echo-bytes')) seen.push([...request.postDataBuffer()!]);
+    });
+    await page.route('**/fx/echo-bytes', async route => {
+      seen.push([...route.request().postDataBuffer()!]);
+      await route.fulfill({ response: await route.fetch() });
+    });
+    const send = () =>
+      page.evaluate(async (sent: number[]) => {
+        const answer = await fetch('/fx/echo-bytes', { method: 'POST', body: new Uint8Array(sent) });
+        return [...new Uint8Array(await answer.arrayBuffer())];
+      }, sent);
+    expect(await send()).toEqual(sent);
+    await expect.poll(() => seen).toEqual([sent, sent]);
+    await page.unroute('**/fx/echo-bytes');
+    expect(await send()).toEqual(sent);
+  });
+
   test('route.continue overrides postData with a different length across all browsers', async ({ page }) => {
     await page.goto('/fx/landed');
     await page.route('**/fx/echo**', (route) =>

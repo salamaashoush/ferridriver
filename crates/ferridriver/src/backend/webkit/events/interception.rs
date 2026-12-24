@@ -107,10 +107,7 @@ async fn dispatch_intercepted(target: Session, routes: Routes, event: RequestInt
 fn intercepted(event: RequestInterceptedEvent, resource_type: ResourceType) -> crate::route::InterceptedRequest {
   // Base64 on the wire, as on `Network.requestWillBeSent`
   // (`wkInterceptableRequest.ts`).
-  let post_data = event.request.post_data.and_then(|data| {
-    let bytes = BASE64.decode(data).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
-  });
+  let post_data = event.request.post_data.and_then(|data| BASE64.decode(data).ok());
   crate::route::InterceptedRequest {
     request_id: event.request_id,
     url: event.request.url,

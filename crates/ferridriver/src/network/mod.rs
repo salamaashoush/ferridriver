@@ -48,6 +48,7 @@ pub use ferridriver_types::HeaderEntry;
 /// `start_time` is wall-clock ms (Unix epoch), every other field is `-1.0`
 /// when not measured (matches Playwright's `ResourceTiming`).
 #[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RequestTiming {
   pub start_time: f64,
   pub domain_lookup_start: f64,
@@ -105,6 +106,23 @@ pub struct RequestSizes {
   pub response_body: u64,
   #[serde(rename = "responseHeadersSize")]
   pub response_headers: u64,
+}
+
+/// What a browser measured of an exchange. The rest is worked out from the
+/// headers, as Playwright does (`server/network.ts`, `internalSizes`).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct MeasuredSizes {
+  pub(crate) request_body: Option<u64>,
+  pub(crate) response_headers: Option<u64>,
+  pub(crate) response_body: Option<u64>,
+  /// The headers and the body of the response together.
+  pub(crate) transferred: Option<u64>,
+}
+
+/// The bytes of `headers` as HTTP/1.1 has them, below a first line of `line`.
+fn head_size(line: usize, headers: &[HeaderEntry]) -> u64 {
+  let headers = headers.iter().map(|header| header.name.len() + header.value.len() + 4);
+  (line + headers.sum::<usize>()) as u64
 }
 
 /// Server IP + port. Resolved from CDP `responseReceived.response.remoteIPAddress`.
@@ -224,7 +242,7 @@ impl std::fmt::Debug for Request {
 /// timing/size/failure updates require no separate heap `Arc` allocations.
 struct RequestSyncState {
   timing: RequestTiming,
-  sizes: RequestSizes,
+  measured: MeasuredSizes,
   failure: Option<String>,
 }
 
@@ -290,7 +308,7 @@ impl Request {
       page_guid: init.page_guid,
       sync: Mutex::new(RequestSyncState {
         timing,
-        sizes: RequestSizes::default(),
+        measured: MeasuredSizes::default(),
         failure: None,
       }),
       state: RwLock::new(RequestMutState {
@@ -555,17 +573,39 @@ impl Request {
   }
 
   /// Per Playwright: throws if the request didn't reach response (no
-  /// transfer happened). We match that contract.
+  /// transfer happened), and waits for the transfer to end otherwise.
   ///
   /// # Errors
   ///
   /// Returns an error if the request hasn't received a response.
   pub async fn sizes(&self) -> Result<RequestSizes> {
-    let state = self.inner.state.read().await;
-    if state.response.is_none() {
+    let Some(response) = self.response().await? else {
       return Err(FerriError::Backend("Unable to fetch sizes for failed request".into()));
-    }
-    Ok(self.inner.sync.lock().unwrap_or_else(PoisonError::into_inner).sizes)
+    };
+    // One that broke off has sizes too.
+    let _ = response.finished().await;
+    let (sent, received) = (self.headers_array().await, response.headers_array().await);
+    let measured = self.inner.sync.lock().unwrap_or_else(PoisonError::into_inner).measured;
+
+    let path = url::Url::parse(self.url()).map_or(0, |url| url.path().len());
+    let request_line = self.method().len() + path + "  HTTP/1.1\r\n".len();
+    let status_line = response.status_text().len() + "HTTP/1.1 200 \r\n\r\n".len();
+    let response_headers = measured
+      .response_headers
+      .unwrap_or_else(|| head_size(status_line, &received));
+    let content_length = || get_header_value(&received, "content-length")?.parse().ok();
+    let response_body = measured
+      .response_body
+      .or_else(|| Some(measured.transferred?.saturating_sub(response_headers)))
+      .or_else(content_length);
+    Ok(RequestSizes {
+      request_body: measured
+        .request_body
+        .unwrap_or_else(|| self.inner.post_data.as_ref().map_or(0, Vec::len) as u64),
+      request_headers: head_size(request_line, &sent),
+      response_body: response_body.unwrap_or(0),
+      response_headers,
+    })
   }
 
   // -- Internal mutators (called by backend listeners) ---------------------
@@ -578,24 +618,43 @@ impl Request {
     self.inner.headers_notify.notify_waiters();
   }
 
-  /// Merge a backend `ResourceTiming` sample. `start_time` keeps the
-  /// wall-clock epoch-ms anchor captured at request creation — protocol
-  /// samples carry a monotonic `requestTime` that must not overwrite it.
+  /// Take over a backend's timing. A `start_time` of 0 leaves the one the
+  /// request was made with.
   pub fn update_timing(&self, timing: RequestTiming) {
     let mut sync = self.inner.sync.lock().unwrap_or_else(PoisonError::into_inner);
-    let existing = sync.timing.start_time;
-    sync.timing = if existing > 0.0 {
-      RequestTiming {
-        start_time: existing,
-        ..timing
-      }
+    let start_time = if timing.start_time > 0.0 {
+      timing.start_time
     } else {
-      timing
+      sync.timing.start_time
     };
+    sync.timing = RequestTiming { start_time, ..timing };
   }
 
-  pub fn update_sizes(&self, sizes: RequestSizes) {
-    self.inner.sync.lock().unwrap_or_else(PoisonError::into_inner).sizes = sizes;
+  /// The response ended `end` milliseconds after the request started, or at a
+  /// time nobody knows when negative. A short one may be told of out of
+  /// order, and one from a cache has no other times than this
+  /// (`server/network.ts`, `_requestFinished`).
+  pub(crate) fn ended(&self, end: f64) {
+    let mut sync = self.inner.sync.lock().unwrap_or_else(PoisonError::into_inner);
+    let timing = &mut sync.timing;
+    timing.response_end = end.max(timing.response_start);
+    for unknown in [&mut timing.request_start, &mut timing.response_start] {
+      if *unknown < 0.0 {
+        *unknown = timing.response_end;
+      }
+    }
+  }
+
+  /// Add what a backend has measured to what it did before.
+  pub(crate) fn measured(&self, sizes: MeasuredSizes) {
+    let mut sync = self.inner.sync.lock().unwrap_or_else(PoisonError::into_inner);
+    let known = sync.measured;
+    sync.measured = MeasuredSizes {
+      request_body: sizes.request_body.or(known.request_body),
+      response_headers: sizes.response_headers.or(known.response_headers),
+      response_body: sizes.response_body.or(known.response_body),
+      transferred: sizes.transferred.or(known.transferred),
+    };
   }
 
   pub async fn set_response(&self, response: &Response) {
@@ -664,8 +723,11 @@ impl Request {
 
     let request_headers = self.all_headers().await.unwrap_or_else(|_| self.headers());
     let timing = self.timing();
-    let sizes = self.sizes().await.ok();
     let response = self.existing_response().await;
+    let sizes = match &response {
+      Some(response) if response.is_finished().await => self.sizes().await.ok(),
+      _ => None,
+    };
 
     let (
       status,
@@ -865,13 +927,13 @@ mod diagnostic_tests {
 
     let summary = request.to_summary_json().await;
     assert_eq!(summary["id"], "req-42");
-    assert_eq!(summary["resourceType"], "Fetch");
+    assert_eq!(summary["resourceType"], "fetch");
     assert_eq!(summary["status"], 200);
 
     // Truncate right in the middle of the 4-byte 🌍 emoji (bytes 6..10) to verify char boundary safety.
     let detail = request.to_detail_json(8).await;
     assert_eq!(detail["status"], 200);
-    assert_eq!(detail["resourceType"], "Fetch");
+    assert_eq!(detail["resourceType"], "fetch");
     assert_eq!(detail["requestHeaders"]["authorization"], "Bearer tok");
     assert_eq!(detail["responseHeaders"]["cache-control"], "no-store");
     assert_eq!(detail["securityDetails"]["protocol"], "TLS 1.3");

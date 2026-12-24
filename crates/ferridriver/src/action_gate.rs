@@ -286,7 +286,7 @@ pub fn request_from_intercepted(request: &InterceptedRequest) -> ActionGateReque
     ActionKind::FormSubmit => format!("Form submission ({method}) to {}", request.url),
     _ => format!("HTTP {method} request to {}", request.url),
   };
-  let input_hash = request.post_data.as_deref().map(|body| sha256_hex(body.as_bytes()));
+  let input_hash = request.post_data.as_deref().map(sha256_hex);
   ActionGateRequest {
     kind,
     origin,
@@ -417,7 +417,7 @@ mod tests {
       url: url.to_owned(),
       method: method.to_owned(),
       headers,
-      post_data: body.map(str::to_owned),
+      post_data: body.map(Into::into),
       resource_type: crate::network::ResourceType::Fetch,
     }
   }

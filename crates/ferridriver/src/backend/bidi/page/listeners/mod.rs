@@ -58,10 +58,9 @@ impl BidiPage {
     let tracker = Arc::new(BidiNetworkTracker::new(
       Arc::clone(&self.session),
       Arc::clone(&self.context_id),
-      Arc::clone(&self.navigations),
+      self.shared.requests(Arc::clone(&self.context_id), &self.navigations),
       Arc::clone(&self.http_credentials),
       Arc::clone(&self.network),
-      Arc::clone(&self.shared.scoped_secrets),
     ));
     let (binding_calls, answer_calls) = crate::backend::BindingCalls::new();
     self.track_listener(tokio::spawn(answer_calls).abort_handle());
@@ -171,19 +170,16 @@ impl PageEventLoop {
       BidiEvent::ScriptMessage(said) => self.on_script_message(said),
       BidiEvent::LogEntryAdded(entry) => self.on_log_entry(entry).await,
       BidiEvent::NetworkBeforeRequestSent(sent) if self.may_have(sent.context.as_ref()) => {
-        self
-          .tracker
-          .on_before_request_sent(sent, &self.page.events, &self.network_log)
-          .await;
+        self.tracker.on_before_request_sent(sent, &self.network_log).await;
       },
       BidiEvent::NetworkResponseStarted(started) if self.may_have(started.context.as_ref()) => {
-        self.tracker.on_response_started(started, &self.page.events).await;
+        self.tracker.on_response_started(started).await;
       },
       BidiEvent::NetworkResponseCompleted(completed) if self.may_have(completed.context.as_ref()) => {
-        self.tracker.on_response_completed(completed, &self.page.events).await;
+        self.tracker.on_response_completed(completed).await;
       },
       BidiEvent::NetworkFetchError(failed) if self.may_have(failed.context.as_ref()) => {
-        self.tracker.on_fetch_error(failed, &self.page.events).await;
+        self.tracker.on_fetch_error(failed).await;
       },
       BidiEvent::NetworkAuthRequired(challenge) if self.may_have(challenge.context.as_ref()) => {
         self.tracker.on_auth_required(challenge);

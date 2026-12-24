@@ -2,16 +2,13 @@
 
 use ferridriver_bidi_proto::network::{
   AuthCredentials, AuthRequiredParameters, BeforeRequestSentParameters, ContinueWithAuth, ContinueWithAuthAction,
-  DataType, FetchErrorParameters, Header, Initiator, InitiatorType, RequestData, ResponseCompletedParameters,
-  ResponseData, ResponseStartedParameters,
+  DataType, FetchErrorParameters, FetchTimingInfo, Header, Initiator, InitiatorType, RequestData,
+  ResponseCompletedParameters, ResponseData, ResponseStartedParameters,
 };
 
-use super::super::{
-  Arc, BodyFn, EventEmitter, FxHashMap, NetworkRequest, NetworkSettings, PageEvent, RequestInit, Response,
-  ResponseInit, RwLock, network,
-};
-use crate::backend::navigation::Navigations;
-use crate::network::ResourceType;
+use super::super::{Arc, BodyFn, NetworkRequest, NetworkSettings, RequestInit, Response, ResponseInit, RwLock};
+use crate::backend::requests::{Open, Requests};
+use crate::network::{MeasuredSizes, RequestTiming, ResourceType};
 
 use super::route_actions::{auth_attempt_key, forget_auth_attempts};
 
@@ -29,9 +26,7 @@ pub(super) struct BidiNetworkTracker {
   /// captured `Request` as its `page_guid` for context-level page
   /// attribution.
   context_id: Arc<str>,
-  requests: std::sync::Mutex<FxHashMap<String, NetworkRequest>>,
-  responses: std::sync::Mutex<FxHashMap<String, Response>>,
-  navigations: Arc<Navigations>,
+  requests: Arc<Requests>,
   /// Shared with [`BidiPage::http_credentials`] — answers
   /// `network.authRequired` challenges.
   credentials: Arc<std::sync::Mutex<Option<Vec<crate::options::HttpCredentials>>>>,
@@ -43,202 +38,126 @@ pub(super) struct BidiNetworkTracker {
   /// cancel instead of looping (Playwright's
   /// `_attemptedAuthentications`). Cleared on request completion.
   attempted_auth: std::sync::Mutex<rustc_hash::FxHashSet<String>>,
-  scoped_secrets: Arc<arc_swap::ArcSwapOption<crate::secret_fill::ScopedSecretStore>>,
 }
 
 impl BidiNetworkTracker {
   pub(super) fn new(
     session: Arc<crate::backend::bidi::session::BidiSession>,
     context_id: Arc<str>,
-    navigations: Arc<Navigations>,
+    requests: Arc<Requests>,
     credentials: Arc<std::sync::Mutex<Option<Vec<crate::options::HttpCredentials>>>>,
     network: Arc<std::sync::Mutex<NetworkSettings>>,
-    scoped_secrets: Arc<arc_swap::ArcSwapOption<crate::secret_fill::ScopedSecretStore>>,
   ) -> Self {
     Self {
       session,
       context_id,
-      requests: std::sync::Mutex::new(FxHashMap::default()),
-      responses: std::sync::Mutex::new(FxHashMap::default()),
-      navigations,
+      requests,
       credentials,
       network,
       attempted_auth: std::sync::Mutex::new(rustc_hash::FxHashSet::default()),
-      scoped_secrets,
     }
   }
 
   pub(super) async fn on_before_request_sent(
-    self: &Arc<Self>,
+    &self,
     params: &BeforeRequestSentParameters,
-    emitter: &EventEmitter,
-    network_log: &Arc<RwLock<Vec<NetworkRequest>>>,
+    network_log: &RwLock<Vec<NetworkRequest>>,
   ) {
     let req = &params.request;
-    let id = req.request.clone();
     let mut header_entries = header_entries(&req.headers);
-    if let Some(store) = self.scoped_secrets.load_full() {
-      store.scrub_header_entries(&mut header_entries);
-    }
-    let headers = crate::network::headers_array_to_map(&header_entries);
-    let raw_headers_fn = crate::network::known_raw_headers(header_entries);
-    let resource_type = resource_type(req, params.initiator.as_ref());
-    let body_size = req.body_size.unwrap_or(0);
-    let post_data = if body_size > 0 {
-      self.session.get_request_body(&id).await
-    } else {
-      None
+    self.requests.scrub(&mut header_entries);
+    let post_data = match req.body_size {
+      Some(1..) => self.session.get_request_body(&req.request).await,
+      _ => None,
     };
-
-    // Redirects: BiDi reuses the request id and signals the prior with
-    // `redirectCount`. When the count > 0, treat it like the next hop.
-    let redirected_from = if params.redirect_count > 0 {
-      self
-        .requests
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&id)
-    } else {
-      None
-    };
-
-    let new_request = network::Request::new(RequestInit {
-      id: id.clone(),
+    // A redirect goes by the id of the request before it.
+    let previous = (params.redirect_count > 0).then(|| self.requests.take(&req.request));
+    let init = RequestInit {
+      id: req.request.clone(),
       url: req.url.clone(),
       method: req.method.clone(),
-      resource_type,
+      resource_type: resource_type(req, params.initiator.as_ref()),
       is_navigation_request: params.navigation.is_some(),
       post_data,
-      headers,
+      headers: crate::network::headers_array_to_map(&header_entries),
       frame_id: params.context.clone(),
-      page_guid: Some(self.context_id.to_string()),
-      redirected_from,
+      page_guid: None,
+      redirected_from: previous.flatten().map(|open| open.request),
       // BiDi event `timestamp` is epoch milliseconds.
-      timing: (params.timestamp > 0).then(|| network::RequestTiming {
+      timing: (params.timestamp > 0).then(|| RequestTiming {
         start_time: crate::backend::common::u64_to_f64(params.timestamp),
-        ..network::RequestTiming::empty()
+        ..RequestTiming::empty()
       }),
-      raw_headers_fn: Some(raw_headers_fn),
-    });
-    if req.headers_size > 0 || body_size > 0 {
-      new_request.update_sizes(network::RequestSizes {
-        request_body: body_size,
-        request_headers: req.headers_size,
-        response_body: 0,
-        response_headers: 0,
-      });
-    }
-
-    self
-      .requests
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .insert(id, new_request.clone());
-
-    if let Some(navigation) = &params.navigation
-      && new_request.frame_id() == Some(&*self.context_id)
-    {
-      self.navigations.requested(navigation, new_request.clone());
-    }
-
-    crate::state::push_capped(
-      &mut *network_log.write().await,
-      new_request.clone(),
-      crate::state::NETWORK_LOG_CAP,
-    );
-    emitter.emit(PageEvent::Request(new_request));
-  }
-
-  pub(super) async fn on_response_started(
-    self: &Arc<Self>,
-    params: &ResponseStartedParameters,
-    emitter: &EventEmitter,
-  ) {
-    let request_id = &*params.request.request;
-    let Some(req) = self
-      .requests
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .get(request_id)
-      .cloned()
-    else {
+      raw_headers_fn: Some(crate::network::known_raw_headers(header_entries)),
+    };
+    let Some(request) = self.requests.begin(init, 0.0) else {
       return;
     };
-    let response = self.build_response(req.clone(), &params.response, request_id);
-    self
-      .responses
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .insert(request_id.to_string(), response.clone());
-    req.set_response(&response).await;
-    emitter.emit(PageEvent::Response(response));
+    request.measured(MeasuredSizes {
+      request_body: req.body_size,
+      ..MeasuredSizes::default()
+    });
+    // A child frame's document is a navigation of its own browsing context.
+    let of_page = params.context.as_deref() == Some(&*self.context_id);
+    let document = params.navigation.as_deref().filter(|_| of_page);
+    self.requests.announce(request, document, network_log).await;
   }
 
-  pub(super) async fn on_response_completed(
-    self: &Arc<Self>,
-    params: &ResponseCompletedParameters,
-    emitter: &EventEmitter,
-  ) {
-    let request_id = &*params.request.request;
-    let Some(req) = self
-      .requests
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .get(request_id)
-      .cloned()
-    else {
-      return;
-    };
-    // BiDi sometimes omits responseStarted (e.g. cache-served responses);
-    // synthesise the Response here if necessary.
-    let mut synthesized = None;
-    if req.existing_response().await.is_none() {
-      let response = self.build_response(req.clone(), &params.response, request_id);
-      req.set_response(&response).await;
-      emitter.emit(PageEvent::Response(response.clone()));
-      synthesized = Some(response);
+  pub(super) async fn on_response_started(&self, params: &ResponseStartedParameters) {
+    let id = &*params.request.request;
+    if let Some(open) = self.requests.get(id) {
+      open.request.update_timing(timing(&params.request.timings));
+      let response = self.build_response(open.request, &params.response, id);
+      self.requests.answered(response).await;
     }
-    let sizes = network::RequestSizes {
-      request_body: params.request.body_size.unwrap_or(0),
-      request_headers: params.request.headers_size,
-      response_body: params.response.bytes_received,
-      response_headers: params.response.headers_size.unwrap_or(0),
-    };
-    if [
-      sizes.request_body,
-      sizes.request_headers,
-      sizes.response_body,
-      sizes.response_headers,
-    ] != [0; 4]
-    {
-      req.update_sizes(sizes);
-    }
-    let response = synthesized.or_else(|| {
-      self
-        .responses
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(request_id)
-    });
-    if let Some(resp) = response {
-      resp.finish_success().await;
-    }
-    forget_auth_attempts(
-      &mut self
-        .attempted_auth
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner),
-      request_id,
-    );
+  }
+
+  pub(super) async fn on_response_completed(&self, params: &ResponseCompletedParameters) {
+    let id = &*params.request.request;
     // A redirect is kept for the request that follows it under the same id.
-    if !matches!(params.response.status, 301 | 302 | 303 | 307 | 308) {
-      self
-        .requests
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(request_id);
+    let redirected = matches!(params.response.status, 301 | 302 | 303 | 307 | 308);
+    let open = if redirected {
+      self.requests.get(id)
+    } else {
+      self.requests.take(id)
+    };
+    let Some(Open { request, .. }) = open else { return };
+    // One from the cache may have no start of its own.
+    if request.existing_response().await.is_none() {
+      request.update_timing(timing(&params.request.timings));
+      let response = self.build_response(request.clone(), &params.response, id);
+      self.requests.answered(response).await;
     }
-    emitter.emit(PageEvent::RequestFinished(req));
+    self.forget_auth_attempts(id);
+    let ended = params.request.timings.response_end;
+    let end = if ended > 0.0 {
+      ended - request.timing().start_time
+    } else {
+      -1.0
+    };
+    let sizes = MeasuredSizes {
+      request_body: params.request.body_size,
+      response_headers: params.response.headers_size.filter(|size| *size > 0),
+      response_body: params.response.body_size,
+      ..MeasuredSizes::default()
+    };
+    self.requests.finished(request, end, sizes).await;
+  }
+
+  pub(super) async fn on_fetch_error(&self, params: &FetchErrorParameters) {
+    let id = &*params.request.request;
+    self.forget_auth_attempts(id);
+    if let Some(open) = self.requests.take(id) {
+      self.requests.failed(open.request, -1.0, &params.error_text).await;
+    }
+  }
+
+  fn forget_auth_attempts(&self, request: &str) {
+    let mut attempted = self
+      .attempted_auth
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    forget_auth_attempts(&mut attempted, request);
   }
 
   /// The session-wide `authRequired`-phase intercept pauses every auth
@@ -249,7 +168,7 @@ impl BidiNetworkTracker {
   /// listener never stalls behind it; a failure (e.g. the request died
   /// while the answer was in flight) is logged, matching Playwright's
   /// `sendMayFail`.
-  pub(super) fn on_auth_required(self: &Arc<Self>, params: &AuthRequiredParameters) {
+  pub(super) fn on_auth_required(&self, params: &AuthRequiredParameters) {
     let request_id = &*params.request.request;
     let is_basic = params
       .response
@@ -313,48 +232,15 @@ impl BidiNetworkTracker {
     });
   }
 
-  pub(super) async fn on_fetch_error(self: &Arc<Self>, params: &FetchErrorParameters, emitter: &EventEmitter) {
-    let request_id = &*params.request.request;
-    let Some(req) = self
-      .requests
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .remove(request_id)
-    else {
-      return;
-    };
-    let error_text = if params.error_text.is_empty() {
-      "net::ERR_FAILED".to_string()
-    } else {
-      params.error_text.clone()
-    };
-    req.set_failure(error_text.clone());
-    let response = self
-      .responses
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .remove(request_id);
-    if let Some(resp) = response {
-      resp.finish_failure(crate::error::FerriError::backend(error_text)).await;
-    }
-    forget_auth_attempts(
-      &mut self
-        .attempted_auth
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner),
-      request_id,
-    );
-    emitter.emit(PageEvent::RequestFailed(req));
-  }
-
-  fn build_response(self: &Arc<Self>, request: NetworkRequest, resp: &ResponseData, request_id: &str) -> Response {
+  fn build_response(&self, request: NetworkRequest, resp: &ResponseData, request_id: &str) -> Response {
     let entries = header_entries(&resp.headers);
     Response::new(ResponseInit {
       request,
       url: resp.url.clone(),
       status: i64::try_from(resp.status).unwrap_or(0),
       status_text: resp.status_text.clone(),
-      from_service_worker: resp.from_cache,
+      // `BiDi` tells of the cache, not of a service worker.
+      from_service_worker: false,
       // e.g. "http/1.1", the same source as Playwright's
       // `_setHttpVersion(params.response.protocol)`.
       http_version: Some(resp.protocol.clone()).filter(|protocol| !protocol.is_empty()),
@@ -367,7 +253,7 @@ impl BidiNetworkTracker {
     })
   }
 
-  fn make_body_fn(self: &Arc<Self>, request_id: &str) -> BodyFn {
+  fn make_body_fn(&self, request_id: &str) -> BodyFn {
     let session = Arc::clone(&self.session);
     let request_id = request_id.to_string();
     Arc::new(move || {
@@ -375,6 +261,23 @@ impl BidiNetworkTracker {
       let request_id = request_id.clone();
       Box::pin(async move { session.body(&request_id, DataType::Response).await })
     })
+  }
+}
+
+/// Firefox tells every moment in milliseconds since the epoch, and 0 for one
+/// that never came.
+fn timing(told: &FetchTimingInfo) -> RequestTiming {
+  let after_start = |at: f64| if at > 0.0 { at - told.request_time } else { -1.0 };
+  RequestTiming {
+    start_time: told.request_time,
+    domain_lookup_start: after_start(told.dns_start),
+    domain_lookup_end: after_start(told.dns_end),
+    connect_start: after_start(told.connect_start),
+    secure_connection_start: after_start(told.tls_start),
+    connect_end: after_start(told.connect_end),
+    request_start: after_start(told.request_start),
+    response_start: after_start(told.response_start),
+    response_end: -1.0,
   }
 }
 
@@ -498,29 +401,21 @@ mod tests {
     let tracker = Arc::new(BidiNetworkTracker::new(
       session().await,
       Arc::from("page"),
+      crate::backend::SharedPageState::new("page").requests(Arc::from("page"), &Arc::default()),
       Arc::default(),
       Arc::default(),
-      Arc::default(),
-      Arc::new(arc_swap::ArcSwapOption::empty()),
     ));
     let log = Arc::new(RwLock::new(Vec::new()));
-    let emitter = EventEmitter::new();
-    let kept = || {
-      (
-        tracker.requests.lock().unwrap().len(),
-        tracker.responses.lock().unwrap().len(),
-      )
-    };
 
     for (url, status, redirects) in [("http://a.test/old", 302, 0), ("http://a.test/new", 200, 1)] {
       let sent = told(event("1", url, redirects, &json!({})));
-      tracker.on_before_request_sent(&sent, &emitter, &log).await;
+      tracker.on_before_request_sent(&sent, &log).await;
       let started = told(event("1", url, redirects, &answered(url, status)));
-      tracker.on_response_started(&started, &emitter).await;
+      tracker.on_response_started(&started).await;
       let completed = told(event("1", url, redirects, &answered(url, status)));
-      tracker.on_response_completed(&completed, &emitter).await;
+      tracker.on_response_completed(&completed).await;
     }
-    assert_eq!(kept(), (0, 0));
+    assert!(tracker.requests.get("1").is_none());
     let last = log.read().await.last().cloned().unwrap();
     assert_eq!(last.redirected_from().unwrap().url(), "http://a.test/old");
   }

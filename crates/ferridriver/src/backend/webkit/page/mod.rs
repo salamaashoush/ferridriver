@@ -235,7 +235,7 @@ pub struct WebKitPageInner {
   /// listener inserts on `Network.requestWillBeSent`, links responses
   /// on `Network.responseReceived`, and removes on terminal
   /// finished/failed events.
-  pub(crate) requests: Arc<std::sync::Mutex<rustc_hash::FxHashMap<String, crate::network::Request>>>,
+  pub(crate) requests: Arc<crate::backend::requests::Requests>,
   /// Registered network-interception routes. Listener consults this
   /// vec on `Network.requestIntercepted` to decide which handler to
   /// invoke.
@@ -389,8 +389,11 @@ impl WebKitPage {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .seed(frames);
 
+      let shared = crate::backend::SharedPageState::with_frame_cache(frame_cache);
+      let navigations = Arc::default();
+      let requests = shared.requests(Arc::from(proxy_id.as_str()), &navigations);
       let page = WebKitPage(Arc::new(WebKitPageInner {
-        shared: crate::backend::SharedPageState::with_frame_cache(frame_cache),
+        shared,
         proxy,
         target: Arc::new(ArcSwap::from_pointee(target)),
         browser: root,
@@ -412,7 +415,7 @@ impl WebKitPage {
           config: None,
           bootstrap_mobile: initial_mobile,
         })),
-        requests: Arc::new(std::sync::Mutex::new(rustc_hash::FxHashMap::default())),
+        requests,
         routes: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         intercept_enabled: Arc::new(AtomicBool::new(false)),
         settings: Arc::new(std::sync::Mutex::new(settings)),
@@ -427,7 +430,7 @@ impl WebKitPage {
         screencast_hub: crate::backend::screencast::ScreencastHub::default(),
         network_idle: Arc::default(),
         mouse: Arc::default(),
-        navigations: Arc::default(),
+        navigations,
         console_log: Arc::new(ArcSwap::from_pointee(tokio::sync::RwLock::new(Vec::new()))),
         network_log: Arc::new(ArcSwap::from_pointee(tokio::sync::RwLock::new(Vec::new()))),
         dialog_log: Arc::new(ArcSwap::from_pointee(tokio::sync::RwLock::new(Vec::new()))),

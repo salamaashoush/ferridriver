@@ -431,7 +431,7 @@ impl CdpPage {
     }
 
     let handle = Self::spawn_fetch_listener(
-      Arc::clone(&self.transport),
+      Arc::clone(&self.network),
       self.session_id.clone(),
       Arc::clone(&self.routes),
       Credentials {
@@ -496,15 +496,15 @@ impl CdpPage {
   }
 
   pub(super) fn spawn_fetch_listener(
-    transport: Arc<CdpTransport>,
+    network: Arc<NetworkTracker>,
     session_id: Option<Arc<str>>,
     routes: Arc<tokio::sync::RwLock<Vec<crate::route::RegisteredRoute>>>,
     credentials: Credentials,
   ) -> tokio::task::AbortHandle {
     // Subscribe before enabling Fetch: Chrome can pause a request before its enable reply.
-    let rx = transport.tap_event_domains(&["Fetch"], session_id.as_deref());
+    let rx = network.transport().tap_event_domains(&["Fetch"], session_id.as_deref());
     tokio::spawn(async move {
-      Self::handle_fetch_events(transport, session_id, routes, credentials, rx).await;
+      Self::handle_fetch_events(network, session_id, routes, credentials, rx).await;
     })
     .abort_handle()
   }
@@ -538,12 +538,13 @@ impl CdpPage {
   }
 
   async fn handle_fetch_events(
-    transport: Arc<CdpTransport>,
+    network: Arc<NetworkTracker>,
     session_id: Option<Arc<str>>,
     routes: Arc<tokio::sync::RwLock<Vec<crate::route::RegisteredRoute>>>,
     credentials: Credentials,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<Arc<CdpMessage>>,
   ) {
+    let transport = Arc::clone(network.transport());
     let mut attempted_auth = rustc_hash::FxHashSet::<String>::default();
     while let Some(message) = rx.recv().await {
       if session_id.is_some() && message.session() != session_id.as_deref() {
@@ -568,7 +569,7 @@ impl CdpPage {
           });
         },
         Some(CdpEvent::FetchRequestPaused(event)) => {
-          Self::on_request_paused(event, &transport, session_id.as_ref(), &routes).await;
+          Self::on_request_paused(event, &network, session_id.as_ref(), &routes).await;
         },
         _ => {},
       }
@@ -624,7 +625,7 @@ impl CdpPage {
 
   async fn on_request_paused(
     event: &RequestPausedEvent,
-    transport: &Arc<CdpTransport>,
+    network: &Arc<NetworkTracker>,
     session_id: Option<&Arc<str>>,
     routes: &Arc<tokio::sync::RwLock<Vec<crate::route::RegisteredRoute>>>,
   ) {
@@ -639,17 +640,17 @@ impl CdpPage {
       crate::route::any_matching_route(&guard, url)
     };
 
-    let transport2 = Arc::clone(transport);
+    let transport2 = Arc::clone(network.transport());
     let sid2 = session_id.cloned();
     let request_id = event.request_id.clone();
     if has_match {
-      let intercepted = crate::route::InterceptedRequest {
+      let mut intercepted = crate::route::InterceptedRequest {
         request_id: request_id.clone(),
         url: url.to_string(),
         method: request.method.clone(),
         headers: request.headers.clone().into_iter().collect(),
-        post_data: request.post_data.clone(),
-        resource_type: super::network_tracker::resource_type(event.resource_type),
+        post_data: super::network_tracker::post_data(request),
+        resource_type: crate::network::ResourceType::Other,
       };
 
       // Each paused request is resolved on its own task. Running the
@@ -663,7 +664,10 @@ impl CdpPage {
       // interception listener spawns the same way
       // (`webkit/events.rs::handle_request_intercepted`).
       let routes2 = Arc::clone(routes);
+      let network = Arc::clone(network);
+      let (paused, network_id) = (event.resource_type, event.network_id.clone());
       tokio::spawn(async move {
+        intercepted.resource_type = network.asked_as(paused, network_id.as_deref()).await;
         let action = crate::route::run_route_chain(&routes2, intercepted).await;
         Self::execute_route_action(&transport2, sid2.as_deref(), &request_id, Some(action)).await;
       });
@@ -900,47 +904,16 @@ mod interception_guard_tests {
   fn dummy_cdp_page() -> CdpPage {
     let dispatcher = Arc::new(CdpDispatcher::new());
     let transport = Arc::new(CdpTransport::from_test_dispatcher(dispatcher));
-    let shared = crate::backend::SharedPageState::new("target-1");
-    CdpPage(Arc::new(CdpPageInner {
-      shared,
+    CdpPage(Arc::new(CdpPageInner::new(NewPage {
       transport,
-      session_id: Some(Arc::from("sid-1")),
-      setup: Arc::default(),
-      target_id: Arc::from("target-1"),
-      browser_context_id: None,
-      frame_contexts: Arc::new(std::sync::RwLock::new(FxHashMap::default())),
-      utility_contexts: Arc::default(),
-      frame_contexts_notify: Arc::new(tokio::sync::Notify::new()),
-      renderers: Arc::default(),
-      exposed_fns: Arc::default(),
-      binding_initialized: Arc::new(tokio::sync::Mutex::new(false)),
-      routes: Arc::new(tokio::sync::RwLock::new(Vec::new())),
-      fetch: Arc::default(),
-      http_credentials: Arc::new(tokio::sync::RwLock::new(None)),
-      proxy_credentials: Arc::new(tokio::sync::RwLock::new(None)),
-      main_frame_id: Arc::new(tokio::sync::OnceCell::new()),
-      last_metrics: Arc::new(std::sync::Mutex::new(None)),
-      last_media: Arc::new(std::sync::Mutex::new(None)),
+      session: Some("sid-1".into()),
+      target: "target-1".into(),
+      browser_context: None,
       headful: false,
-      no_defaults: false,
       flavor: CdpFlavor::Chromium,
-      window_id: Arc::new(tokio::sync::OnceCell::new()),
-      context_screen: Arc::new(std::sync::Mutex::new(None)),
-      seeded_frame_tree: Arc::new(std::sync::Mutex::new(None)),
-      navigations: Arc::default(),
-      injected_script: Arc::new(InjectedScriptManager::new()),
-      file_chooser_intercept_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-      screencast_hub: crate::backend::screencast::ScreencastHub::default(),
-      screen_recorder: recording::ScreenRecorder::default(),
-      download_behavior_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-      accept_downloads: Arc::new(std::sync::atomic::AtomicBool::new(true)),
       downloads_dir: new_downloads_dir().expect("temp downloads dir"),
-      network_idle: Arc::default(),
-      listener_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
-      drag_manager: DragManagerState::new(),
-      touch_emulation_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
       network_registry: Arc::new(ContextNetworkRegistry::default()),
-    }))
+    })))
   }
 
   #[tokio::test]

@@ -23,8 +23,8 @@ use crate::backend::{
 };
 use crate::console_message::ConsoleMessage;
 use crate::error::{FerriError, Result};
-use crate::events::{EventEmitter, PageEvent};
-use crate::network::{self, BodyFn, Request as NetworkRequest, RequestInit, Response, ResponseInit};
+use crate::events::PageEvent;
+use crate::network::{BodyFn, Request as NetworkRequest, RequestInit, Response, ResponseInit};
 use crate::state::DialogEvent;
 use ferridriver_types::keyboard::KeyStroke;
 

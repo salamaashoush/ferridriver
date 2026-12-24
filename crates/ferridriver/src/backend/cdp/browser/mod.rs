@@ -656,50 +656,26 @@ impl CdpBrowser {
     Ok(pages.finish())
   }
 
+  fn page_inner(&self, target: String, session: Option<String>, browser_context: Option<&str>) -> CdpPageInner {
+    CdpPageInner::new(NewPage {
+      transport: Arc::clone(&self.transport),
+      session,
+      target,
+      browser_context,
+      headful: self.headful,
+      flavor: self.flavor,
+      downloads_dir: Arc::clone(&self.downloads_dir),
+      network_registry: Arc::clone(&self.network_registry),
+    })
+  }
+
   pub(super) fn adopted_page(&self, target_id: String, sid: Option<String>) -> CdpPage {
-    let shared = super::super::SharedPageState::new(&target_id);
     if let Some(ref session_id) = sid {
       self.network_registry.register_page_session(session_id, None);
     }
     CdpPage(Arc::new(CdpPageInner {
-      shared,
-      transport: Arc::clone(&self.transport),
-      session_id: sid.map(Arc::from),
-      setup: Arc::default(),
-      target_id: Arc::from(target_id),
-      browser_context_id: None,
-      frame_contexts: Arc::new(std::sync::RwLock::new(FxHashMap::default())),
-      utility_contexts: Arc::default(),
-      frame_contexts_notify: Arc::new(tokio::sync::Notify::new()),
-      renderers: Arc::default(),
-      exposed_fns: Arc::default(),
-      binding_initialized: Arc::new(tokio::sync::Mutex::new(false)),
-      routes: Arc::new(tokio::sync::RwLock::new(Vec::new())),
-      fetch: Arc::default(),
-      http_credentials: Arc::new(tokio::sync::RwLock::new(None)),
-      proxy_credentials: Arc::new(tokio::sync::RwLock::new(None)),
-      main_frame_id: Arc::new(tokio::sync::OnceCell::new()),
-      last_metrics: Arc::default(),
-      last_media: Arc::default(),
-      headful: self.headful,
       no_defaults: self.default_overrides.is_skipped(),
-      flavor: self.flavor,
-      window_id: Arc::new(tokio::sync::OnceCell::new()),
-      context_screen: Arc::new(std::sync::Mutex::new(None)),
-      seeded_frame_tree: Arc::new(std::sync::Mutex::new(None)),
-      navigations: Arc::default(),
-      injected_script: Arc::new(InjectedScriptManager::new()),
-      file_chooser_intercept_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-      screencast_hub: crate::backend::screencast::ScreencastHub::default(),
-      screen_recorder: recording::ScreenRecorder::default(),
-      download_behavior_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-      accept_downloads: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-      downloads_dir: Arc::clone(&self.downloads_dir),
-      network_idle: Arc::default(),
-      listener_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
-      drag_manager: DragManagerState::new(),
-      touch_emulation_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-      network_registry: Arc::clone(&self.network_registry),
+      ..self.page_inner(target_id, sid, None)
     }))
   }
 
@@ -956,51 +932,18 @@ impl CdpBrowser {
     injected_script
       .injected
       .store(true, std::sync::atomic::Ordering::Relaxed);
-    let shared = super::super::SharedPageState::new(&target_id);
     self.network_registry.register_page_session(&sid, browser_context_id);
     let page = CdpPage(Arc::new(CdpPageInner {
-      shared,
-      transport: Arc::clone(&self.transport),
-      session_id: Some(Arc::from(sid)),
-      setup: Arc::default(),
-      target_id: Arc::from(target_id),
-      browser_context_id: browser_context_id.map(Arc::from),
-      frame_contexts: Arc::new(std::sync::RwLock::new(FxHashMap::default())),
-      utility_contexts: Arc::default(),
-      frame_contexts_notify: Arc::new(tokio::sync::Notify::new()),
-      renderers: Arc::default(),
-      exposed_fns: Arc::default(),
-      binding_initialized: Arc::new(tokio::sync::Mutex::new(false)),
-      routes: Arc::new(tokio::sync::RwLock::new(Vec::new())),
-      fetch: Arc::default(),
-      http_credentials: Arc::new(tokio::sync::RwLock::new(None)),
-      proxy_credentials: Arc::new(tokio::sync::RwLock::new(None)),
-      main_frame_id: Arc::new(tokio::sync::OnceCell::new()),
-      // Seed the metrics and media caches with the exact params just shipped,
-      // so `apply_context_options` skips redundant RTTs when defaults match.
+      // What was just sent, so that `apply_context_options` does not send it
+      // again.
       last_metrics: Arc::new(std::sync::Mutex::new(desired_metrics)),
       last_media: Arc::new(std::sync::Mutex::new(applied_media)),
-      headful: self.headful,
       no_defaults: self.default_overrides.is_skipped() && browser_context_id.is_none(),
-      flavor: self.flavor,
-      window_id: Arc::new(tokio::sync::OnceCell::new()),
-      context_screen: Arc::new(std::sync::Mutex::new(None)),
-      seeded_frame_tree: Arc::default(),
-      navigations: Arc::default(),
       injected_script,
-      file_chooser_intercept_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-      screencast_hub: crate::backend::screencast::ScreencastHub::default(),
-      screen_recorder: recording::ScreenRecorder::default(),
-      download_behavior_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-      accept_downloads: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-      downloads_dir: Arc::clone(&self.downloads_dir),
-      network_idle: Arc::default(),
-      listener_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
-      drag_manager: DragManagerState::new(),
       touch_emulation_enabled: Arc::new(std::sync::atomic::AtomicBool::new(
         viewport.is_some_and(|v| v.has_touch) && !self.flavor.is_lightpanda(),
       )),
-      network_registry: Arc::clone(&self.network_registry),
+      ..self.page_inner(target_id, Some(sid), browser_context_id)
     }));
 
     // Register lifecycle tracker in the transport reader (synchronous update, zero overhead)

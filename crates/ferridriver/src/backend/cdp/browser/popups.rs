@@ -6,12 +6,11 @@ use ferridriver_cdp_proto::runtime::RunIfWaitingForDebugger;
 use ferridriver_cdp_proto::target::AttachedToTargetEvent;
 
 use super::CdpMessage;
-use crate::backend::SharedPageState;
 
 use super::{
   AnyPage, Arc, AttachCtx, AttachTasks, AttachedTargets, CdpBrowser, CdpFlavor, CdpPage, CdpPageInner, CdpTransport,
-  ContextNetworkRegistry, CreateLedger, DownloadsDir, DragManagerState, FxHashMap, InjectedScriptManager, ParkedTarget,
-  Result, apply_worker_network_conditions, paused, recording, recycle, settings,
+  ContextNetworkRegistry, CreateLedger, DownloadsDir, FxHashMap, InjectedScriptManager, NewPage, ParkedTarget, Result,
+  apply_worker_network_conditions, paused, recycle, settings,
 };
 
 const LIGHTPANDA_PLACEHOLDER_CONTEXT: &str = "BID-STARTUP";
@@ -393,44 +392,19 @@ impl CdpBrowser {
       .injected
       .store(true, std::sync::atomic::Ordering::Relaxed);
     let page = CdpPage(Arc::new(CdpPageInner {
-      shared: SharedPageState::new(target_id),
-      transport: Arc::clone(transport),
-      session_id: Some(Arc::from(session_id)),
       setup: Arc::new(paused::PausedSetup::paused()),
-      target_id: Arc::from(target_id),
-      browser_context_id: browser_context_id.map(Arc::from),
-      frame_contexts: Arc::new(std::sync::RwLock::new(FxHashMap::default())),
-      utility_contexts: Arc::default(),
-      frame_contexts_notify: Arc::new(tokio::sync::Notify::new()),
-      renderers: Arc::default(),
-      exposed_fns: Arc::default(),
-      binding_initialized: Arc::new(tokio::sync::Mutex::new(false)),
-      routes: Arc::new(tokio::sync::RwLock::new(Vec::new())),
-      fetch: Arc::default(),
-      http_credentials: Arc::new(tokio::sync::RwLock::new(None)),
-      proxy_credentials: Arc::new(tokio::sync::RwLock::new(None)),
-      main_frame_id: Arc::new(tokio::sync::OnceCell::new()),
-      last_metrics: Arc::default(),
       last_media: Arc::new(std::sync::Mutex::new(Some(settings::Media::default()))),
-      headful,
-      no_defaults: false,
-      flavor,
-      window_id: Arc::new(tokio::sync::OnceCell::new()),
-      context_screen: Arc::new(std::sync::Mutex::new(None)),
-      seeded_frame_tree: Arc::new(std::sync::Mutex::new(None)),
-      navigations: Arc::default(),
       injected_script,
-      file_chooser_intercept_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-      screencast_hub: crate::backend::screencast::ScreencastHub::default(),
-      screen_recorder: recording::ScreenRecorder::default(),
-      download_behavior_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-      accept_downloads: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-      downloads_dir: Arc::clone(downloads_dir),
-      network_idle: Arc::default(),
-      listener_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
-      drag_manager: DragManagerState::new(),
-      touch_emulation_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-      network_registry: Arc::clone(network_registry),
+      ..CdpPageInner::new(NewPage {
+        transport: Arc::clone(transport),
+        session: Some(session_id.to_string()),
+        target: target_id.to_string(),
+        browser_context: browser_context_id,
+        headful,
+        flavor,
+        downloads_dir: Arc::clone(downloads_dir),
+        network_registry: Arc::clone(network_registry),
+      })
     }));
     page
       .transport

@@ -14,6 +14,8 @@ use std::sync::{Arc, Weak};
 use tokio::sync::RwLock;
 
 use crate::backend::keyboard::KeyboardState;
+use crate::backend::navigation::Navigations;
+use crate::backend::requests::Requests;
 use crate::backend::{AnyElement, PageBackref, SharedMediaEmulation};
 use crate::console_message::{ConsoleMessage, ConsoleMessageLocation};
 use crate::dialog::{Dialog, DialogManager, DialogResponder, DialogType};
@@ -136,6 +138,16 @@ impl SharedPageState {
   #[must_use]
   pub fn new(main_frame_id: &str) -> Self {
     Self::with_frame_cache(Arc::new(std::sync::Mutex::new(FrameCache::new(main_frame_id))))
+  }
+
+  /// The requests of this page, whose stable identity is `page`.
+  pub(crate) fn requests(&self, page: Arc<str>, navigations: &Arc<Navigations>) -> Arc<Requests> {
+    Arc::new(Requests::new(
+      page,
+      Arc::clone(navigations),
+      self.events.clone(),
+      Arc::clone(&self.scoped_secrets),
+    ))
   }
 
   /// Create fresh per-page state using an already-constructed `FrameCache`.

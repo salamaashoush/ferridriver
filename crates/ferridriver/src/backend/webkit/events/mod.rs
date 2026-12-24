@@ -146,8 +146,6 @@ pub fn attach_listeners(
     engine_injected: page.engine_injected_flag(),
     global_object_id: page.global_object_id_slot(),
     exposed_fns: Arc::clone(&page.exposed_fns),
-    page_proxy_id: Arc::from(page.page_proxy_id()),
-    scoped_secrets: Arc::clone(&page.shared.scoped_secrets),
   };
   let dialog_log = Arc::clone(&page.dialog_log);
   // Provisional-target slot. Populated on `Target.targetCreated` with
@@ -368,7 +366,7 @@ struct TargetListenerCtx {
   emitter_frame: crate::events::EventEmitter,
   page_backref: crate::backend::PageBackref,
   file_chooser_manager: crate::file_chooser::FileChooserManager,
-  requests: Requests,
+  requests: Arc<crate::backend::requests::Requests>,
   routes: Routes,
   frame_contexts: FrameContexts,
   utility_contexts: FrameContexts,
@@ -397,10 +395,6 @@ struct TargetListenerCtx {
   /// session) so exposed functions keep working after a cross-process
   /// navigation swaps the live target — the main listener follows the swap.
   exposed_fns: Arc<crate::backend::ExposedBindings>,
-  /// Owning page's proxy id — stamped on every captured `Request` as
-  /// its `page_guid` for context-level page attribution.
-  page_proxy_id: Arc<str>,
-  scoped_secrets: Arc<arc_swap::ArcSwapOption<crate::secret_fill::ScopedSecretStore>>,
 }
 
 impl TargetListenerCtx {
@@ -536,8 +530,8 @@ async fn dispatch_target_event(ctx: &TargetListenerCtx, env: super::protocol::En
       handle_loading_failed(ctx, event).await;
     },
     WebKitEvent::NetworkRequestIntercepted(event) => {
-      let asked = network::requested(&ctx.requests, &event.request_id);
-      let kind = asked.map_or_default(|request| request.kind());
+      let asked = ctx.requests.get(&event.request_id);
+      let kind = asked.map_or_default(|open| open.request.kind());
       handle_request_intercepted(event, kind, &ctx.target(), &ctx.routes);
     },
     WebKitEvent::RuntimeExecutionContextCreated(event) => {
@@ -625,7 +619,6 @@ async fn dispatch_page_event(ctx: &TargetListenerCtx, event: WebKitEvent) {
   }
 }
 
-type Requests = Arc<std::sync::Mutex<rustc_hash::FxHashMap<String, NetworkRequest>>>;
 /// Stash for an in-flight provisional target: the opened session, its
 /// target id, and the forwarding receiver of the drain task spawned at
 /// creation (becomes the listener's `target_rx` on commit).

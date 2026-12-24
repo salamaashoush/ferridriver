@@ -260,14 +260,15 @@ impl Response {
     Ok(bytes)
   }
 
-  /// Body decoded as UTF-8 text.
+  /// Body decoded as UTF-8 text. What is not UTF-8 is replaced, as Node's
+  /// `buffer.toString('utf8')` does for Playwright.
   ///
   /// # Errors
   ///
-  /// Returns an error if the body fetch fails or the bytes are not UTF-8.
+  /// Returns an error if the body fetch fails.
   pub async fn text(&self) -> Result<String> {
     let bytes = self.body().await?;
-    String::from_utf8(bytes).map_err(|e| FerriError::Backend(format!("response body is not UTF-8: {e}")))
+    Ok(String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
   }
 
   /// Playwright: `response.json()`: the body read as `T`, or as a

@@ -11,73 +11,56 @@ use ferridriver_webkit_proto::network::{
 use ferridriver_webkit_proto::page::ResourceType as ToldType;
 use serde_json::Value;
 
-use super::{Requests, TargetListenerCtx};
+use super::TargetListenerCtx;
 use crate::network::{
-  BodyFn, Headers, RemoteAddr, Request as NetworkRequest, RequestInit, ResourceType, Response, ResponseInit,
-  SecurityDetails, WebSocket, WebSocketPayload,
+  BodyFn, Headers, MeasuredSizes, RemoteAddr, Request as NetworkRequest, RequestInit, RequestTiming, ResourceType,
+  Response, ResponseInit, SecurityDetails, WebSocket, WebSocketPayload,
 };
 
-/// Push a fresh [`NetworkRequest`] into the per-page table and the
-/// context log. When `redirectResponse` is present, link the chain
-/// (the prior request's `redirected_to` slot points at the new one).
+/// A request is sent, or a redirect of the one before it under the same id.
 pub(super) async fn handle_request_will_be_sent(ctx: &TargetListenerCtx, event: RequestWillBeSentEvent) {
-  let requests = &ctx.requests;
-  // Redirect chain: when this request follows a redirect, the prior
-  // request is in our table at the same `requestId` (PW WebKit reuses
-  // the id across the redirect). Finalize the prior with the redirect
-  // response and link the chain.
-  let redirected_from: Option<NetworkRequest> = match event.redirect_response {
-    Some(redirect) => {
-      let previous = take(requests, &event.request_id);
-      if let Some(previous) = &previous {
-        tell_sent_headers(ctx, previous, &redirect).await;
-        let response = build_response(previous.clone(), redirect, None);
-        previous.set_response(&response).await;
-        response.finish_success().await;
-        ctx.emitter.emit(crate::events::PageEvent::Response(response));
-        ctx
-          .emitter
-          .emit(crate::events::PageEvent::RequestFinished(previous.clone()));
-      }
-      previous
-    },
-    None => None,
-  };
-
-  let mut headers = string_headers(&event.request.headers);
-  if let Some(store) = ctx.scoped_secrets.load_full() {
-    store.scrub_headers(&mut headers);
+  let previous = event.redirect_response.zip(ctx.requests.take(&event.request_id));
+  let mut redirected_from = None;
+  if let Some((redirect, open)) = previous {
+    tell_sent_headers(ctx, &open.request, &redirect).await;
+    let end = redirect
+      .timing
+      .as_ref()
+      .map_or(-1.0, |_| open.since_sent(event.timestamp));
+    let response = build_response(&open.request, redirect, None);
+    ctx.requests.answered(response).await;
+    ctx
+      .requests
+      .finished(open.request.clone(), end, MeasuredSizes::default())
+      .await;
+    redirected_from = Some(open.request);
   }
+
   let kind = event.r#type.map_or_default(resource_type);
-  let is_navigation_request = kind == ResourceType::Document;
-  let req = NetworkRequest::new(RequestInit {
-    id: event.request_id.clone(),
+  let document =
+    (kind == ResourceType::Document && super::is_main_frame(ctx, &event.frame_id)).then_some(event.loader_id);
+  let init = RequestInit {
+    id: event.request_id,
     url: event.request.url,
     method: event.request.method,
     resource_type: kind,
-    is_navigation_request,
+    is_navigation_request: kind == ResourceType::Document,
     post_data: event.request.post_data.and_then(|data| BASE64.decode(data).ok()),
-    headers,
+    headers: string_headers(&event.request.headers),
     frame_id: Some(event.frame_id),
-    page_guid: Some(ctx.page_proxy_id.to_string()),
+    page_guid: None,
     redirected_from,
     // `walltime` is epoch seconds (wkInterceptableRequest.ts: `* 1000`).
-    timing: (event.walltime > 0.0).then(|| crate::network::RequestTiming {
+    timing: (event.walltime > 0.0).then(|| RequestTiming {
       start_time: event.walltime * 1000.0,
-      ..crate::network::RequestTiming::empty()
+      ..RequestTiming::empty()
     }),
     raw_headers_fn: None,
-  });
-  requests
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .insert(event.request_id, req.clone());
-  let log = arc_swap::Guard::into_inner(ctx.network_log.load());
-  crate::state::push_capped(&mut *log.write().await, req.clone(), crate::state::NETWORK_LOG_CAP);
-  if is_navigation_request && req.frame_id().is_some_and(|frame| super::is_main_frame(ctx, frame)) {
-    ctx.navigations.requested(&event.loader_id, req.clone());
+  };
+  if let Some(request) = ctx.requests.begin(init, event.timestamp) {
+    let log = arc_swap::Guard::into_inner(ctx.network_log.load());
+    ctx.requests.announce(request, document.as_deref(), &log).await;
   }
-  ctx.emitter.emit(crate::events::PageEvent::Request(req));
 }
 
 /// Playwright's names for what asked for a resource
@@ -99,19 +82,21 @@ pub(super) fn resource_type(told: ToldType) -> ResourceType {
   }
 }
 
-pub(super) fn requested(requests: &Requests, id: &str) -> Option<NetworkRequest> {
-  requests
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .get(id)
-    .cloned()
-}
-
-fn take(requests: &Requests, id: &str) -> Option<NetworkRequest> {
-  requests
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .remove(id)
+/// `WebKit` tells milliseconds since the start, and what did not happen as
+/// -1000. On macOS a lookup can start before the request does.
+fn timing(told: &proto::ResourceTiming) -> RequestTiming {
+  let known = |at: f64| if at > 0.0 { at } else { -1.0 };
+  RequestTiming {
+    start_time: 0.0,
+    domain_lookup_start: known(told.domain_lookup_start),
+    domain_lookup_end: known(told.domain_lookup_end),
+    connect_start: known(told.connect_start),
+    secure_connection_start: known(told.secure_connection_start),
+    connect_end: known(told.connect_end),
+    request_start: known(told.request_start),
+    response_start: known(told.response_start),
+    response_end: -1.0,
+  }
 }
 
 /// The headers of a message: the protocol has them as an object.
@@ -154,14 +139,13 @@ async fn tell_sent_headers(ctx: &TargetListenerCtx, request: &NetworkRequest, re
         .map_or_else(|| host.to_string(), |port| format!("{host}:{port}")),
     });
   }
-  if let Some(store) = ctx.scoped_secrets.load_full() {
-    store.scrub_header_entries(&mut sent);
-  }
+  ctx.requests.scrub(&mut sent);
   request.set_raw_headers(sent).await;
 }
 
 /// Build a [`Response`] for `request`, whose body `body_fn` fetches.
-fn build_response(request: NetworkRequest, response: proto::Response, body_fn: Option<BodyFn>) -> Response {
+fn build_response(request: &NetworkRequest, response: proto::Response, body_fn: Option<BodyFn>) -> Response {
+  request.update_timing(response.timing.as_ref().map_or_default(timing));
   let headers = string_headers(&response.headers);
   // The protocol reports response headers as a map, so a header the
   // server sent twice arrives joined and would otherwise be one entry.
@@ -175,11 +159,11 @@ fn build_response(request: NetworkRequest, response: proto::Response, body_fn: O
   // issuer.
   let certificate = response.security.and_then(|security| security.certificate);
   Response::new(ResponseInit {
-    request,
+    request: request.clone(),
     url: response.url,
     status: response.status.into(),
     status_text: response.status_text,
-    from_service_worker: false,
+    from_service_worker: response.source == proto::ResponseSource::ServiceWorker,
     // Both come with the metrics, once the response is complete.
     http_version: None,
     remote_addr: None,
@@ -197,14 +181,13 @@ fn build_response(request: NetworkRequest, response: proto::Response, body_fn: O
 }
 
 pub(super) async fn handle_response_received(ctx: &TargetListenerCtx, event: ResponseReceivedEvent) {
-  let Some(req) = requested(&ctx.requests, &event.request_id) else {
+  let Some(open) = ctx.requests.get(&event.request_id) else {
     return;
   };
   let body_fn = build_body_fn(ctx.target(), event.request_id);
-  tell_sent_headers(ctx, &req, &event.response).await;
-  let response = build_response(req.clone(), event.response, Some(body_fn));
-  req.set_response(&response).await;
-  ctx.emitter.emit(crate::events::PageEvent::Response(response));
+  tell_sent_headers(ctx, &open.request, &event.response).await;
+  let response = build_response(&open.request, event.response, Some(body_fn));
+  ctx.requests.answered(response).await;
 }
 
 /// Build a body-fetcher closure that runs `Network.getResponseBody`
@@ -234,24 +217,15 @@ fn build_body_fn(target: crate::backend::webkit::connection::Session, request_id
 /// `Network.loadingFinished`: the response is complete, and its metrics
 /// carry the server's address (`wkPage.ts::_onLoadingFinished`).
 pub(super) async fn handle_loading_finished(ctx: &TargetListenerCtx, event: LoadingFinishedEvent) {
-  let Some(req) = take(&ctx.requests, &event.request_id) else {
+  let Some(open) = ctx.requests.take(&event.request_id) else {
     return;
   };
-  let metrics = event.metrics;
-  if let Some(metrics) = &metrics {
-    let bytes = |count: Option<f64>| count.map_or(0, crate::backend::common::f64_to_u64_saturating);
-    let sizes = crate::network::RequestSizes {
-      request_headers: bytes(metrics.request_header_bytes_sent),
-      request_body: bytes(metrics.request_body_bytes_sent),
-      response_headers: bytes(metrics.response_header_bytes_received),
-      response_body: bytes(metrics.response_body_bytes_received),
-    };
-    if sizes.request_headers + sizes.request_body + sizes.response_headers + sizes.response_body > 0 {
-      req.update_sizes(sizes);
-    }
-  }
-  if let Some(response) = req.existing_response().await {
-    if let Some(metrics) = metrics {
+  let mut sizes = MeasuredSizes::default();
+  if let Some(metrics) = event.metrics {
+    let bytes = |count: Option<f64>| count.map(crate::backend::common::f64_to_u64_saturating);
+    sizes.response_headers = bytes(metrics.response_header_bytes_received);
+    sizes.response_body = bytes(metrics.response_body_bytes_received);
+    if let Some(response) = open.request.existing_response().await {
       if let Some(addr) = metrics.remote_address.as_deref().and_then(parse_remote_address) {
         response.set_server_addr(addr).await;
       }
@@ -262,22 +236,16 @@ pub(super) async fn handle_loading_finished(ctx: &TargetListenerCtx, event: Load
         response.set_security_protocol(protocol).await;
       }
     }
-    response.finish_success().await;
   }
-  ctx.emitter.emit(crate::events::PageEvent::RequestFinished(req));
+  let end = open.since_sent(event.timestamp);
+  ctx.requests.finished(open.request, end, sizes).await;
 }
 
 pub(super) async fn handle_loading_failed(ctx: &TargetListenerCtx, event: LoadingFailedEvent) {
-  let Some(req) = take(&ctx.requests, &event.request_id) else {
-    return;
-  };
-  if let Some(response) = req.existing_response().await {
-    response
-      .finish_failure(crate::error::FerriError::backend(event.error_text.clone()))
-      .await;
+  if let Some(open) = ctx.requests.take(&event.request_id) {
+    let end = open.since_sent(event.timestamp);
+    ctx.requests.failed(open.request, end, &event.error_text).await;
   }
-  req.set_failure(event.error_text);
-  ctx.emitter.emit(crate::events::PageEvent::RequestFailed(req));
 }
 
 /// `host:port` as `WebKit` reports it, an IPv6 host bare and bracketed in

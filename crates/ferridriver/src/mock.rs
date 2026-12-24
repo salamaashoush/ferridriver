@@ -835,7 +835,7 @@ impl MockRouter {
   async fn match_action(&self, request: &InterceptedRequest) -> Option<MockAction> {
     let method = Method::from_bytes(request.method.as_bytes()).unwrap_or(Method::GET);
     let headers = build_header_map(&request.headers);
-    let body = request.post_data.as_deref().map(str::as_bytes);
+    let body = request.post_data.as_deref();
     let mock_req = MockRequest::from_url(&method, &request.url, &headers, body);
     // Use `try_match_request` directly in this async path rather than
     // calling `try_match_request_sync` and falling back to `try_match_request`
@@ -965,7 +965,7 @@ impl MockRouter {
     use ferrimock::types::StreamingResponse;
 
     let headers = build_header_map(&req.headers);
-    let body = req.post_data.as_deref().map(str::as_bytes);
+    let body = req.post_data.as_deref();
     let (path, query) = extract_path_and_query(&req.url);
     let uri = match query {
       Some(q) => format!("{path}?{q}"),
@@ -1001,7 +1001,7 @@ impl MockRouter {
       .split('#')
       .next()
       .and_then(|u| u.split_once('?').map(|(_, q)| q));
-    let orig_body = req.post_data.as_ref().map(|s| Bytes::copy_from_slice(s.as_bytes()));
+    let orig_body = req.post_data.as_deref().map(Bytes::copy_from_slice);
 
     let (patched_query, patched_body) = match plan.prepare_request(&mut hdrs, orig_query, orig_body.clone()) {
       Ok(pair) => pair,
@@ -1124,7 +1124,7 @@ impl MockRouter {
           .split('#')
           .next()
           .and_then(|u| u.split_once('?').map(|(_, q)| q));
-        let orig_body = request.post_data.as_ref().map(|s| Bytes::copy_from_slice(s.as_bytes()));
+        let orig_body = request.post_data.as_deref().map(Bytes::copy_from_slice);
         let patcher = ferrimock::engine::RequestPatcher::new(request_patches);
         let (new_hdrs, new_body, new_query) = patcher.apply(hdrs, orig_body, orig_query).ok()?;
         hdrs = new_hdrs;
@@ -1712,7 +1712,7 @@ mod tests {
       url: url.to_owned(),
       method: method.to_owned(),
       headers: FxHashMap::default(),
-      post_data: post_data.map(str::to_owned),
+      post_data: post_data.map(Into::into),
       resource_type: crate::network::ResourceType::Fetch,
     }
   }
@@ -2215,7 +2215,7 @@ mocks:
       headers: mcp_headers.clone(),
       post_data: Some(
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#
-          .to_owned(),
+          .into(),
       ),
       resource_type: crate::network::ResourceType::Fetch,
     };
@@ -2234,7 +2234,7 @@ mocks:
       method: "POST".to_owned(),
       headers: mcp_headers,
       post_data: Some(
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lookup","arguments":{}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lookup","arguments":{}}}"#.into(),
       ),
       resource_type: crate::network::ResourceType::Fetch,
     };

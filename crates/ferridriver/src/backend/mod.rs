@@ -32,6 +32,7 @@ pub(crate) mod piped_owner;
 mod popups;
 pub(crate) mod refusal;
 pub(crate) mod remote_value;
+pub(crate) mod requests;
 mod scroll;
 pub(crate) mod shared_page;
 mod types;

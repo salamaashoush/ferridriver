@@ -399,7 +399,7 @@ pub struct InterceptedRequest {
   /// Request headers.
   pub headers: FxHashMap<String, String>,
   /// POST body (if any).
-  pub post_data: Option<String>,
+  pub post_data: Option<Vec<u8>>,
   /// What the page asked for it as.
   pub resource_type: crate::network::ResourceType,
 }
@@ -422,6 +422,12 @@ pub struct RouteFetchOptions {
 }
 
 impl InterceptedRequest {
+  /// The body as text. `None` without one, or where it is not UTF-8.
+  #[must_use]
+  pub fn post_data_text(&self) -> Option<&str> {
+    std::str::from_utf8(self.post_data.as_deref()?).ok()
+  }
+
   /// Look up a request header value case-insensitively.
   #[must_use]
   pub fn header(&self, name: &str) -> Option<&str> {
@@ -473,9 +479,7 @@ impl InterceptedRequest {
     let request = crate::http_client::RequestOptions {
       method: Some(options.method.unwrap_or_else(|| self.method.clone())),
       headers: Some(crate::http_client::replayable_headers(headers)),
-      data: options
-        .post_data
-        .or_else(|| self.post_data.clone().map(String::into_bytes)),
+      data: options.post_data.or_else(|| self.post_data.clone()),
       max_redirects: options.max_redirects,
       max_retries: options.max_retries,
       timeout: options.timeout.map(std::time::Duration::from_millis),
@@ -628,7 +632,7 @@ impl Route {
       method: self.request.method.clone(),
       resource_type: self.request.resource_type,
       is_navigation_request: false,
-      post_data: self.request.post_data.clone().map(String::into_bytes),
+      post_data: self.request.post_data.clone(),
       headers: self.request.headers.clone(),
       frame_id: None,
       page_guid: None,
@@ -1040,7 +1044,7 @@ fn apply_overrides(request: &mut InterceptedRequest, overrides: &ContinueOverrid
     request.headers = headers.iter().cloned().collect();
   }
   if let Some(body) = &overrides.post_data {
-    request.post_data = Some(String::from_utf8_lossy(body).into_owned());
+    request.post_data = Some(body.clone());
   }
 }
 
@@ -1365,7 +1369,7 @@ mod tests {
       url: "https://example.com/api".to_string(),
       method: "POST".to_string(),
       headers,
-      post_data: Some("hello".to_string()),
+      post_data: Some("hello".into()),
       resource_type: crate::network::ResourceType::Fetch,
     }
   }

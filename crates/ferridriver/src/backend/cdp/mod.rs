@@ -50,8 +50,8 @@ use super::{
 use crate::console_message::ConsoleMessage;
 use crate::error::{FerriError, Result};
 use crate::network::{
-  self, BodyFn, HeaderEntry, Headers, RawHeadersFn, RemoteAddr, Request as NetworkRequest, RequestInit, RequestSizes,
-  RequestTiming, Response, ResponseInit, SecurityDetails, WebSocket,
+  self, BodyFn, HeaderEntry, Headers, RawHeadersFn, RemoteAddr, Request as NetworkRequest, RequestInit, RequestTiming,
+  Response, ResponseInit, SecurityDetails, WebSocket,
 };
 use ferridriver_cdp_proto::emulation::SetDeviceMetricsOverride;
 use ferridriver_cdp_proto::input::{DispatchKeyEvent, DispatchKeyType, DragData, MouseButton};
@@ -696,6 +696,7 @@ pub struct CdpPageInner {
   /// Told by the reader of the connection, so current for whoever asks after
   /// an answer.
   navigations: Arc<Navigations>,
+  network: Arc<NetworkTracker>,
   /// Manager for lazy engine injection.
   injected_script: Arc<InjectedScriptManager>,
   /// Idempotency latch for `Page.setInterceptFileChooserDialog`.
@@ -1030,6 +1031,69 @@ impl InjectedScriptManager {
     )?;
     self.injected.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(())
+  }
+}
+
+/// What sets a page apart when it is made. The rest starts out the same.
+struct NewPage<'a> {
+  transport: Arc<CdpTransport>,
+  session: Option<String>,
+  target: String,
+  browser_context: Option<&'a str>,
+  headful: bool,
+  flavor: CdpFlavor,
+  downloads_dir: Arc<DownloadsDir>,
+  network_registry: Arc<ContextNetworkRegistry>,
+}
+
+impl CdpPageInner {
+  fn new(page: NewPage<'_>) -> Self {
+    let target_id: Arc<str> = Arc::from(page.target);
+    let shared = super::SharedPageState::new(&target_id);
+    let navigations = Arc::new(Navigations::default());
+    let requests = shared.requests(Arc::clone(&target_id), &navigations);
+    let network = NetworkTracker::new(Arc::clone(&page.transport), requests, Arc::clone(&target_id));
+    Self {
+      shared,
+      transport: page.transport,
+      session_id: page.session.map(Arc::from),
+      setup: Arc::default(),
+      target_id,
+      browser_context_id: page.browser_context.map(Arc::from),
+      frame_contexts: Arc::default(),
+      utility_contexts: Arc::default(),
+      renderers: Arc::default(),
+      frame_contexts_notify: Arc::default(),
+      exposed_fns: Arc::default(),
+      binding_initialized: Arc::default(),
+      routes: Arc::default(),
+      fetch: Arc::default(),
+      http_credentials: Arc::default(),
+      proxy_credentials: Arc::default(),
+      main_frame_id: Arc::default(),
+      last_metrics: Arc::default(),
+      last_media: Arc::default(),
+      headful: page.headful,
+      no_defaults: false,
+      flavor: page.flavor,
+      window_id: Arc::default(),
+      context_screen: Arc::default(),
+      seeded_frame_tree: Arc::default(),
+      navigations,
+      network: Arc::new(network),
+      injected_script: Arc::new(InjectedScriptManager::new()),
+      file_chooser_intercept_enabled: Arc::default(),
+      screencast_hub: super::screencast::ScreencastHub::default(),
+      screen_recorder: recording::ScreenRecorder::default(),
+      download_behavior_enabled: Arc::default(),
+      accept_downloads: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+      downloads_dir: page.downloads_dir,
+      network_idle: Arc::default(),
+      listener_tasks: Arc::default(),
+      drag_manager: DragManagerState::new(),
+      touch_emulation_enabled: Arc::default(),
+      network_registry: page.network_registry,
+    }
   }
 }
 

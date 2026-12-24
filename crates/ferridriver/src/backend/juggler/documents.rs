@@ -39,7 +39,7 @@ pub struct Documents {
   /// Counts context changes, for those who wait for one.
   changed: watch::Sender<u64>,
   ready: watch::Sender<bool>,
-  pub(super) navigations: Navigations,
+  pub(super) navigations: Arc<Navigations>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -49,7 +49,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Documents {
   #[must_use]
   pub fn new(frames: Arc<Mutex<FrameCache>>) -> Self {
-    let navigations = Navigations::default();
+    let navigations = Arc::new(Navigations::default());
     navigations.follow_requests();
     Self {
       frames,

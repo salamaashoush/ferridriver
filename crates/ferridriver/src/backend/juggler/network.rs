@@ -17,19 +17,19 @@ use super::protocol::network::{
   SetRequestInterception,
 };
 use super::protocol::page::{SetCacheDisabled, WebSocketClosedEvent, WebSocketCreatedEvent};
+use crate::backend::requests::{Open, Requests};
 use crate::error::{FerriError, Result};
 use crate::events::PageEvent;
 use crate::network::{
-  BodyFn, HeaderEntry, Headers, RemoteAddr, Request, RequestInit, RequestSizes, RequestTiming, ResourceType, Response,
+  BodyFn, HeaderEntry, Headers, MeasuredSizes, RemoteAddr, Request, RequestInit, RequestTiming, ResourceType, Response,
   ResponseInit, SecurityDetails, WebSocket, WebSocketPayload,
 };
 use crate::route::{ContinueOverrides, FulfillResponse, InterceptedRequest, RegisteredRoute, RouteAction, RouteScope};
 
-#[derive(Default)]
 pub struct Network {
-  /// Those that have not ended, and those that were redirected, which the
-  /// request they led to names.
-  requests: Mutex<FxHashMap<String, Request>>,
+  /// Those that were redirected stay until the request they led to, which
+  /// has an id of its own, names them.
+  requests: Arc<Requests>,
   sockets: Mutex<FxHashMap<String, WebSocket>>,
   pub(super) routes: Arc<RwLock<Vec<RegisteredRoute>>>,
   intercepting: AtomicBool,
@@ -37,25 +37,13 @@ pub struct Network {
 
 impl Network {
   /// That of a page that starts with `routes`.
-  pub(super) fn with_routes(routes: Vec<RegisteredRoute>) -> Self {
+  pub(super) fn new(requests: Arc<Requests>, routes: Vec<RegisteredRoute>) -> Self {
     Self {
+      requests,
+      sockets: Mutex::default(),
       intercepting: AtomicBool::new(!routes.is_empty()),
       routes: Arc::new(RwLock::new(routes)),
-      ..Self::default()
     }
-  }
-
-  fn request(&self, id: &str) -> Option<Request> {
-    self
-      .requests
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .get(id)
-      .cloned()
-  }
-
-  fn forget(&self, id: &str) -> Option<Request> {
-    self.requests.lock().unwrap_or_else(PoisonError::into_inner).remove(id)
   }
 }
 
@@ -152,7 +140,9 @@ impl JugglerPage {
     if event.cause == "TYPE_WEBSOCKET" {
       return;
     }
-    let redirected_from = event.redirected_from.as_deref().and_then(|id| self.network.forget(id));
+    let requests = &self.network.requests;
+    let redirected_from = event.redirected_from.as_deref().and_then(|id| requests.take(id));
+    let redirected_from = redirected_from.map(|open| open.request);
     let frame_id = redirected_from
       .as_ref()
       .and_then(|request| request.frame_id().map(str::to_string))
@@ -163,10 +153,6 @@ impl JugglerPage {
     }
     let post_data = event.post_data.and_then(|data| BASE64.decode(data).ok());
     let raw = entries(event.headers);
-    let mut headers = by_name(&raw);
-    if let Some(secrets) = self.shared.scoped_secrets.load_full() {
-      secrets.scrub_headers(&mut headers);
-    }
     let kind = resource_type(&event.cause, &event.internal_cause);
     if event.is_intercepted {
       self.intercepted(InterceptedRequest {
@@ -174,48 +160,37 @@ impl JugglerPage {
         url: event.url.clone(),
         method: event.method.clone(),
         headers: by_name(&raw),
-        post_data: post_data
-          .as_deref()
-          .map(|body| String::from_utf8_lossy(body).into_owned()),
+        post_data: post_data.clone(),
         resource_type: kind,
       });
     }
-    let request = Request::new(RequestInit {
+    let init = RequestInit {
       id: event.request_id.clone(),
       url: event.url,
       method: event.method,
       resource_type: kind,
       is_navigation_request: event.navigation_id.is_some(),
       post_data,
-      headers,
+      headers: by_name(&raw),
       frame_id: Some(frame_id.clone()),
-      page_guid: Some(self.target_id.to_string()),
+      page_guid: None,
       redirected_from,
       timing: None,
       raw_headers_fn: None,
-    });
-    if let Some(navigation) = event.navigation_id {
-      if self.documents.is_main(&frame_id) {
-        self.documents.navigations.pending(&event.request_id, &navigation);
-        self.documents.navigations.requested(&navigation, request.clone());
-      }
+    };
+    let Some(request) = requests.begin(init, 0.0) else {
+      return;
+    };
+    let document = event.navigation_id.filter(|_| self.documents.is_main(&frame_id));
+    if let Some(navigation) = &document {
+      self.documents.navigations.pending(&event.request_id, navigation);
     }
-    self
-      .network
-      .requests
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .insert(event.request_id, request.clone());
-    crate::state::push_capped(
-      &mut *self.logs.load().network.write().await,
-      request.clone(),
-      crate::state::NETWORK_LOG_CAP,
-    );
-    self.events.emit(PageEvent::Request(request));
+    let log = Arc::clone(&self.logs.load().network);
+    requests.announce(request, document.as_deref(), &log).await;
   }
 
   pub(super) async fn response_received(&self, event: ResponseReceivedEvent) {
-    let Some(request) = self.network.request(&event.request_id) else {
+    let Some(Open { request, .. }) = self.network.requests.get(&event.request_id) else {
       return;
     };
     request.update_timing(timing(&event.timing));
@@ -241,14 +216,14 @@ impl JugglerPage {
       }),
       body_fn: Some(body_of(&self.session, &request)),
       raw_headers_fn: Some(crate::network::known_raw_headers(headers)),
-      request: request.clone(),
+      request,
     });
-    request.set_response(&response).await;
-    self.events.emit(PageEvent::Response(response));
+    self.network.requests.answered(response).await;
   }
 
   pub(super) async fn request_finished(&self, event: RequestFinishedEvent) {
-    let Some(request) = self.network.request(&event.request_id) else {
+    let requests = &self.network.requests;
+    let Some(Open { request, .. }) = requests.get(&event.request_id) else {
       return;
     };
     let Some(response) = request.existing_response().await else {
@@ -256,44 +231,33 @@ impl JugglerPage {
     };
     // One that was redirected is looked for by the request it led to.
     if !(300..400).contains(&response.status()) {
-      self.network.forget(&event.request_id);
+      requests.take(&event.request_id);
     }
-    // Firefox may put the end of a short answer ahead of its start.
-    let mut timing = request.timing();
-    let end = if event.response_end_time > 0.0 {
-      event.response_end_time / 1000.0 - timing.start_time
-    } else {
-      -1.0
-    };
-    timing.response_end = end.max(timing.response_start);
-    request.update_timing(timing);
-    request.update_sizes(RequestSizes {
-      request_body: request.post_data_buffer().map_or(0, |body| body.len() as u64),
-      response_body: event.encoded_body_size.into(),
-      ..RequestSizes::default()
-    });
     if let Some(version) = event.protocol_version {
       response.set_http_version(version).await;
     }
-    response.finish_success().await;
-    self.events.emit(PageEvent::RequestFinished(request));
+    let end = if event.response_end_time > 0.0 {
+      event.response_end_time / 1000.0 - request.timing().start_time
+    } else {
+      -1.0
+    };
+    let sizes = MeasuredSizes {
+      response_body: Some(event.encoded_body_size.into()),
+      ..MeasuredSizes::default()
+    };
+    requests.finished(request, end, sizes).await;
   }
 
   pub(super) async fn request_failed(&self, event: RequestFailedEvent) {
-    self
-      .documents
-      .navigations
-      .request_failed(&event.request_id, &event.error_code);
-    let Some(request) = self.network.forget(&event.request_id) else {
-      return;
-    };
-    if let Some(response) = request.existing_response().await {
-      response
-        .finish_failure(FerriError::backend(event.error_code.clone()))
+    let id = &event.request_id;
+    self.documents.navigations.request_failed(id, &event.error_code);
+    if let Some(open) = self.network.requests.take(id) {
+      self
+        .network
+        .requests
+        .failed(open.request, -1.0, &event.error_code)
         .await;
     }
-    request.set_failure(event.error_code);
-    self.events.emit(PageEvent::RequestFailed(request));
   }
 
   // ── WebSockets ──
