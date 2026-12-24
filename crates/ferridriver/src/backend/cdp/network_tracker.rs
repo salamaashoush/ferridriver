@@ -425,7 +425,7 @@ impl NetworkTracker {
     };
     req.set_failure(error_text.clone());
     if let Some(resp) = resp {
-      resp.finish_failure(error_text).await;
+      resp.finish_failure(crate::error::FerriError::backend(error_text)).await;
     }
     emitter.emit(crate::events::PageEvent::RequestFailed(req));
   }

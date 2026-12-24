@@ -786,7 +786,7 @@ impl StorageStateInput {
       Self::Inline(value) => Ok(value.clone()),
       Self::Path(path) => {
         let text = std::fs::read_to_string(path)
-          .map_err(|e| crate::error::FerriError::Backend(format!("storageState: read {}: {e}", path.display())))?;
+          .map_err(|e| crate::error::FerriError::io(format!("storageState: read {}", path.display()), e))?;
         serde_json::from_str(&text).map_err(|e| {
           crate::error::FerriError::Backend(format!("storageState: parse JSON from {}: {e}", path.display()))
         })

@@ -101,10 +101,8 @@ impl ProxyRelay {
 
     let listener = TcpListener::bind(("127.0.0.1", 0))
       .await
-      .map_err(|e| FerriError::backend(format!("proxy relay: {e}")))?;
-    let addr = listener
-      .local_addr()
-      .map_err(|e| FerriError::backend(format!("proxy relay: {e}")))?;
+      .map_err(|e| FerriError::io("proxy relay", e))?;
+    let addr = listener.local_addr().map_err(|e| FerriError::io("proxy relay", e))?;
     let accept = tokio::spawn(async move {
       while let Ok((client, _)) = listener.accept().await {
         let upstream = Arc::clone(&upstream);

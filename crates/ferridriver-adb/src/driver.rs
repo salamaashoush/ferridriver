@@ -418,7 +418,7 @@ impl Driver {
     server.shell(serial, &format!("am force-stop {DRIVER_PACKAGE}")).await?;
     if !omit_install {
       let directory = apks.ok_or_else(|| {
-        FerriError::backend("the Android driver is not installed; run `ferridriver install android-driver`")
+        FerriError::not_installed("the Android driver is not installed; run `ferridriver install android-driver`")
       })?;
       server
         .shell(serial, &format!("cmd package uninstall {DRIVER_PACKAGE}"))
@@ -430,7 +430,7 @@ impl Driver {
         let path = directory.join(apk);
         let content = tokio::fs::read(&path)
           .await
-          .map_err(|error| FerriError::backend(format!("{}: {error}", path.display())))?;
+          .map_err(|error| FerriError::io(path.display().to_string(), error))?;
         server.install(serial, &content, &[]).await?;
       }
     }

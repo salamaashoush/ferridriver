@@ -58,7 +58,7 @@ pub async fn output(
   #[cfg(unix)]
   command.process_group(0);
   let mut child =
-    spawn_exclusive(|| command.spawn()).map_err(|error| FerriError::backend(format!("starting {program}: {error}")))?;
+    spawn_exclusive(|| command.spawn()).map_err(|error| FerriError::io(format!("starting {program}"), error))?;
   let stdin = child.stdin.take();
   let stdout = child.stdout.take();
   let stderr = child.stderr.take();

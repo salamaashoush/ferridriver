@@ -338,7 +338,7 @@ impl BidiNetworkTracker {
       .unwrap_or_else(std::sync::PoisonError::into_inner)
       .remove(request_id);
     if let Some(resp) = response {
-      resp.finish_failure(error_text).await;
+      resp.finish_failure(crate::error::FerriError::backend(error_text)).await;
     }
     forget_auth_attempts(
       &mut self

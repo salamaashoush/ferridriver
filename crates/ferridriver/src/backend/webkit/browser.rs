@@ -37,7 +37,12 @@ pub enum BrowserError {
 
 impl From<BrowserError> for FerriError {
   fn from(e: BrowserError) -> Self {
-    FerriError::backend(e.to_string())
+    match e {
+      BrowserError::Launch(LaunchError::BinaryNotFound | LaunchError::ExecutableNotFound(_)) => {
+        FerriError::not_installed(e.to_string())
+      },
+      e => FerriError::backend(e.to_string()),
+    }
   }
 }
 

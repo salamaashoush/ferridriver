@@ -226,7 +226,7 @@ impl Dialog {
   ///
   /// # Errors
   ///
-  /// * Returns [`FerriError::Backend`] with the assertion message
+  /// * Returns [`FerriError::InvalidState`] with the assertion message
   ///   `"Cannot accept dialog which is already handled!"` if called
   ///   after the dialog was already accepted or dismissed.
   /// * Returns [`FerriError::Backend`] wrapping the backend error if the
@@ -293,7 +293,7 @@ impl Dialog {
 
   fn mark_handled_or_error(&self, verb: &str) -> Result<()> {
     if self.inner.handled.swap(true, Ordering::AcqRel) {
-      return Err(FerriError::Backend(format!(
+      return Err(FerriError::invalid_state(format!(
         "Cannot {verb} dialog which is already handled!"
       )));
     }

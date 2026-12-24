@@ -105,9 +105,7 @@ impl Tracing {
     let recorders = ctx.har_recorders().await;
     let mut guard = recorders.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if guard.contains_key(&composite) {
-      return Err(FerriError::backend(
-        "HAR recording has already been started".to_string(),
-      ));
+      return Err(FerriError::invalid_state("HAR recording has already been started"));
     }
     guard.insert(composite, recorder);
     Ok(())
@@ -128,7 +126,7 @@ impl Tracing {
       guard.remove(&composite)
     };
     let Some(recorder) = recorder else {
-      return Err(FerriError::backend("HAR recording has not been started".to_string()));
+      return Err(FerriError::invalid_state("HAR recording has not been started"));
     };
 
     let requests = self.network_log_slice(ctx, recorder.start_len).await;
@@ -282,7 +280,7 @@ impl Tracing {
       TracingBackend::Context(ctx) => ctx,
     };
     let recorder = crate::trace::recorder_for(&ctx.composite())
-      .ok_or_else(|| FerriError::backend("Must start tracing before starting a new chunk".to_string()))?;
+      .ok_or_else(|| FerriError::invalid_state("Must start tracing before starting a new chunk"))?;
     recorder.start_chunk(self.network_log_len(ctx).await, options.name, options.title);
     Ok(())
   }
@@ -300,7 +298,7 @@ impl Tracing {
       TracingBackend::Context(ctx) => ctx,
     };
     let recorder = crate::trace::recorder_for(&ctx.composite())
-      .ok_or_else(|| FerriError::backend("Must start tracing before creating a group".to_string()))?;
+      .ok_or_else(|| FerriError::invalid_state("Must start tracing before creating a group"))?;
     recorder.begin_group(name, location.into_iter().collect());
     Ok(())
   }
@@ -317,7 +315,7 @@ impl Tracing {
       TracingBackend::Context(ctx) => ctx,
     };
     let recorder = crate::trace::recorder_for(&ctx.composite())
-      .ok_or_else(|| FerriError::backend("Must start tracing before ending a group".to_string()))?;
+      .ok_or_else(|| FerriError::invalid_state("Must start tracing before ending a group"))?;
     recorder.end_group();
     Ok(())
   }
@@ -340,7 +338,7 @@ impl Tracing {
       TracingBackend::Context(ctx) => ctx,
     };
     let recorder = crate::trace::recorder_for(&ctx.composite())
-      .ok_or_else(|| FerriError::backend("Must start tracing before stopping".to_string()))?;
+      .ok_or_else(|| FerriError::invalid_state("Must start tracing before stopping"))?;
     if let Some(path) = options.path {
       let network = self.trace_network_entries(ctx, &recorder).await;
       export_blocking(std::sync::Arc::clone(&recorder), path, network).await?;
@@ -367,7 +365,7 @@ impl Tracing {
     };
     let composite = ctx.composite();
     let recorder = crate::trace::take_recorder(&composite)
-      .ok_or_else(|| FerriError::backend("Must start tracing before stopping".to_string()))?;
+      .ok_or_else(|| FerriError::invalid_state("Must start tracing before stopping"))?;
     recorder.stop_screencasts().await;
     if let Some(path) = options.path {
       let network = self.trace_network_entries(ctx, &recorder).await;

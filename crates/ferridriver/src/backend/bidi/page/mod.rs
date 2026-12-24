@@ -545,13 +545,6 @@ impl BidiPage {
     self.session.send(command).await
   }
 
-  pub(crate) fn is_retryable_context_error(err: &str) -> bool {
-    err.contains("DiscardedBrowsingContextError")
-      || err.contains("BrowsingContext does no longer exist")
-      || err.contains("BiDi error 'no such frame'")
-      || err.contains("BiDi error 'no such window'")
-  }
-
   /// Do `attempt`, and again for up to 5 seconds while the page is open and
   /// its browsing context is being swapped for another
   /// (`DiscardedBrowsingContextError` / `no such frame`).
@@ -561,7 +554,7 @@ impl BidiPage {
       match attempt().await {
         Err(err)
           if !self.is_closed()
-            && Self::is_retryable_context_error(&err.to_string())
+            && crate::backend::refusal::Refusal::of(&err) == Some(crate::backend::refusal::Refusal::NoDocument)
             && tokio::time::Instant::now() < deadline =>
         {
           tokio::time::sleep(std::time::Duration::from_millis(25)).await;

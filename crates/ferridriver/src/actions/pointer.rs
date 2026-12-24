@@ -67,7 +67,9 @@ pub async fn resolve_click_point(
   );
   let val = element.call_js_fn_value(&js).await?;
   if let Some(reason @ serde_json::Value::String(_)) = &val {
-    return Err(FerriError::Backend(reason.as_str().unwrap_or_default().to_string()));
+    return Err(FerriError::not_actionable(
+      reason.as_str().unwrap_or_default().to_string(),
+    ));
   }
   val
     .and_then(|v| {
@@ -76,6 +78,11 @@ pub async fn resolve_click_point(
       Some((x, y))
     })
     .ok_or_else(|| FerriError::backend("could not compute click point"))
+}
+
+/// Another element covers the point. The locator's loop tries again.
+pub(crate) fn intercepted(by: &str) -> FerriError {
+  FerriError::not_actionable(format!("{by} intercepts pointer events"))
 }
 
 /// Hold exactly an action's `modifiers` option for the action, returning
@@ -150,7 +157,7 @@ pub async fn click_with_opts(element: &AnyElement, page: &AnyPage, opts: &crate:
       if let Some(reason) = last_reason.as_ref()
         && crate::operation_budget::operation_remaining_ms().is_some_and(|left| left <= wait_ms)
       {
-        return Err(FerriError::Backend(reason.clone()));
+        return Err(FerriError::NotActionable(reason.clone()));
       }
       pause_for_change(page, std::time::Duration::from_millis(wait_ms)).await;
     }
@@ -181,7 +188,7 @@ pub async fn click_with_opts(element: &AnyElement, page: &AnyPage, opts: &crate:
         // The deadline cut this attempt off before it could say why it
         // failed: report why the one before it did.
         Err(error) if error.is_timeout_error() => {
-          return Err(last_reason.map_or(error, FerriError::Backend));
+          return Err(last_reason.map_or(error, FerriError::NotActionable));
         },
         Err(error) => return Err(error),
       };
@@ -193,11 +200,11 @@ pub async fn click_with_opts(element: &AnyElement, page: &AnyPage, opts: &crate:
           // scroll is in flight, not-yet-visible/stable) retry with backoff
           // and the next scroll alignment — Playwright's `_retryAction`.
           if reason.contains("notconnected") {
-            return Err(FerriError::Backend(reason));
+            return Err(FerriError::NotActionable(reason));
           }
           attempt += 1;
           if attempt >= retry_backoff_ms.len() + 2 {
-            return Err(FerriError::Backend(reason));
+            return Err(FerriError::NotActionable(reason));
           }
           last_reason = Some(reason);
           continue;
@@ -222,7 +229,7 @@ pub async fn click_with_opts(element: &AnyElement, page: &AnyPage, opts: &crate:
         // locator-handler checkpoint, and the retry backoff (Playwright
         // has exactly one such loop). Retrying here would double-sleep
         // past the caller's timeout.
-        return Err(FerriError::Backend(format!("{description} intercepts pointer events")));
+        return Err(intercepted(&description));
       }
       false
     } else {
@@ -231,7 +238,7 @@ pub async fn click_with_opts(element: &AnyElement, page: &AnyPage, opts: &crate:
         Some(InstallOutcome::Miss(description)) => {
           // Another element already covers the hit point: do NOT
           // dispatch; bubble the retryable miss (see the trial branch).
-          return Err(FerriError::Backend(format!("{description} intercepts pointer events")));
+          return Err(intercepted(&description));
         },
         None => false,
       }
@@ -283,7 +290,7 @@ pub async fn click_with_opts(element: &AnyElement, page: &AnyPage, opts: &crate:
         // between point resolution and the browser processing the
         // queued input). Bubble the retryable miss to the Locator loop
         // (see the trial branch above for the single-loop rationale).
-        return Err(FerriError::Backend(format!("{description} intercepts pointer events")));
+        return Err(intercepted(&description));
       },
     }
   }
@@ -399,7 +406,7 @@ pub async fn hover_with_opts(element: &AnyElement, page: &AnyPage, opts: &crate:
     .await?
     {
       ClickPrep::Ready { x, y, armed } => (x, y, armed),
-      ClickPrep::NotActionable { reason } => return Err(FerriError::Backend(reason)),
+      ClickPrep::NotActionable { reason } => return Err(FerriError::NotActionable(reason)),
     }
   };
 
@@ -410,14 +417,14 @@ pub async fn hover_with_opts(element: &AnyElement, page: &AnyPage, opts: &crate:
     false
   } else if opts.is_trial() {
     if let Ok(HitResult::Missed { description }) = expect_hit_target(element, x, y).await {
-      return Err(FerriError::Backend(format!("{description} intercepts pointer events")));
+      return Err(intercepted(&description));
     }
     false
   } else {
     match armed {
       Some(InstallOutcome::Armed) => true,
       Some(InstallOutcome::Miss(description)) => {
-        return Err(FerriError::Backend(format!("{description} intercepts pointer events")));
+        return Err(intercepted(&description));
       },
       None => false,
     }
@@ -446,7 +453,7 @@ pub async fn hover_with_opts(element: &AnyElement, page: &AnyPage, opts: &crate:
     if result.is_ok()
       && let Ok(HitResult::Missed { description }) = hit
     {
-      return Err(FerriError::Backend(format!("{description} intercepts pointer events")));
+      return Err(intercepted(&description));
     }
   }
   result
@@ -505,21 +512,21 @@ pub(crate) async fn drag_step(
     .await?
     {
       ClickPrep::Ready { x, y, armed } => (x, y, armed),
-      ClickPrep::NotActionable { reason } => return Err(FerriError::Backend(reason)),
+      ClickPrep::NotActionable { reason } => return Err(FerriError::NotActionable(reason)),
     }
   };
   let armed = if force {
     false
   } else if trial {
     if let Ok(HitResult::Missed { description }) = expect_hit_target(element, x, y).await {
-      return Err(FerriError::Backend(format!("{description} intercepts pointer events")));
+      return Err(intercepted(&description));
     }
     false
   } else {
     match armed_outcome {
       Some(InstallOutcome::Armed) => true,
       Some(InstallOutcome::Miss(description)) => {
-        return Err(FerriError::Backend(format!("{description} intercepts pointer events")));
+        return Err(intercepted(&description));
       },
       None => false,
     }
@@ -544,7 +551,7 @@ pub(crate) async fn drag_step(
     if result.is_ok()
       && let Ok(HitResult::Missed { description }) = hit
     {
-      return Err(FerriError::Backend(format!("{description} intercepts pointer events")));
+      return Err(intercepted(&description));
     }
   }
   result.map(|()| (px, py))
@@ -600,7 +607,7 @@ pub async fn tap_with_opts(element: &AnyElement, page: &AnyPage, opts: &crate::o
     .await?
     {
       ClickPrep::Ready { x, y, armed } => (x, y, armed),
-      ClickPrep::NotActionable { reason } => return Err(FerriError::Backend(reason)),
+      ClickPrep::NotActionable { reason } => return Err(FerriError::NotActionable(reason)),
     }
   };
 
@@ -610,14 +617,14 @@ pub async fn tap_with_opts(element: &AnyElement, page: &AnyPage, opts: &crate::o
     false
   } else if opts.is_trial() {
     if let Ok(HitResult::Missed { description }) = expect_hit_target(element, x, y).await {
-      return Err(FerriError::Backend(format!("{description} intercepts pointer events")));
+      return Err(intercepted(&description));
     }
     false
   } else {
     match armed {
       Some(InstallOutcome::Armed) => true,
       Some(InstallOutcome::Miss(description)) => {
-        return Err(FerriError::Backend(format!("{description} intercepts pointer events")));
+        return Err(intercepted(&description));
       },
       None => false,
     }
@@ -639,7 +646,7 @@ pub async fn tap_with_opts(element: &AnyElement, page: &AnyPage, opts: &crate::o
     if result.is_ok()
       && let Ok(HitResult::Missed { description }) = hit
     {
-      return Err(FerriError::Backend(format!("{description} intercepts pointer events")));
+      return Err(intercepted(&description));
     }
   }
   result

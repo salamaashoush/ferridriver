@@ -1261,7 +1261,7 @@ impl Browser {
     let state = self.inner.state.read().await;
     let browser = state
       .instance_browser(&self.inner.instance)
-      .ok_or_else(|| crate::error::FerriError::backend("browser is not launched".to_string()))?;
+      .ok_or_else(|| crate::error::FerriError::closed("browser is not launched"))?;
     browser.new_browser_cdp_session().await
   }
 
@@ -1296,7 +1296,7 @@ impl Browser {
       state
         .instance_browser(&self.inner.instance)
         .cloned()
-        .ok_or_else(|| crate::error::FerriError::backend("browser is not launched".to_string()))?
+        .ok_or_else(|| crate::error::FerriError::closed("browser is not launched"))?
     };
     let crate::backend::AnyBrowser::Cdp(cdp_browser) = any_browser else {
       return Err(crate::error::FerriError::unsupported(

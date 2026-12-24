@@ -687,9 +687,10 @@ pub(crate) fn ensure_user_data_dir(dir: Option<&str>) -> crate::error::Result<()
     return Ok(());
   }
   std::fs::create_dir_all(path).map_err(|e| {
-    crate::error::FerriError::backend(format!(
-      "could not create the configured user data directory `{dir}`: {e}"
-    ))
+    crate::error::FerriError::io(
+      format!("could not create the configured user data directory `{dir}`"),
+      e,
+    )
   })?;
   // The profile holds cookies and credentials, so it is the owner's
   // alone — the mode Playwright sets for the same reason.
@@ -697,9 +698,10 @@ pub(crate) fn ensure_user_data_dir(dir: Option<&str>) -> crate::error::Result<()
   {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
-      crate::error::FerriError::backend(format!(
-        "could not restrict the user data directory `{dir}` to its owner: {e}"
-      ))
+      crate::error::FerriError::io(
+        format!("could not restrict the user data directory `{dir}` to its owner"),
+        e,
+      )
     })?;
   }
   Ok(())

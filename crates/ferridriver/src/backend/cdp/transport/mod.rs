@@ -217,7 +217,7 @@ impl CdpTransport {
       .wait(rx)
       .await
       .map_err(|error| error.error(format!("waiting for {method} response")))?
-      .map_err(|_| FerriError::backend(format!("Response channel dropped for {method}")))?;
+      .map_err(|_| FerriError::closed(format!("Response channel dropped for {method}")))?;
     pending.completed();
     result
   }

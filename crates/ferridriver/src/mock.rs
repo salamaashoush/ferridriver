@@ -396,7 +396,7 @@ impl MockRouter {
   ) -> Result<usize> {
     let meta = tokio::fs::metadata(path)
       .await
-      .map_err(|e| FerriError::backend(format!("stat mock path {}: {e}", path.display())))?;
+      .map_err(|e| FerriError::io(format!("stat mock path {}", path.display()), e))?;
     if meta.is_dir() {
       self.load_directory_with_options(path, dir_options).await
     } else {
@@ -471,7 +471,7 @@ impl MockRouter {
   pub async fn load_har_file_with_options(&self, path: &Path, options: HarLoadOptions) -> Result<usize> {
     let meta = tokio::fs::metadata(path)
       .await
-      .map_err(|e| FerriError::backend(format!("stat HAR {}: {e}", path.display())))?;
+      .map_err(|e| FerriError::io(format!("stat HAR {}", path.display()), e))?;
     if meta.len() > MAX_HAR_FILE_BYTES {
       return Err(FerriError::invalid_argument(
         "har",

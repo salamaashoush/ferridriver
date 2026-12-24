@@ -674,7 +674,7 @@ impl Locator {
             .and_then(|v| v.as_str().map(std::string::ToString::to_string))
             .unwrap_or_else(|| "error:notconnected".to_string());
           if state_raw != "done" {
-            return Err(crate::error::FerriError::backend(state_raw));
+            return Err(crate::error::FerriError::NotActionable(state_raw));
           }
         }
         actions::select_options(&el, page, values).await
@@ -991,7 +991,7 @@ impl Locator {
       }
       tokio::fs::write(path, &bytes)
         .await
-        .map_err(|e| crate::error::FerriError::Backend(format!("screenshot write {}: {e}", path.display())))?;
+        .map_err(|e| crate::error::FerriError::io(format!("screenshot write {}", path.display()), e))?;
     }
     Ok(bytes)
   }
@@ -1238,8 +1238,8 @@ impl Locator {
       Some("not-accepted") => Err(crate::error::FerriError::Backend(
         "Drop target did not accept the drop -- its dragover handler did not call preventDefault()".into(),
       )),
-      Some("error:notconnected") => Err(crate::error::FerriError::Backend(
-        "Drop target element is not connected to the document".into(),
+      Some("error:notconnected") => Err(crate::error::FerriError::detached(
+        "Drop target element is not connected to the document",
       )),
       _ => Err(crate::error::FerriError::Backend(
         "drop did not return a recognised status".into(),

@@ -476,7 +476,7 @@ impl BidiSession {
     // mirrors the `ferridriver-pipe-` / `ferridriver-raw-` prefixes
     // used by the CDP launches in `backend::cdp::mod`.
     let profile_dir = if let Some(dir) = user_data_dir {
-      std::fs::create_dir_all(dir).map_err(|e| format!("user data dir {}: {e}", dir.display()))?;
+      std::fs::create_dir_all(dir).map_err(|e| FerriError::io(format!("user data dir {}", dir.display()), e))?;
       LaunchedProfile {
         path: dir.to_path_buf(),
         owned: None,
@@ -486,7 +486,7 @@ impl BidiSession {
       let owned = tempfile::Builder::new()
         .prefix("ferridriver-firefox-")
         .tempdir()
-        .map_err(|e| format!("tempdir: {e}"))?;
+        .map_err(|e| FerriError::io("tempdir", e))?;
       LaunchedProfile {
         path: owned.path().to_path_buf(),
         owned: Some(owned),
@@ -504,7 +504,7 @@ impl BidiSession {
         tempfile::Builder::new()
           .prefix("ferridriver-firefox-data-")
           .tempdir()
-          .map_err(|e| format!("tempdir: {e}"))?,
+          .map_err(|e| FerriError::io("tempdir", e))?,
       );
     }
 
@@ -521,7 +521,7 @@ impl BidiSession {
     // `destinationFolder` only redirects the on-disk write, not the
     // suggested-filename deduplication scan.
     let downloads_dir = profile_dir.path.join("downloads");
-    std::fs::create_dir_all(&downloads_dir).map_err(|e| format!("downloads dir: {e}"))?;
+    std::fs::create_dir_all(&downloads_dir).map_err(|e| FerriError::io("downloads dir", e))?;
 
     // Write automation preferences to user.js in the profile directory.
     // Matches Playwright's firefoxPreferences + Puppeteer's essentials.
@@ -595,7 +595,7 @@ impl BidiSession {
 
     debug!("Launching Firefox for BiDi: {firefox_path}");
     let mut child =
-      crate::backend::process::spawn_exclusive(|| command.spawn()).map_err(|e| format!("Firefox launch: {e}"))?;
+      crate::backend::process::spawn_exclusive(|| command.spawn()).map_err(|e| FerriError::io("Firefox launch", e))?;
     let stderr = child.stderr.take();
     // Owned before the BiDi handshake below. Firefox does not exit when
     // its parent dies, and the handshake takes long enough that a kill
@@ -725,7 +725,7 @@ async fn discover_bidi_ws_url(
           output.push_back(said.to_string());
         }
       },
-      Ok(Err(e)) => return Err(FerriError::Backend(format!("Firefox stderr read error: {e}"))),
+      Ok(Err(e)) => return Err(FerriError::io("Firefox stderr read error", e)),
       Err(_) => {
         // Timeout on this read, check if process died
         if !group.is_running() {

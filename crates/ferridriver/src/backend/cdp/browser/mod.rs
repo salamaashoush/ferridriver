@@ -1192,7 +1192,7 @@ impl DevToolsTracingHandle {
       let message = tokio::time::timeout(remaining, self.events_rx.recv())
         .await
         .map_err(|_| FerriError::timeout("Tracing.tracingComplete", 30_000))?
-        .ok_or_else(|| FerriError::backend("CDP event stream closed before Tracing.tracingComplete"))?;
+        .ok_or_else(|| FerriError::closed("CDP event stream closed before Tracing.tracingComplete"))?;
       match message.event() {
         Some(CdpEvent::TracingDataCollected(event)) => collected_events.extend(event.value.iter().cloned()),
         Some(CdpEvent::TracingTracingComplete(event)) => {
@@ -1215,11 +1215,11 @@ impl DevToolsTracingHandle {
       {
         tokio::fs::create_dir_all(parent)
           .await
-          .map_err(|e| FerriError::backend(format!("create trace parent dir {}: {e}", parent.display())))?;
+          .map_err(|e| FerriError::io(format!("create trace parent dir {}", parent.display()), e))?;
       }
       tokio::fs::write(&path, &bytes)
         .await
-        .map_err(|e| FerriError::backend(format!("write trace file {}: {e}", path.display())))?;
+        .map_err(|e| FerriError::io(format!("write trace file {}", path.display()), e))?;
     }
 
     Ok(bytes)

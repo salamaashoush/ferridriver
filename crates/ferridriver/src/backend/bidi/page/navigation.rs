@@ -1,5 +1,6 @@
 //! `BidiPage` frames and navigation.
 
+use crate::backend::refusal::bidi_code;
 use ferridriver_bidi_proto::BidiEvent;
 use ferridriver_bidi_proto::browsing_context::{
   Activate, ContextLocator, ContextLocatorValue, GetTree, LocateNodes, Locator, Navigate, ReadinessState, Reload,
@@ -249,7 +250,7 @@ impl BidiPage {
           return Ok(());
         }
       }
-      Err(FerriError::backend("Event channel closed"))
+      Err(FerriError::closed("Event channel closed"))
     });
     match timeout.await {
       Ok(result) => result,
@@ -374,7 +375,7 @@ impl BidiPage {
 
     match result {
       Ok(Ok(_)) => {},
-      Ok(Err(e)) if e.to_string().contains("no such history entry") => return Ok(None),
+      Ok(Err(e)) if bidi_code(&e.to_string()) == Some("no such history entry") => return Ok(None),
       Ok(Err(e)) => return Err(e),
       Err(_) => return Err(FerriError::timeout(label, timeout_ms)),
     }
@@ -409,7 +410,7 @@ impl BidiPage {
           _ => {},
         }
       }
-      Err(FerriError::backend(format!("BiDi event stream closed during {label}")))
+      Err(FerriError::closed(format!("BiDi event stream closed during {label}")))
     })
     .await
     .map_err(|_| FerriError::timeout(label, timeout_ms))??;

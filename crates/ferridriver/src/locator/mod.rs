@@ -1249,4 +1249,4 @@ pub(crate) use frame_locator::{
 use frame_locator::{escape_for_text_selector, json_quote};
 pub use frame_resolve::{ANY_FRAME, any_frame_resolves_to};
 use frame_resolve::{any_frame_rest, count_in, resolve_frame_hops, resolve_in_any_frame};
-pub(crate) use retry::{LazyCallLog, action_log_line, begin_locator_trace, is_retryable_action_error, retries};
+pub(crate) use retry::{LazyCallLog, action_log_line, begin_locator_trace, retries};

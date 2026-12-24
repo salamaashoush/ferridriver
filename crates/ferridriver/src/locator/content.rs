@@ -538,7 +538,7 @@ impl Locator {
   /// # Errors
   ///
   /// [`crate::error::FerriError::timeout`] if the function never returns
-  /// truthy within the timeout.
+  /// truthy within the timeout, and at once what the function threw.
   #[track_caller]
   pub fn wait_for_function(&self, fn_source: &str) -> Action<'static, PageCall<EvaluateOptions>, ()> {
     let locator = self.clone();
@@ -585,21 +585,13 @@ impl Locator {
           let opts = crate::options::EvaluateOptions {
             timeout: Some(remaining),
           };
-          if let Ok(value) = self
+          match self
             .evaluate_impl(fn_source, arg.clone(), is_function, Some(opts))
             .await
-            && let Ok(json) = crate::protocol::result_to_serde::<serde_json::Value>(&value)
           {
-            let truthy = match &json {
-              serde_json::Value::Bool(b) => *b,
-              serde_json::Value::Number(n) => n.as_f64().unwrap_or(0.0) != 0.0,
-              serde_json::Value::String(s) => !s.is_empty(),
-              serde_json::Value::Null => false,
-              _ => true,
-            };
-            if truthy {
-              return Ok(());
-            }
+            Ok(value) if value.is_truthy() => return Ok(()),
+            Err(error) if rejects(&error) => return Err(error),
+            Ok(_) | Err(_) => {},
           }
           self
             .frame
@@ -726,4 +718,20 @@ impl Locator {
     let _ = array_handle.dispose().await;
     result
   }
+}
+
+/// Whether no later call of a function waited for can end otherwise:
+/// Playwright's `isNonRetriableError`.
+fn rejects(error: &crate::error::FerriError) -> bool {
+  use crate::error::FerriError as E;
+  matches!(
+    error,
+    E::Evaluation(_)
+      | E::InvalidSelector { .. }
+      | E::InvalidArgument { .. }
+      | E::StrictModeViolation { .. }
+      | E::TargetClosed { .. }
+      | E::Unsupported(_)
+      | E::Aborted { .. }
+  ) && crate::backend::refusal::Refusal::of(error).is_none()
 }

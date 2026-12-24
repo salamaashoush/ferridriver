@@ -254,16 +254,16 @@ impl Documents {
           return Ok(context);
         }
         if lock(&self.frames).record(&frame).is_none_or(|record| record.detached) {
-          return Err(FerriError::backend("Frame was detached"));
+          return Err(FerriError::detached("Frame was detached"));
         }
         if changed.changed().await.is_err() {
-          return Err(FerriError::backend("the page is closed"));
+          return Err(FerriError::closed("the page is closed"));
         }
       }
     });
     found
       .await
-      .map_err(|_| FerriError::backend(format!("juggler: no execution context for frame '{frame}'")))?
+      .map_err(|_| FerriError::detached(format!("juggler: no execution context for frame '{frame}'")))?
   }
 
   /// The frame whose document `context` belongs to, while it is shown.
@@ -384,7 +384,7 @@ impl Documents {
         return outcome;
       }
       if progress.changed().await.is_err() {
-        return Err(FerriError::backend("the page is closed"));
+        return Err(FerriError::closed("the page is closed"));
       }
     }
   }

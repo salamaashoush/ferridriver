@@ -110,10 +110,10 @@ impl EventBarrier {
     self
       .sender
       .upgrade()
-      .ok_or_else(|| FerriError::backend("BiDi event consumer closed"))?
+      .ok_or_else(|| FerriError::closed("BiDi event consumer closed"))?
       .send(TapMessage::Barrier(tx))
-      .map_err(|_| FerriError::backend("BiDi event consumer closed"))?;
-    rx.await.map_err(|_| FerriError::backend("BiDi event consumer closed"))
+      .map_err(|_| FerriError::closed("BiDi event consumer closed"))?;
+    rx.await.map_err(|_| FerriError::closed("BiDi event consumer closed"))
   }
 }
 
@@ -428,7 +428,7 @@ impl BidiTransport {
       .wait(rx)
       .await
       .map_err(|error| error.error(format!("BiDi command '{method}'")))?
-      .map_err(|_| FerriError::backend("BiDi command response channel dropped"))
+      .map_err(|_| FerriError::closed("BiDi command response channel dropped"))
   }
 
   /// Resolves once the connection to the browser has ended.

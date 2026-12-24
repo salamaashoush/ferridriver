@@ -327,7 +327,7 @@ pub(crate) async fn screenshot_resolved_element(
   let result = async {
     let scrolled = element.call_js_fn_value(SCROLL_INTO_VIEW_IF_VISIBLE_FN).await?;
     if scrolled.as_ref().and_then(serde_json::Value::as_str) == Some("error:notvisible") {
-      return Err(FerriError::backend("error:notvisible"));
+      return Err(FerriError::not_actionable("error:notvisible"));
     }
     let bounding_box = element
       .call_js_fn_value(MAIN_FRAME_BOX_FN)

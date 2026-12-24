@@ -135,14 +135,14 @@ pub(crate) async fn flush_recorder(
   if is_zip_path(&recorder.path) {
     use std::io::Write;
     let file = std::fs::File::create(&recorder.path)
-      .map_err(|e| FerriError::backend(format!("create HAR zip {}: {e}", recorder.path.display())))?;
+      .map_err(|e| FerriError::io(format!("create HAR zip {}", recorder.path.display()), e))?;
     let mut writer = zip::ZipWriter::new(file);
     let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let zip_err = |e: zip::result::ZipError| FerriError::backend(format!("write HAR zip: {e}"));
     writer.start_file("har.har", opts).map_err(zip_err)?;
     writer
       .write_all(json.as_bytes())
-      .map_err(|e| FerriError::backend(format!("write HAR zip: {e}")))?;
+      .map_err(|e| FerriError::io("write HAR zip", e))?;
     let mut written = rustc_hash::FxHashSet::default();
     for (name, bytes) in &attachments {
       if !written.insert(name.clone()) {
@@ -151,14 +151,14 @@ pub(crate) async fn flush_recorder(
       writer.start_file(name.as_str(), opts).map_err(zip_err)?;
       writer
         .write_all(bytes)
-        .map_err(|e| FerriError::backend(format!("write HAR zip: {e}")))?;
+        .map_err(|e| FerriError::io("write HAR zip", e))?;
     }
     writer.finish().map_err(zip_err)?;
     return Ok(());
   }
 
   std::fs::write(&recorder.path, json)
-    .map_err(|e| FerriError::backend(format!("write HAR {}: {e}", recorder.path.display())))?;
+    .map_err(|e| FerriError::io(format!("write HAR {}", recorder.path.display()), e))?;
   if !attachments.is_empty() {
     let resources_dir = recorder.resources_dir.clone().unwrap_or_else(|| {
       recorder
@@ -167,7 +167,7 @@ pub(crate) async fn flush_recorder(
         .map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf)
     });
     std::fs::create_dir_all(&resources_dir)
-      .map_err(|e| FerriError::backend(format!("create HAR resources dir {}: {e}", resources_dir.display())))?;
+      .map_err(|e| FerriError::io(format!("create HAR resources dir {}", resources_dir.display()), e))?;
     let mut written = rustc_hash::FxHashSet::default();
     for (name, bytes) in &attachments {
       if !written.insert(name.clone()) {
@@ -175,7 +175,7 @@ pub(crate) async fn flush_recorder(
       }
       let target = resources_dir.join(name);
       std::fs::write(&target, bytes)
-        .map_err(|e| FerriError::backend(format!("write HAR resource {}: {e}", target.display())))?;
+        .map_err(|e| FerriError::io(format!("write HAR resource {}", target.display()), e))?;
     }
   }
   Ok(())

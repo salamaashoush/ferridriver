@@ -41,7 +41,7 @@ impl CdpBrowser {
     let user_data_dir = tempfile::Builder::new()
       .prefix("ferridriver-pipe-")
       .tempdir()
-      .map_err(|e| FerriError::Backend(format!("create user-data-dir: {e}")))?;
+      .map_err(|e| FerriError::io("create user-data-dir", e))?;
 
     let (transport, child) = pipe::PipeTransport::spawn(chromium_path, user_data_dir.path(), flags, true, env)?;
     let group = crate::backend::process::ChildGroup::recorded(child, Some(user_data_dir.path()), true);
@@ -114,7 +114,7 @@ impl CdpBrowser {
     let user_data_dir = tempfile::Builder::new()
       .prefix("ferridriver-raw-")
       .tempdir()
-      .map_err(|e| FerriError::Backend(format!("create user-data-dir: {e}")))?;
+      .map_err(|e| FerriError::io("create user-data-dir", e))?;
 
     let (transport, group) = Box::pin(ws::WsTransport::spawn(
       chromium_path,

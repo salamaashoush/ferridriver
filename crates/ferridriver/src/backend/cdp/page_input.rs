@@ -333,7 +333,7 @@ impl CdpPage {
       // Embedder builds without drag interception (the command only
       // exists on real Chromium): fall back to the plain move rather
       // than failing every held-button move.
-      if e.to_string().contains("wasn't found") {
+      if crate::backend::refusal::Refusal::of(&e) == Some(crate::backend::refusal::Refusal::Unknown) {
         tracing::debug!(target: "ferridriver::cdp", "Input.setInterceptDrags unavailable; skipping drag interception");
         self.send_typed(&moved).await?;
         self.shared.pointer.moved(x, y);

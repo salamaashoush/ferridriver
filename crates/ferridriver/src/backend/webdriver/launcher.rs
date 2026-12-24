@@ -114,7 +114,7 @@ pub(crate) fn ladybird_webdriver(browser: &std::path::Path) -> Result<std::path:
     .flat_map(|name| [dir.join(&name), dir.join("../libexec").join(&name)])
     .find(|path| path.is_file())
     .ok_or_else(|| {
-      FerriError::backend(format!(
+      FerriError::not_installed(format!(
         "no Ladybird WebDriver service beside {}; the build must include ladybird-driver",
         browser.display()
       ))

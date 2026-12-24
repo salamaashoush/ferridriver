@@ -614,7 +614,7 @@ async fn start_chrome(
     .await?
     .starts_with("package:")
   {
-    return Err(FerriError::backend(format!(
+    return Err(FerriError::not_installed(format!(
       "Android browser package {pkg} is not installed; provide device.apkPath"
     )));
   }

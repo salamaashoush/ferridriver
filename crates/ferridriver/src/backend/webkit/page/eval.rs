@@ -32,7 +32,10 @@ impl WebKitPage {
       match Box::pin(self.inject_engine()).await {
         Ok(()) if self.engine_injected.injected(document) => break,
         Ok(()) => {},
-        Err(error) if gone < crate::backend::common::ENGINE_ATTEMPTS && error.to_string().contains(STALE_ANCHOR) => {
+        Err(error)
+          if gone < crate::backend::common::ENGINE_ATTEMPTS
+            && crate::backend::refusal::Refusal::of(&error) == Some(crate::backend::refusal::Refusal::Left) =>
+        {
           gone += 1;
         },
         Err(error) => return Err(error),
@@ -281,14 +284,14 @@ impl WebKitPage {
     is_function: Option<bool>,
     return_by_value: bool,
   ) -> Result<crate::js_handle::EvaluateResult> {
-    use crate::backend::common::{ENGINE_ATTEMPTS, ENGINE_MISSING};
+    use crate::backend::common::ENGINE_ATTEMPTS;
     let mut attempt = 1;
     loop {
       let result =
         Box::pin(self.call_utility_evaluate_once(fn_source, args, handles, frame_id, is_function, return_by_value))
           .await;
       match result {
-        Err(error) if attempt < ENGINE_ATTEMPTS && error.to_string().contains(ENGINE_MISSING) => {
+        Err(error) if attempt < ENGINE_ATTEMPTS && crate::backend::refusal::engine_missing(&error) => {
           // The document the engine went into was replaced before the
           // call ran; nothing of the caller's has run yet.
           self.engine_injected.reset();

@@ -58,7 +58,7 @@ impl HttpClientTracing {
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
     if slot.is_some() {
-      return Err(FerriError::backend("Tracing has already been started".to_string()));
+      return Err(FerriError::invalid_state("Tracing has already been started"));
     }
     let recorder = Arc::new(TraceRecorder::new(
       options,
@@ -86,7 +86,7 @@ impl HttpClientTracing {
   pub(crate) fn start_chunk(&self, options: TracingChunkOptions) -> Result<()> {
     let recorder = self
       .current_recorder()
-      .ok_or_else(|| FerriError::backend("Must start tracing before starting a new chunk".to_string()))?;
+      .ok_or_else(|| FerriError::invalid_state("Must start tracing before starting a new chunk"))?;
     let network_len = self
       .inner
       .network_entries
@@ -105,7 +105,7 @@ impl HttpClientTracing {
   pub(crate) fn group(&self, name: String, location: Option<StackFrame>) -> Result<()> {
     let recorder = self
       .current_recorder()
-      .ok_or_else(|| FerriError::backend("Must start tracing before creating a group".to_string()))?;
+      .ok_or_else(|| FerriError::invalid_state("Must start tracing before creating a group"))?;
     recorder.begin_group(name, location.into_iter().collect());
     Ok(())
   }
@@ -118,7 +118,7 @@ impl HttpClientTracing {
   pub(crate) fn group_end(&self) -> Result<()> {
     let recorder = self
       .current_recorder()
-      .ok_or_else(|| FerriError::backend("Must start tracing before ending a group".to_string()))?;
+      .ok_or_else(|| FerriError::invalid_state("Must start tracing before ending a group"))?;
     recorder.end_group();
     Ok(())
   }
@@ -131,7 +131,7 @@ impl HttpClientTracing {
   pub(crate) async fn stop_chunk(&self, options: TracingStopOptions) -> Result<()> {
     let recorder = self
       .current_recorder()
-      .ok_or_else(|| FerriError::backend("Must start tracing before stopping".to_string()))?;
+      .ok_or_else(|| FerriError::invalid_state("Must start tracing before stopping"))?;
     let (network, total_len) = self.network_slice_from(&recorder);
     if let Some(path) = options.path {
       export_blocking(Arc::clone(&recorder), path, network).await?;
@@ -158,7 +158,7 @@ impl HttpClientTracing {
       }
       taken
     }
-    .ok_or_else(|| FerriError::backend("Must start tracing before stopping".to_string()))?;
+    .ok_or_else(|| FerriError::invalid_state("Must start tracing before stopping"))?;
     let (network, _) = self.network_slice_from(&recorder);
     self
       .inner

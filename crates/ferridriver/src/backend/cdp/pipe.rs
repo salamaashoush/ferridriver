@@ -38,7 +38,7 @@ impl PipeTransport {
     args.extend_from_slice(extra_flags);
     args.push("--no-startup-window".into());
     let PipedChild { child, read, write } = spawn(chromium_path, &args, env)
-      .map_err(|error| FerriError::Backend(format!("Failed to launch {chromium_path}: {error}")))?;
+      .map_err(|error| FerriError::io(format!("Failed to launch {chromium_path}"), error))?;
     // Track before the handshake: a process killed between spawn and
     // `ChildGroup` would otherwise leave a browser nothing knows about.
     crate::backend::process::track_spawned(child.id().unwrap_or(0), Some(user_data_dir), owns_user_data_dir);

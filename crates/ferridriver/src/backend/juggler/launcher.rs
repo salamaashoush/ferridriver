@@ -53,7 +53,7 @@ pub fn locate_binary() -> Result<PathBuf> {
   crate::install::BrowserInstaller::new()
     .find_installed_firefox()
     .ok_or_else(|| {
-      FerriError::backend(
+      FerriError::not_installed(
         "Playwright's Firefox is not installed: run `ferridriver install firefox`, or name one in FERRIDRIVER_FIREFOX. \
        An installed Firefox is used with the channel \"moz-firefox\"",
       )
@@ -64,7 +64,7 @@ fn existing(path: PathBuf) -> Result<PathBuf> {
   if path.is_file() {
     Ok(path)
   } else {
-    Err(FerriError::backend(format!(
+    Err(FerriError::not_installed(format!(
       "executable not found at {}",
       path.display()
     )))

@@ -224,8 +224,8 @@ impl Clock {
 /// tolerance in `safeNonStallingEvaluateInAllFrames`, which swallows
 /// everything except real in-page JS errors.
 fn is_navigation_churn(err: &FerriError) -> bool {
-  let msg = err.to_string().to_ascii_lowercase();
-  msg.contains("context") || msg.contains("destroyed") || msg.contains("detached") || msg.contains("navigat")
+  use crate::backend::refusal::Refusal;
+  err.is_target_closed_error() || Refusal::of(err).is_some_and(Refusal::is_gone)
 }
 
 /// Whole milliseconds, as `Date.now()` gives the upstream server. The

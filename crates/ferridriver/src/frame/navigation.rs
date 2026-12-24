@@ -185,7 +185,7 @@ impl Frame {
       match events.recv().await {
         Some(PageEvent::FrameNavigated(info)) if self.is_described_by(&info, main) => return Ok(()),
         Some(PageEvent::FrameDetached { frame_id }) if !main && frame_id == *self.id => {
-          return Err(crate::error::FerriError::backend("Frame was detached"));
+          return Err(crate::error::FerriError::detached("Frame was detached"));
         },
         Some(PageEvent::Close) | None => return Err(crate::error::FerriError::target_closed(None)),
         Some(_) => {},
@@ -236,7 +236,7 @@ impl Frame {
           break None;
         },
         PageEvent::FrameDetached { frame_id } if frame_id == *self.id => {
-          return Err(crate::error::FerriError::backend("Navigating frame was detached!"));
+          return Err(crate::error::FerriError::detached("Navigating frame was detached!"));
         },
         PageEvent::Close => return Err(crate::error::FerriError::target_closed(None)),
         _ => {},

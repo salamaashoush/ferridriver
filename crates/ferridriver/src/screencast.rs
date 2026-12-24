@@ -694,7 +694,7 @@ impl Screencast {
       {
         tokio::fs::create_dir_all(parent)
           .await
-          .map_err(|e| FerriError::backend(format!("screencast create dir {}: {e}", parent.display())))?;
+          .map_err(|e| FerriError::io(format!("screencast create dir {}", parent.display()), e))?;
       }
       Some(crate::video::start_recording_with_fps(&self.page, path, width, height, quality, Some(fps)).await?)
     } else {

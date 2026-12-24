@@ -225,10 +225,8 @@ impl BrowserServer {
     let host = options.host.clone().unwrap_or_else(|| "127.0.0.1".to_string());
     let listener = tokio::net::TcpListener::bind((host.as_str(), options.port.unwrap_or(0)))
       .await
-      .map_err(|e| FerriError::backend(format!("launchServer: cannot listen on {host}: {e}")))?;
-    let local_addr = listener
-      .local_addr()
-      .map_err(|e| FerriError::backend(format!("launchServer: {e}")))?;
+      .map_err(|e| FerriError::io(format!("launchServer: cannot listen on {host}"), e))?;
+    let local_addr = listener.local_addr().map_err(|e| FerriError::io("launchServer", e))?;
 
     let ws_path = normalized_path(options.ws_path.as_deref().map_or_else(random_secret, str::to_string));
     let admission = Arc::new(Admission {

@@ -64,6 +64,30 @@ test('a predicate that throws ends the wait', async ({ page }) => {
   expect(await calls(page)).toBe(3);
 });
 
+test('a predicate that throws ends the wait whatever the error says', async ({ page }) => {
+  await page.setContent('<iframe srcdoc="<p>in</p>"></iframe><b>x</b>');
+  const frame = page.frames()[1];
+  await frame.waitForSelector('p');
+  for (const words of ['item not found', 'Execution context was destroyed', 'the widget is detached']) {
+    const thrower = (...args: any[]) => { throw new Error(args[args.length - 1]); };
+    for (const wait of [
+      page.waitForFunction(thrower, words),
+      frame.waitForFunction(thrower, words),
+      page.locator('b').waitForFunction(thrower, words),
+      page.locator('b').evaluate(thrower, words),
+    ]) expect(await failure(wait)).toContain(words);
+  }
+});
+
+test('a locator predicate that throws later ends the wait', async ({ page }) => {
+  const wait = page.locator('#there').waitForFunction(() => {
+    if (++(window as any).calls === 3) throw new Error('thrown later, not found');
+  });
+  expect(await failure(wait)).toContain('thrown later, not found');
+  await page.waitForTimeout(100);
+  expect(await calls(page)).toBe(3);
+});
+
 test('a timeout stops the predicate', async ({ page }) => {
   for (const polling of ['raf', 20] as const) {
     const message = await failure(page.waitForFunction(() => { (window as any).calls++; }, undefined, { timeout: 250, polling }));

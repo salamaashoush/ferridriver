@@ -218,6 +218,25 @@ async fn waits(page: &Page) -> anyhow::Result<()> {
     .arg(&2)
     .timeout(WAIT)
     .await?;
+
+  // A function that throws ends the wait, whatever its words: an error of
+  // the browser's own about a node that is "not found" does not.
+  let thrown = "() => { throw new Error('the node was not found, detached') }";
+  for refused in [
+    page.wait_for_function(thrown).timeout(WAIT).await.map(|_| ()),
+    page.locator("ul").wait_for_function(thrown).timeout(WAIT).await,
+    page.locator("ul").evaluate(thrown).timeout(WAIT).await,
+  ] {
+    ensure!(
+      matches!(&refused, Err(FerriError::Evaluation(message)) if message.contains("was not found")),
+      "{refused:?}"
+    );
+  }
+  let many = page.locator("li").wait_for_function("() => true").timeout(WAIT).await;
+  ensure!(
+    matches!(many, Err(FerriError::StrictModeViolation { count: 2, .. })),
+    "{many:?}"
+  );
   Ok(())
 }
 

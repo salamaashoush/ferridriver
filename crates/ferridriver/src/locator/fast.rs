@@ -73,10 +73,6 @@ struct FinalizeCheckReply {
   gone: Option<bool>,
 }
 
-fn intercepted(by: &str) -> crate::error::FerriError {
-  crate::error::FerriError::Backend(format!("{by} intercepts pointer events"))
-}
-
 /// Log a try that found the element and could not act on it.
 fn log_retry(call_log: &mut LazyCallLog<'_>, span: Option<&crate::trace::ActionSpan>, line: String) {
   call_log.mark_attempted();
@@ -517,7 +513,7 @@ impl Locator {
         if interceptor_installed {
           let missed = Self::finalize_hit(rframe).await;
           moved?;
-          return missed.map_or(Ok(()), |target| Err(intercepted(&target)));
+          return missed.map_or(Ok(()), |target| Err(actions::intercepted(&target)));
         }
         moved
       },
@@ -594,12 +590,12 @@ impl Locator {
             Some(HitReply::Intercept(HitIntercept {
               hit_target_description: Some(desc),
             })) => {
-              return Err(intercepted(&desc));
+              return Err(actions::intercepted(&desc));
             },
             Some(HitReply::Intercept(_) | HitReply::Other(_)) | None => {},
           }
           if fin.gone == Some(true) {
-            return Err(crate::error::FerriError::backend("error:notconnected"));
+            return Err(crate::error::FerriError::not_actionable("error:notconnected"));
           }
           if fin.changed != Some(true) {
             return Err(crate::error::FerriError::backend(
@@ -609,7 +605,7 @@ impl Locator {
           return Ok(());
         }
         if interceptor_installed && let Some(target) = Self::finalize_hit(rframe).await {
-          return Err(intercepted(&target));
+          return Err(actions::intercepted(&target));
         }
         if !trial {
           inner.settle_navigation(snap, 2_000).await;

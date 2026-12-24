@@ -404,10 +404,10 @@ pub(super) fn start_video_recording(page: &Page, opts: &crate::options::RecordVi
   // Errors here funnel into the sink so the user-facing `path()`
   // rejects with a clear reason instead of the test hanging.
   if let Err(e) = std::fs::create_dir_all(&opts.dir) {
-    sink.finish_err(crate::FerriError::backend(format!(
-      "failed to create recordVideo.dir {}: {e}",
-      opts.dir.display()
-    )));
+    sink.finish_err(crate::FerriError::io(
+      format!("failed to create recordVideo.dir {}", opts.dir.display()),
+      e,
+    ));
     return;
   }
 

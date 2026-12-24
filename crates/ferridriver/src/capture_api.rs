@@ -625,8 +625,8 @@ pub fn capture_from_har_json(har_json: &str, options: &CaptureApiOptions) -> Res
 /// Returns an error if the file cannot be read or is not valid HAR 1.2 JSON.
 pub fn capture_from_har_path(path: &Path, options: &CaptureApiOptions) -> Result<ApiManifest> {
   if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
-    let file = std::fs::File::open(path)
-      .map_err(|e| FerriError::backend(format!("open HAR archive {}: {e}", path.display())))?;
+    let file =
+      std::fs::File::open(path).map_err(|e| FerriError::io(format!("open HAR archive {}", path.display()), e))?;
     let mut archive = zip::ZipArchive::new(file)
       .map_err(|e| FerriError::invalid_argument("capture_from_har_path", format!("invalid HAR zip: {e}")))?;
     let mut har_json: Option<String> = None;
@@ -641,7 +641,7 @@ pub fn capture_from_har_path(path: &Path, options: &CaptureApiOptions) -> Result
       if name.to_ascii_lowercase().ends_with(".har") {
         let mut json = String::new();
         std::io::Read::read_to_string(&mut entry, &mut json)
-          .map_err(|e| FerriError::backend(format!("read {name} from HAR zip: {e}")))?;
+          .map_err(|e| FerriError::io(format!("read {name} from HAR zip"), e))?;
         har_json = Some(json);
         break;
       }
@@ -656,7 +656,7 @@ pub fn capture_from_har_path(path: &Path, options: &CaptureApiOptions) -> Result
   }
 
   let json =
-    std::fs::read_to_string(path).map_err(|e| FerriError::backend(format!("read HAR file {}: {e}", path.display())))?;
+    std::fs::read_to_string(path).map_err(|e| FerriError::io(format!("read HAR file {}", path.display()), e))?;
   capture_from_har_json(&json, options)
 }
 

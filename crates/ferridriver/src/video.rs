@@ -142,11 +142,11 @@ impl Native {
     {
       tokio::fs::create_dir_all(parent)
         .await
-        .map_err(|e| FerriError::backend(format!("creating {}: {e}", parent.display())))?;
+        .map_err(|e| FerriError::io(format!("creating {}", parent.display()), e))?;
     }
     tokio::fs::write(&path, mp4.as_slice())
       .await
-      .map_err(|e| FerriError::backend(format!("writing {}: {e}", path.display())))?;
+      .map_err(|e| FerriError::io(format!("writing {}", path.display()), e))?;
     Ok(path)
   }
 }
@@ -514,12 +514,12 @@ impl Video {
       && !parent.as_os_str().is_empty()
     {
       std::fs::create_dir_all(parent)
-        .map_err(|e| FerriError::Backend(format!("video.saveAs create parent {}: {e}", parent.display())))?;
+        .map_err(|e| FerriError::io(format!("video.saveAs create parent {}", parent.display()), e))?;
     }
     tokio::task::spawn_blocking(move || std::fs::copy(&source, &dest).map(|_| ()))
       .await
       .map_err(|e| FerriError::Backend(format!("video.saveAs join: {e}")))?
-      .map_err(|e| FerriError::Backend(format!("video.saveAs copy: {e}")))
+      .map_err(|e| FerriError::io("video.saveAs copy", e))
   }
 
   /// Playwright: `video.delete(): Promise<void>`. Blocks until the

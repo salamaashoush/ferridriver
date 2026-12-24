@@ -746,7 +746,7 @@ impl<B: PoolBackend> PoolInner<B> {
     let (reused, to_close_first) = {
       let mut state = self.lock_state();
       if state.shutting_down {
-        return Err(FerriError::backend("browser pool is shutting down"));
+        return Err(FerriError::closed("browser pool is shutting down"));
       }
       let mut to_close = self.collect_expired_unlocked(&mut state, now);
 
@@ -774,7 +774,7 @@ impl<B: PoolBackend> PoolInner<B> {
           if let Some(evicted) = Self::evict_lru_idle_unlocked(&mut state) {
             to_close.push(evicted);
           } else {
-            return Err(FerriError::backend(format!(
+            return Err(FerriError::AtCapacity(format!(
               "browser pool at capacity ({max_browsers} busy browser(s)); cannot launch {}",
               fingerprint.browser.name()
             )));
@@ -828,7 +828,7 @@ impl<B: PoolBackend> PoolInner<B> {
     self.close_handles(evicted_if_over).await;
     if let Some(shutdown_handle) = close_if_shutdown {
       let _ = self.backend.close_browser(&shutdown_handle).await;
-      return Err(FerriError::backend("browser pool is shutting down"));
+      return Err(FerriError::closed("browser pool is shutting down"));
     }
     Ok((instance_id, handle))
   }

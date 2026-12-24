@@ -329,8 +329,8 @@ impl Download {
   /// canceled.
   pub async fn path(&self) -> Result<PathBuf> {
     match self.wait_finished().await {
-      DownloadStatus::Pending => Err(FerriError::Backend(
-        "download watch closed before reaching terminal state".into(),
+      DownloadStatus::Pending => Err(FerriError::closed(
+        "download watch closed before reaching terminal state",
       )),
       DownloadStatus::Finished { path } => Ok(path),
       DownloadStatus::Failed { error } => Err(FerriError::Backend(error)),

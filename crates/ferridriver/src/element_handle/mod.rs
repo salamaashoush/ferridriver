@@ -90,7 +90,7 @@ fn expect_string(v: &SerializedValue, what: &str) -> Result<String> {
   match v {
     SerializedValue::Str(s) => Ok(s.clone()),
     SerializedValue::Special(SpecialValue::Null | SpecialValue::Undefined) => Ok(String::new()),
-    other => Err(FerriError::Evaluation(format!(
+    other => Err(FerriError::evaluation(format!(
       "{what}: expected string, got {other:?}"
     ))),
   }
@@ -106,7 +106,7 @@ fn expect_optional_string(v: &SerializedValue) -> Option<String> {
 fn expect_bool(v: &SerializedValue, what: &str) -> Result<bool> {
   match v {
     SerializedValue::Bool(b) => Ok(*b),
-    other => Err(FerriError::Evaluation(format!("{what}: expected bool, got {other:?}"))),
+    other => Err(FerriError::evaluation(format!("{what}: expected bool, got {other:?}"))),
   }
 }
 
@@ -459,7 +459,7 @@ impl ElementHandle {
         bbox.y -= top;
         Ok(Some(bbox))
       },
-      other => Err(FerriError::Evaluation(format!(
+      other => Err(FerriError::evaluation(format!(
         "boundingBox: expected object, got {other:?}"
       ))),
     }
@@ -882,7 +882,7 @@ impl ElementHandle {
             // Any `error:not*` is a retriable signal — keep polling until
             // the deadline. Anything else is a hard error.
             if !s.starts_with("error:not") {
-              return Err(FerriError::Evaluation(format!("wait_for_element_state: {s}")));
+              return Err(FerriError::evaluation(format!("wait_for_element_state: {s}")));
             }
           }
         }

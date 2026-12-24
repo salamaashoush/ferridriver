@@ -187,7 +187,7 @@ impl WebKitPage {
     frame: Option<&str>,
     expression: &str,
   ) -> Result<AnyElement> {
-    let gone = || FerriError::backend("the element is gone");
+    let gone = || FerriError::detached("the element is gone");
     let context = self.world_context(world, frame).await?;
     let target = self.target_session();
     let held = target

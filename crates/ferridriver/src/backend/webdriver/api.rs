@@ -572,7 +572,7 @@ mod tests {
   async fn navigation_metadata_preserves_other_script_errors() {
     let (page, server) = callback_page(vec![json!({"ok":false,"error":"Error: metadata failed"})]).await;
     assert!(
-      matches!(page.navigation_metadata(Some("load"), 1000).await, Err(FerriError::Evaluation(message)) if message == "Error: metadata failed")
+      matches!(page.navigation_metadata(Some("load"), 1000).await, Err(FerriError::Evaluation(message)) if &*message == "Error: metadata failed")
     );
     page.session.close().await.unwrap();
     assert_eq!(server.await.unwrap(), 1);

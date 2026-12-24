@@ -524,7 +524,8 @@ impl CdpPage {
         height: Some(config.height),
       };
       match self.send_typed(&contents).await {
-        Err(error) if error.to_string().contains("wasn't found") => {},
+        Err(error)
+          if crate::backend::refusal::Refusal::of(&error) == Some(crate::backend::refusal::Refusal::Unknown) => {},
         result => return result.map(|_| ()),
       }
     }
@@ -965,7 +966,7 @@ impl CdpPage {
     let message = tokio::time::timeout(Duration::from_secs(30), rx.recv())
       .await
       .map_err(|_| FerriError::timeout("Tracing.tracingComplete", 30_000))?
-      .ok_or_else(|| FerriError::backend("CDP event stream closed before Tracing.tracingComplete"))?;
+      .ok_or_else(|| FerriError::closed("CDP event stream closed before Tracing.tracingComplete"))?;
     let stream = match message.event() {
       Some(CdpEvent::TracingTracingComplete(event)) => event.stream.as_deref(),
       _ => None,

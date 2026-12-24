@@ -784,14 +784,14 @@ impl WebKitPage {
       }
       tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    Err(FerriError::backend(format!(
+    Err(FerriError::detached(format!(
       "webkit: no execution context found for frame '{frame_id}'. Frame may not be loaded yet."
     )))
   }
 
   fn ensure_open(&self) -> Result<()> {
     if self.closed.load(Ordering::Relaxed) {
-      return Err(FerriError::backend("webkit: page is closed"));
+      return Err(FerriError::closed("webkit: page is closed"));
     }
     Ok(())
   }

@@ -331,7 +331,7 @@ impl Frame {
   /// Returns an error for the main frame, which no element holds, and for
   /// a frame whose element has left its parent's document.
   pub async fn frame_element(&self) -> Result<crate::element_handle::ElementHandle> {
-    let detached = || crate::error::FerriError::backend("Frame has been detached.");
+    let detached = || crate::error::FerriError::detached("Frame has been detached.");
     let parent = self.parent_frame().ok_or_else(detached)?;
     let mut owner = None;
     for candidate in parent.locator("iframe, frame").element_handles().await? {

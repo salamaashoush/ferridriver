@@ -426,8 +426,8 @@ impl JSHandle {
     };
     match result {
       EvaluateResult::Value(v) => Ok(v),
-      EvaluateResult::Handle(..) => Err(crate::error::FerriError::Evaluation(
-        "JSHandle::evaluate: backend returned handle in returnByValue=true mode".into(),
+      EvaluateResult::Handle(..) => Err(crate::error::FerriError::evaluation(
+        "JSHandle::evaluate: backend returned handle in returnByValue=true mode",
       )),
     }
   }
@@ -489,8 +489,8 @@ impl JSHandle {
         JSHandleOwner::Page(page) => JSHandle::from_backing(page.clone(), backing, is_node),
         JSHandleOwner::Worker(worker) => JSHandle::from_worker_backing(worker.clone(), backing),
       }),
-      EvaluateResult::Value(_) => Err(crate::error::FerriError::Evaluation(
-        "JSHandle::evaluate_handle: backend returned value in returnByValue=false mode".into(),
+      EvaluateResult::Value(_) => Err(crate::error::FerriError::evaluation(
+        "JSHandle::evaluate_handle: backend returned value in returnByValue=false mode",
       )),
     }
   }

@@ -791,7 +791,7 @@ fn new_downloads_dir() -> Result<Arc<tempfile::TempDir>> {
     tempfile::Builder::new()
       .prefix("ferridriver-downloads-")
       .tempdir()
-      .map_err(|e| FerriError::backend(format!("downloads tempdir: {e}")))?,
+      .map_err(|e| FerriError::io("downloads tempdir", e))?,
   ))
 }
 

@@ -180,7 +180,7 @@ pub fn route_handler_from_file(path: &std::path::Path, not_found: HarNotFound) -
 /// Load replay entries from a plain `.har` JSON file; `_file` body
 /// references resolve against the HAR's directory.
 fn load_plain_entries(path: &std::path::Path) -> Result<Vec<Recorded>> {
-  let bytes = std::fs::read(path).map_err(|e| FerriError::backend(format!("read HAR {}: {e}", path.display())))?;
+  let bytes = std::fs::read(path).map_err(|e| FerriError::io(format!("read HAR {}", path.display()), e))?;
   let parsed: HarFile =
     serde_json::from_slice(&bytes).map_err(|e| FerriError::backend(format!("parse HAR {}: {e}", path.display())))?;
   let base_dir = path.parent().map(std::path::Path::to_path_buf);
@@ -201,7 +201,7 @@ fn load_plain_entries(path: &std::path::Path) -> Result<Vec<Recorded>> {
 /// Load replay entries from a `.zip` HAR archive: the first `*.har`
 /// entry is the log; `_file` body references resolve to zip entries.
 fn load_zip_entries(path: &std::path::Path) -> Result<Vec<Recorded>> {
-  let file = std::fs::File::open(path).map_err(|e| FerriError::backend(format!("read HAR {}: {e}", path.display())))?;
+  let file = std::fs::File::open(path).map_err(|e| FerriError::io(format!("read HAR {}", path.display()), e))?;
   let mut archive =
     zip::ZipArchive::new(file).map_err(|e| FerriError::backend(format!("open HAR zip {}: {e}", path.display())))?;
 
@@ -217,7 +217,7 @@ fn load_zip_entries(path: &std::path::Path) -> Result<Vec<Recorded>> {
       .into_owned();
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut entry, &mut bytes)
-      .map_err(|e| FerriError::backend(format!("read HAR zip entry {name}: {e}")))?;
+      .map_err(|e| FerriError::io(format!("read HAR zip entry {name}"), e))?;
     if name.to_ascii_lowercase().ends_with(".har") && har_json.is_none() {
       har_json = Some(bytes);
     } else {

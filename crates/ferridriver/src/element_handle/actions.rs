@@ -226,7 +226,7 @@ impl ElementHandle {
             return Err(FerriError::timeout("screenshot", timeout_ms));
           }
           match crate::screenshotter::screenshot_resolved_element(&page, self.any_element(), format, &request).await {
-            Err(e) if e.to_string().contains("error:notvisible") => {},
+            Err(FerriError::NotActionable(_)) => {},
             other => break other,
           }
         }
@@ -241,7 +241,7 @@ impl ElementHandle {
       }
       tokio::fs::write(path, &bytes)
         .await
-        .map_err(|e| crate::error::FerriError::Backend(format!("screenshot write {}: {e}", path.display())))?;
+        .map_err(|e| crate::error::FerriError::io(format!("screenshot write {}", path.display()), e))?;
     }
     Ok(bytes)
   }

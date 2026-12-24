@@ -147,67 +147,53 @@ impl<'a> LazyCallLog<'a> {
   }
 }
 
-/// Whether a failed attempt is tried again: never once its input was
-/// sent, otherwise as [`is_retryable_action_error`] says.
-pub(crate) fn retries(error: &crate::error::FerriError) -> bool {
-  !matches!(error, crate::error::FerriError::InputSent { .. }) && is_retryable_action_error(&error.to_string())
-}
-
-/// Should a failed action attempt be retried (re-resolve + try again
-/// until the action timeout), rather than surfaced as a hard error?
+/// Whether a failed attempt is tried again, until the action's timeout:
+/// where the element cannot take the action yet, and where it or its
+/// document went away under the attempt, a framework having mounted it
+/// anew. Playwright's loop resolves and retries both.
 ///
-/// Two families:
-/// 1. Actionability signals from `checkElementStates`
-///    (`error:notvisible` / `error:notenabled` / `error:noteditable`,
-///    "not connected", "detached") — the element exists but is not yet
-///    actionable.
-/// 2. Stale-handle / navigated-away backend errors — the resolved node
-///    vanished mid-action (React re-mount, SPA route swap, in-flight
-///    navigation). Playwright's actionability loop re-resolves and
-///    retries these; ferridriver previously surfaced the raw protocol
-///    error (e.g. CDP "Object id doesn't reference a Node"), which
-///    escaped callers' try/catch and made every real SPA interaction
-///    fragile.
-pub(crate) fn is_retryable_action_error(msg: &str) -> bool {
-  msg.contains("not connected")
-    || msg.contains("not found")
-    || msg.contains("detached")
-    || msg.contains("error:not")
-    // `selectOption` before its options render, or while the one asked
-    // for is disabled: Playwright waits for both (`server/dom.ts`).
-    || msg.contains("error:optionsnotfound")
-    || msg.contains("error:optionnotenabled")
-    // CDP stale-node / stale-context messages.
-    || msg.contains("reference a Node")
-    || msg.contains("Could not find node")
-    || msg.contains("No node with given")
-    || msg.contains("Node with given id")
-    || msg.contains("belong to the document")
-    || msg.contains("Execution context was destroyed")
-    || msg.contains("Cannot find context with specified id")
-    // WebKit / BiDi stale-node phrasings.
-    || msg.contains("Node was not found")
-    || msg.contains("no such node")
-    || msg.contains("stale element")
-    // A WebKit target destroyed under us — the old side of a
-    // cross-process navigation. The page swaps to the committed target,
-    // so the very next attempt runs on a live session.
-    || msg.contains("transport closed")
-    // Hit-target interception: another element covers the action point.
-    // Retryable so the Locator loop keeps running locator handlers and
-    // re-resolving until its deadline (Playwright retries the pointer
-    // action on `hitTargetDescription` the same way).
-    || msg.contains("intercepts pointer events")
+/// Never once the input was sent, and never for what a script threw.
+pub(crate) fn retries(error: &crate::error::FerriError) -> bool {
+  use crate::backend::refusal::Refusal;
+  matches!(error, crate::error::FerriError::NotActionable(_))
+    || matches!(Refusal::of(error), Some(Refusal::NoDocument | Refusal::Stale))
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::error::FerriError;
 
   #[test]
-  fn action_log_line_formats_non_inert_as_inert_and_retries() {
+  fn an_attempt_is_tried_again_while_the_element_may_still_come_round() {
+    for error in [
+      FerriError::not_actionable("error:notvisible"),
+      FerriError::not_actionable("<div></div> intercepts pointer events"),
+      FerriError::detached("Frame was detached"),
+      FerriError::protocol("CDP", "No node with given id found"),
+      FerriError::protocol("CDP", "Cannot find context with specified id"),
+    ] {
+      assert!(retries(&error), "{error}");
+    }
+    for error in [
+      FerriError::strict("li", 3),
+      FerriError::timeout_plain(30_000),
+      FerriError::target_closed(None),
+      FerriError::closed("the page is closed"),
+      FerriError::evaluation("Error: the user was not found"),
+      FerriError::backend("boom"),
+      FerriError::InputSent {
+        action: "click".into(),
+        message: "No node with given id found".into(),
+      },
+    ] {
+      assert!(!retries(&error), "{error}");
+    }
+  }
+
+  #[test]
+  fn action_log_line_formats_non_inert_as_inert() {
     assert_eq!(action_log_line("error:notnon-inert"), "element is inert");
-    assert!(is_retryable_action_error("backend error: error:notnon-inert"));
     assert_eq!(action_log_line("error:notvisible"), "element is not visible");
     assert_eq!(
       action_log_line("error:notconnected"),

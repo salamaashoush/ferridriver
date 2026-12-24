@@ -398,7 +398,7 @@ impl PendingPage {
     self
       .0
       .take()
-      .ok_or_else(|| FerriError::backend("New WebDriver page was already consumed"))
+      .ok_or_else(|| FerriError::invalid_state("New WebDriver page was already consumed"))
   }
 }
 

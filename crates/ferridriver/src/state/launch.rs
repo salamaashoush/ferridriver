@@ -566,7 +566,7 @@ impl BrowserState {
       let instance = self.pending_cleanup[index]
         .1
         .instance_mut()
-        .ok_or_else(|| FerriError::backend("browser is not ready for adoption"))?;
+        .ok_or_else(|| FerriError::invalid_state("browser is not ready for adoption"))?;
       if let Err(error) = Self::adopt_instance_pages(
         instance_name,
         instance,
@@ -594,7 +594,7 @@ impl BrowserState {
       },
       owner @ PendingOwner::Allocation { .. } => {
         self.pending_cleanup.push((name, owner));
-        return Err(FerriError::backend("browser is not ready for installation"));
+        return Err(FerriError::invalid_state("browser is not ready for installation"));
       },
     }
     self.connected.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -696,7 +696,7 @@ impl BrowserState {
 
   pub(super) fn check_cleanup_pending(&self, name: &str) -> Result<()> {
     if self.pending_cleanup.iter().any(|(pending, _)| pending == name) {
-      return Err(FerriError::backend(format!(
+      return Err(FerriError::invalid_state(format!(
         "instance '{name}' has unfinished cleanup; retry closing it"
       )));
     }

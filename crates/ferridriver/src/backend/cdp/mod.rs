@@ -352,6 +352,7 @@ impl Drop for AttachTasks {
   }
 }
 
+use crate::backend::refusal::Refusal;
 pub(crate) use browser::DevToolsTracingHandle;
 use browser::{
   AttachedTargets, CreateLedger, FRONT_TAB_ATTEMPTS, FRONT_TAB_DRAWN, glob_to_cdp_url_pattern, window_insets,
@@ -362,13 +363,20 @@ use network_tracker::{NetworkTracker, PendingWebMcpInvocation, cookie_from_cdp, 
 /// or an explicit `"not supported"` refusal to [`FerriError::Unsupported`],
 /// leaving transport, timeout, and other errors untouched.
 pub(super) fn map_cdp_unsupported(error: FerriError, reason: &str) -> FerriError {
-  if let FerriError::Protocol { ref message, .. } = error {
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("wasn't found") || lower.contains("not supported") || lower.contains("not implemented") {
-      return FerriError::unsupported(reason);
-    }
+  let refused = match &error {
+    FerriError::Protocol { message, .. } => {
+      let lower = message.to_ascii_lowercase();
+      Refusal::of(&error) == Some(Refusal::Unknown)
+        || lower.contains("not supported")
+        || lower.contains("not implemented")
+    },
+    _ => false,
+  };
+  if refused {
+    FerriError::unsupported(reason)
+  } else {
+    error
   }
-  error
 }
 
 // ---- CdpPage ------------------------------------------------------------
@@ -424,7 +432,7 @@ fn new_downloads_dir() -> Result<Arc<DownloadsDir>> {
       tempfile::Builder::new()
         .prefix("ferridriver-downloads-")
         .tempdir()
-        .map_err(|e| FerriError::Backend(format!("downloads tempdir: {e}")))?,
+        .map_err(|e| FerriError::io("downloads tempdir", e))?,
     ),
     remote: std::sync::OnceLock::new(),
   }))
@@ -433,7 +441,7 @@ fn new_downloads_dir() -> Result<Arc<DownloadsDir>> {
 fn downloads_dir_for(path: Option<&std::path::Path>) -> Result<Arc<DownloadsDir>> {
   match path {
     Some(dir) => {
-      std::fs::create_dir_all(dir).map_err(|e| FerriError::Backend(format!("create artifacts/downloads dir: {e}")))?;
+      std::fs::create_dir_all(dir).map_err(|e| FerriError::io("create artifacts/downloads dir", e))?;
       Ok(Arc::new(DownloadsDir {
         local: LocalDownloadsDir::Fixed(dir.to_path_buf()),
         remote: std::sync::OnceLock::new(),

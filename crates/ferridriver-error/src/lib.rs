@@ -8,6 +8,8 @@
 //! The enum is the single public error type. Internal modules should convert
 //! their native errors into a [`FerriError`] variant at the public API boundary.
 
+use std::sync::Arc;
+
 use thiserror::Error;
 
 /// Every user-facing failure mode in the ferridriver core.
@@ -16,7 +18,10 @@ use thiserror::Error;
 /// `error.message` on the NAPI surface; NAPI consumers use [`FerriError::name`]
 /// to dispatch on error class. Keep the message wording aligned with Playwright
 /// wherever possible so error-matching tests ported from Playwright keep working.
+///
+/// Match on the variant, not on the message. More variants may come.
 #[derive(Debug, Error, Clone)]
+#[non_exhaustive]
 pub enum FerriError {
   /// Operation did not complete within its deadline. Mirrors Playwright's
   /// `TimeoutError` — message format `"Timeout {timeout_ms}ms exceeded"` with
@@ -54,6 +59,36 @@ pub enum FerriError {
   /// read failure, etc.).
   #[error("backend error: {0}")]
   Backend(String),
+
+  /// Something ferridriver holds was used after it closed: a page, the
+  /// connection to the browser, a browser pool. What Playwright has its
+  /// `TargetClosedError` for is [`Self::TargetClosed`].
+  #[error("backend error: {0}")]
+  Closed(String),
+
+  /// The element or the frame is not in a document, or not any more.
+  #[error("backend error: {0}")]
+  Detached(String),
+
+  /// The element is there and cannot take the action yet: it is hidden,
+  /// disabled, moving, or another one covers it. A locator tries again
+  /// until its timeout.
+  #[error("backend error: {0}")]
+  NotActionable(String),
+
+  /// The call does not fit what came before it: tracing stopped that was
+  /// never started, a dialog answered twice.
+  #[error("backend error: {0}")]
+  InvalidState(String),
+
+  /// The browser pool runs as many browsers as it may, all of them busy.
+  #[error("backend error: {0}")]
+  AtCapacity(String),
+
+  /// A browser, or what drives one, is not on this machine. The message
+  /// says how to get it.
+  #[error("backend error: {0}")]
+  NotInstalled(String),
 
   /// Selector string could not be parsed or contains an unknown engine.
   #[error("invalid selector {selector:?}: {reason}")]
@@ -120,9 +155,10 @@ pub enum FerriError {
   #[error("{0} has been disposed")]
   Disposed(&'static str),
 
-  /// `page.evaluate` / `locator.evaluate` threw inside the page.
-  #[error("evaluation error: {0}")]
-  Evaluation(String),
+  /// `page.evaluate` / `locator.evaluate` threw inside the page. Reads
+  /// as the text of what was thrown.
+  #[error(transparent)]
+  Evaluation(Thrown),
 
   /// What a page function returned does not fit the type it was asked for.
   #[error("the result {value} does not fit {expected}: {reason}")]
@@ -138,10 +174,10 @@ pub enum FerriError {
   #[error("snapshot error: {0}")]
   Snapshot(String),
 
-  /// Filesystem / non-CDP I/O error. The original `std::io::Error` is
-  /// stringified at conversion time so [`FerriError`] stays `Clone`.
-  #[error("io error: {0}")]
-  Io(String),
+  /// Filesystem / non-CDP I/O error, whose source is the
+  /// [`std::io::Error`].
+  #[error(transparent)]
+  Io(#[from] IoError),
 
   /// JSON (de)serialization error from the protocol layer. Stringified at
   /// conversion time so [`FerriError`] stays `Clone`.
@@ -292,13 +328,66 @@ impl FerriError {
   /// Builder for [`FerriError::Evaluation`].
   #[must_use]
   pub fn evaluation(message: impl Into<String>) -> Self {
-    Self::Evaluation(message.into())
+    Self::Evaluation(Thrown {
+      message: message.into(),
+      label: "evaluation",
+    })
+  }
+
+  /// [`Self::evaluation`] as Chromium has always shown it, as a
+  /// "backend error".
+  #[must_use]
+  pub fn evaluation_in_chromium(message: impl Into<String>) -> Self {
+    Self::Evaluation(Thrown {
+      message: message.into(),
+      label: "backend",
+    })
   }
 
   /// Builder for [`FerriError::Backend`].
   #[must_use]
   pub fn backend(message: impl Into<String>) -> Self {
     Self::Backend(message.into())
+  }
+
+  /// Builder for [`FerriError::Closed`].
+  #[must_use]
+  pub fn closed(message: impl Into<String>) -> Self {
+    Self::Closed(message.into())
+  }
+
+  /// Builder for [`FerriError::Detached`].
+  #[must_use]
+  pub fn detached(message: impl Into<String>) -> Self {
+    Self::Detached(message.into())
+  }
+
+  /// Builder for [`FerriError::NotActionable`].
+  #[must_use]
+  pub fn not_actionable(message: impl Into<String>) -> Self {
+    Self::NotActionable(message.into())
+  }
+
+  /// Builder for [`FerriError::InvalidState`].
+  #[must_use]
+  pub fn invalid_state(message: impl Into<String>) -> Self {
+    Self::InvalidState(message.into())
+  }
+
+  /// Builder for [`FerriError::NotInstalled`].
+  #[must_use]
+  pub fn not_installed(message: impl Into<String>) -> Self {
+    Self::NotInstalled(message.into())
+  }
+
+  /// Builder for [`FerriError::Io`] that says what was being done:
+  /// `io("read HAR a.har", error)`.
+  #[must_use]
+  pub fn io(doing: impl Into<String>, error: std::io::Error) -> Self {
+    Self::Io(IoError {
+      doing: Some(doing.into()),
+      error: Arc::new(error),
+    })
   }
 
   /// Builder for [`FerriError::Unsupported`].
@@ -335,6 +424,53 @@ impl FerriError {
   }
 }
 
+/// What a script threw in the page: the text of the error, its stack
+/// included where the browser tells it.
+#[derive(Debug, Clone, Error)]
+#[error("{label} error: {message}")]
+pub struct Thrown {
+  message: String,
+  label: &'static str,
+}
+
+impl std::ops::Deref for Thrown {
+  type Target = str;
+
+  fn deref(&self) -> &str {
+    &self.message
+  }
+}
+
+/// An I/O failure, and what was being done.
+#[derive(Debug, Clone)]
+pub struct IoError {
+  doing: Option<String>,
+  error: Arc<std::io::Error>,
+}
+
+impl IoError {
+  /// What the operating system said.
+  #[must_use]
+  pub fn kind(&self) -> std::io::ErrorKind {
+    self.error.kind()
+  }
+}
+
+impl std::fmt::Display for IoError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match &self.doing {
+      Some(doing) => write!(f, "backend error: {doing}: {}", self.error),
+      None => write!(f, "io error: {}", self.error),
+    }
+  }
+}
+
+impl std::error::Error for IoError {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    Some(&*self.error)
+  }
+}
+
 /// What an action gate holds back, for whoever is to approve it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{action} requires out-of-band approval (approvalId={approval_id}): {reason}")]
@@ -361,39 +497,16 @@ fn format_call_log(lines: &[String]) -> String {
 
 impl From<std::io::Error> for FerriError {
   fn from(e: std::io::Error) -> Self {
-    Self::Io(e.to_string())
+    Self::Io(IoError {
+      doing: None,
+      error: Arc::new(e),
+    })
   }
 }
 
 impl From<serde_json::Error> for FerriError {
   fn from(e: serde_json::Error) -> Self {
     Self::Json(e.to_string())
-  }
-}
-
-/// Unrouted string errors (subprocess stderr, third-party libraries surfacing
-/// `String` errors via `?`) land in [`FerriError::Backend`]. This conversion
-/// is permanent — it routes raw strings to a typed variant rather than
-/// keeping an `Other`-shaped escape hatch. Modules that can classify their
-/// errors (timeouts, protocol failures, unsupported features) build the
-/// matching variant explicitly. The `"unsupported:"` prefix is recognised
-/// and upgraded to [`FerriError::Unsupported`] so legacy backend code that
-/// emitted that sentinel keeps producing the right typed variant.
-impl From<String> for FerriError {
-  fn from(s: String) -> Self {
-    if let Some(reason) = s.strip_prefix("unsupported:") {
-      return Self::Unsupported(reason.trim().to_string());
-    }
-    Self::Backend(s)
-  }
-}
-
-impl From<&str> for FerriError {
-  fn from(s: &str) -> Self {
-    if let Some(reason) = s.strip_prefix("unsupported:") {
-      return Self::Unsupported(reason.trim().to_string());
-    }
-    Self::Backend(s.to_string())
   }
 }
 
@@ -475,17 +588,47 @@ mod tests {
   }
 
   #[test]
-  fn from_string_routes_to_backend_variant() {
-    let from_string: FerriError = String::from("legacy").into();
-    let from_str: FerriError = "legacy".into();
-    assert!(matches!(from_string, FerriError::Backend(ref s) if s == "legacy"));
-    assert!(matches!(from_str, FerriError::Backend(ref s) if s == "legacy"));
+  fn what_was_a_backend_error_still_reads_as_one() {
+    for error in [
+      FerriError::closed("x"),
+      FerriError::detached("x"),
+      FerriError::not_actionable("x"),
+      FerriError::invalid_state("x"),
+      FerriError::AtCapacity("x".into()),
+      FerriError::not_installed("x"),
+    ] {
+      assert_eq!(error.to_string(), "backend error: x");
+      assert_eq!(error.display_named(), "backend error: x");
+      assert_eq!(error.name(), "FerriError");
+    }
   }
 
   #[test]
-  fn from_string_unsupported_prefix_routes_to_unsupported_variant() {
-    let err: FerriError = String::from("unsupported: pdf on webkit").into();
-    assert!(matches!(err, FerriError::Unsupported(ref s) if s == "pdf on webkit"));
+  fn what_a_page_threw_is_matched_alike_and_shown_as_before() {
+    for (error, shown) in [
+      (FerriError::evaluation("Error: no"), "evaluation error: Error: no"),
+      (
+        FerriError::evaluation_in_chromium("Error: no"),
+        "backend error: Error: no",
+      ),
+    ] {
+      assert_eq!(error.to_string(), shown);
+      assert!(matches!(error, FerriError::Evaluation(thrown) if &*thrown == "Error: no"));
+    }
+  }
+
+  #[test]
+  fn an_io_error_keeps_its_source() {
+    let missing = || std::io::Error::from(std::io::ErrorKind::NotFound);
+    let plain = FerriError::from(missing());
+    assert_eq!(plain.to_string(), "io error: entity not found");
+    let told = FerriError::io("read HAR a.har", missing());
+    assert_eq!(told.to_string(), "backend error: read HAR a.har: entity not found");
+    for error in [plain, told] {
+      let source = std::error::Error::source(&error).and_then(|source| source.downcast_ref::<std::io::Error>());
+      assert_eq!(source.map(std::io::Error::kind), Some(std::io::ErrorKind::NotFound));
+      assert!(matches!(error, FerriError::Io(io) if io.kind() == std::io::ErrorKind::NotFound));
+    }
   }
 
   #[test]

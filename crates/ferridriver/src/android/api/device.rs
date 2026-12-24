@@ -591,7 +591,7 @@ impl AndroidDevice {
     server.shell(serial, &format!("am force-stop {pkg}")).await?;
     let installed = server.shell(serial, &format!("pm path {pkg}")).await?;
     if !installed.starts_with(b"package:") {
-      return Err(FerriError::backend(format!(
+      return Err(FerriError::not_installed(format!(
         "Android browser package {pkg} is not installed on {serial}"
       )));
     }

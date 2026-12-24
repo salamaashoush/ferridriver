@@ -125,7 +125,7 @@ impl BidiPage {
     // A shared reference names the node in every world of its document.
     let shared = answer
       .shared_id()
-      .ok_or_else(|| FerriError::backend("the element is gone"))?;
+      .ok_or_else(|| FerriError::detached("the element is gone"))?;
     Ok(AnyElement::Bidi(BidiElement::new(
       Arc::clone(&self.session),
       frame.map_or_else(|| Arc::clone(&self.context_id), Arc::from),

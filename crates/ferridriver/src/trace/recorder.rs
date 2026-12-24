@@ -123,9 +123,9 @@ struct TraceSpool {
 impl TraceSpool {
   fn create(location: TraceLocation, streaming: TraceStreaming, first_line: &str) -> Result<Self> {
     std::fs::create_dir_all(location.dir.join("resources"))
-      .map_err(|e| FerriError::backend(format!("create trace spool {}: {e}", location.dir.display())))?;
-    let file = std::fs::File::create(location.trace_file())
-      .map_err(|e| FerriError::backend(format!("create trace spool file: {e}")))?;
+      .map_err(|e| FerriError::io(format!("create trace spool {}", location.dir.display()), e))?;
+    let file =
+      std::fs::File::create(location.trace_file()).map_err(|e| FerriError::io("create trace spool file", e))?;
     // A live recording has a reader (the viewer's descriptor poll) that
     // must never be handed a truncated last line.
     let mut spool = Self {
@@ -595,12 +595,12 @@ impl TraceRecorder {
   /// multi-megabyte deflate (live exports run every poll tick).
   fn snapshot_spool(&self) -> Result<SpoolSnapshot> {
     let mut spool = self.spool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    std::io::Write::flush(&mut spool.trace).map_err(|e| FerriError::backend(format!("flush trace spool: {e}")))?;
+    std::io::Write::flush(&mut spool.trace).map_err(|e| FerriError::io("flush trace spool", e))?;
     let trace_len = spool
       .trace
       .get_ref()
       .metadata()
-      .map_err(|e| FerriError::backend(format!("stat trace spool: {e}")))?
+      .map_err(|e| FerriError::io("stat trace spool", e))?
       .len();
     Ok(SpoolSnapshot {
       trace_file: spool.location.trace_file(),
@@ -627,8 +627,8 @@ impl TraceRecorder {
     let redactor = self.current_redactor();
     self.persist_network(network_entries, &redactor);
     let snapshot = self.snapshot_spool()?;
-    let file = std::fs::File::create(path)
-      .map_err(|e| FerriError::backend(format!("create trace zip {}: {e}", path.display())))?;
+    let file =
+      std::fs::File::create(path).map_err(|e| FerriError::io(format!("create trace zip {}", path.display()), e))?;
     write_trace_zip(&snapshot, file, network_entries, &redactor)
   }
 
@@ -694,14 +694,13 @@ fn write_trace_zip<W: std::io::Write + std::io::Seek>(
   let deflated = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
   let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
   let zip_err = |e: zip::result::ZipError| FerriError::backend(format!("write trace zip: {e}"));
-  let io_err = |e: std::io::Error| FerriError::backend(format!("write trace zip: {e}"));
+  let io_err = |e: std::io::Error| FerriError::io("write trace zip", e);
 
   // Canonical entry names inside the archive, whatever the loose files on
   // disk were called: a single-context zip is `trace.trace` +
   // `trace.network` (`tracing.ts::_exportZip`).
   writer.start_file("trace.trace", deflated).map_err(zip_err)?;
-  let trace_file =
-    std::fs::File::open(&snapshot.trace_file).map_err(|e| FerriError::backend(format!("open trace spool: {e}")))?;
+  let trace_file = std::fs::File::open(&snapshot.trace_file).map_err(|e| FerriError::io("open trace spool", e))?;
   // Copy only the frozen extent — the recorder may have appended since.
   let mut trace_file = std::io::Read::take(trace_file, snapshot.trace_len);
   std::io::copy(&mut trace_file, &mut writer).map_err(io_err)?;

@@ -1487,6 +1487,13 @@ for (const backend of BACKENDS) {
       expect(scrollY).toBeGreaterThan(0);
     });
 
+    it("waitForFunction rejects with what its predicate threw, whatever it says", async () => {
+      await page.setContent("<b>x</b>");
+      const thrower = () => { throw new Error("item not found"); };
+      await expect(page.waitForFunction(thrower)).rejects.toThrow("item not found");
+      await expect(page.locator("b").waitForFunction(thrower)).rejects.toThrow("item not found");
+    });
+
     it("mouseDown and mouseUp fire events", async () => {
       await page.setContent(`
         <div id="log"></div>

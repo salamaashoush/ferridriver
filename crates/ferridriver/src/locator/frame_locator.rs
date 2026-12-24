@@ -315,7 +315,7 @@ pub(super) fn lower_drop_files(files: Option<crate::options::InputFiles>) -> Res
       let mut out = Vec::with_capacity(paths.len());
       for p in paths {
         let bytes = std::fs::read(&p)
-          .map_err(|e| crate::error::FerriError::Backend(format!("failed to read file {}: {e}", p.display())))?;
+          .map_err(|e| crate::error::FerriError::io(format!("failed to read file {}", p.display()), e))?;
         let name = p.file_name().map_or_default(|n| n.to_string_lossy().into_owned());
         out.push(serde_json::json!({
           "name": name,
@@ -798,68 +798,6 @@ mod test_id_selector_tests {
       build_testid_selector("data-pw,data-ti", &"alpha".into()),
       r#"internal:testid=["data-pw,data-ti"="alpha"s]"#
     );
-  }
-}
-
-#[cfg(test)]
-mod retry_classify_tests {
-  use super::super::is_retryable_action_error;
-
-  #[test]
-  fn stale_and_actionability_errors_are_retryable() {
-    for msg in [
-      // Actionability signals (pre-existing behaviour).
-      "error:notvisible",
-      "error:notenabled",
-      "element is not connected",
-      "element is detached",
-      // Stale-handle / navigated-away signals (the fix): a resolved
-      // node vanished mid-action and must be re-resolved, not surfaced
-      // as a hard error.
-      "protocol error (CDP): Object id doesn't reference a Node",
-      "Could not find node with given id",
-      "No node with given id found",
-      "Node with given id does not belong to the document",
-      "Execution context was destroyed.",
-      "Cannot find context with specified id",
-      "Node was not found",
-      "error:optionsnotfound",
-      "error:optionnotenabled",
-    ] {
-      assert!(is_retryable_action_error(msg), "should be retryable: {msg}");
-    }
-  }
-
-  #[test]
-  fn genuine_failures_are_not_retryable() {
-    for msg in [
-      "strict mode violation: 3 elements",
-      "Timeout 30000ms exceeded",
-      "Target closed",
-      "boom",
-    ] {
-      assert!(!is_retryable_action_error(msg), "should NOT be retryable: {msg}");
-    }
-  }
-}
-
-#[cfg(test)]
-mod tests {
-  use super::super::retries;
-  use crate::error::FerriError;
-
-  #[test]
-  fn an_attempt_whose_input_was_sent_is_never_tried_again() {
-    assert!(retries(&FerriError::backend("No node with given id found")));
-    assert!(retries(&FerriError::backend("error:notvisible")));
-    assert!(!retries(&FerriError::InputSent {
-      action: "click".into(),
-      message: "No node with given id found".into(),
-    }));
-    assert!(!retries(&FerriError::InputSent {
-      action: "click".into(),
-      message: "transport closed".into(),
-    }));
   }
 }
 

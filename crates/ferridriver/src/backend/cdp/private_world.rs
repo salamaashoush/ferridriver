@@ -221,7 +221,9 @@ impl CdpPage {
   ) -> Result<(WorldContext, ferridriver_cdp_proto::runtime::RemoteObject)> {
     let context = self.world_context(world, frame).await?;
     match self.evaluate_in(&context, expression, by_value).await {
-      Err(error) if error.to_string().contains("Cannot find context") => {
+      Err(error)
+        if crate::backend::refusal::Refusal::of(&error) == Some(crate::backend::refusal::Refusal::NoDocument) =>
+      {
         // The document changed and the event that says so is still on its way.
         world.leave(|_, known| *known == context);
         let context = self.world_context(world, frame).await?;
@@ -250,7 +252,7 @@ impl CdpPage {
     let (context, held) = self.remote_in_world(world, frame, expression, false).await?;
     let object_id = held
       .object_id
-      .ok_or_else(|| FerriError::backend("the element is gone"))?;
+      .ok_or_else(|| FerriError::detached("the element is gone"))?;
     let session = context.session.as_deref();
     let describe = DescribeNode {
       object_id: Some(&object_id),
@@ -280,7 +282,7 @@ impl CdpPage {
     frame: Option<&str>,
     expression: &str,
   ) -> Result<AnyElement> {
-    let gone = || FerriError::backend("the element is gone");
+    let gone = || FerriError::detached("the element is gone");
     let (context, node) = self.node_in_world(world, frame, expression).await?;
     let session = context.session.as_deref();
     // Without a context the node resolves into the page's own world.

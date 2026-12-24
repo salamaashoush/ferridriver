@@ -356,7 +356,7 @@ fn spawn_ffmpeg(output_path: &Path, width: u32, height: u32, fps: u32) -> Result
       .stderr(Stdio::piped())
       .spawn()
   })
-  .map_err(|e| FerriError::backend(format!("failed to spawn ffmpeg: {e}")))
+  .map_err(|e| FerriError::io("failed to spawn ffmpeg", e))
 }
 
 /// Encode a recording the screencast never sent a frame to, which ffmpeg
@@ -416,9 +416,7 @@ impl<W: Write> FrameWriter<W> {
 }
 
 fn finish_ffmpeg(child: Child) -> Result<()> {
-  let output = child
-    .wait_with_output()
-    .map_err(|e| FerriError::backend(format!("ffmpeg wait: {e}")))?;
+  let output = child.wait_with_output().map_err(|e| FerriError::io("ffmpeg wait", e))?;
   if !output.status.success() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     return Err(FerriError::backend(format!(

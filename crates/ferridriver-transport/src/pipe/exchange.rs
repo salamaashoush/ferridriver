@@ -46,6 +46,9 @@ impl From<ConnectionError> for FerriError {
   fn from(error: ConnectionError) -> Self {
     match error {
       ConnectionError::Timeout { method, ms } => FerriError::timeout(format!("waiting for {method} reply"), ms),
+      closed @ (ConnectionError::Closed { .. } | ConnectionError::Transport(TransportError::Closed)) => {
+        FerriError::closed(closed.to_string())
+      },
       other => FerriError::backend(other.to_string()),
     }
   }

@@ -143,8 +143,8 @@ impl WsTransport {
     let port_file = profile.join("DevToolsActivePort");
     let _ = std::fs::remove_file(&port_file);
 
-    let mut child = crate::backend::process::spawn_exclusive(|| command.spawn())
-      .map_err(|e| FerriError::Backend(format!("Chrome launch: {e}")))?;
+    let mut child =
+      crate::backend::process::spawn_exclusive(|| command.spawn()).map_err(|e| FerriError::io("Chrome launch", e))?;
     let stderr_tail = crate::backend::process::drain_child_stderr(&mut child);
     let mut group = ChildGroup::recorded(child, Some(user_data_dir), owns_user_data_dir);
 

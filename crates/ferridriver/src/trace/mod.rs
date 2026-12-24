@@ -72,7 +72,7 @@ pub(super) static RECORDING_ACTIVE: std::sync::atomic::AtomicBool = std::sync::a
 pub(crate) fn install_recorder(composite: &str, recorder: Arc<TraceRecorder>) -> Result<()> {
   let mut guard = RECORDERS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
   if guard.contains_key(composite) {
-    return Err(FerriError::backend("Tracing has been already started".to_string()));
+    return Err(FerriError::invalid_state("Tracing has been already started"));
   }
   guard.insert(composite.to_string(), recorder);
   RECORDING_ACTIVE.store(true, Ordering::Release);

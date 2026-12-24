@@ -192,11 +192,11 @@ impl BrowserContext {
       {
         tokio::fs::create_dir_all(parent)
           .await
-          .map_err(|e| crate::error::FerriError::Backend(format!("storageState: mkdir {}: {e}", parent.display())))?;
+          .map_err(|e| crate::error::FerriError::io(format!("storageState: mkdir {}", parent.display()), e))?;
       }
       tokio::fs::write(&path, json)
         .await
-        .map_err(|e| crate::error::FerriError::Backend(format!("storageState: write {}: {e}", path.display())))?;
+        .map_err(|e| crate::error::FerriError::io(format!("storageState: write {}", path.display()), e))?;
     }
 
     Ok(state)

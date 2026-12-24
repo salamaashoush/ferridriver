@@ -222,10 +222,11 @@ impl FulfillOptions {
       content_type = Some("application/json".into());
     }
     if let Some(path) = self.path.filter(|path| !path.as_os_str().is_empty()) {
-      body =
-        Some(tokio::fs::read(&path).await.map_err(|error| {
-          FerriError::backend(format!("reading route fulfillment body {}: {error}", path.display()))
-        })?);
+      body = Some(
+        tokio::fs::read(&path)
+          .await
+          .map_err(|error| FerriError::io(format!("reading route fulfillment body {}", path.display()), error))?,
+      );
       if content_type.is_none() {
         content_type = Some(crate::locator::guess_mime_type(&path.to_string_lossy()).to_owned());
       }

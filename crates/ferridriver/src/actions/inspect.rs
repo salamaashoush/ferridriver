@@ -129,12 +129,11 @@ pub async fn navigate_with_health_check(page: &AnyPage, url: &str) -> Result<()>
         let _ = page.reload(crate::backend::NavLifecycle::Load, 30_000).await;
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         if is_empty().await {
-          return Err(
+          return Err(FerriError::backend(
             "Page loaded but DOM is empty. The page may need JS rendering, \
                          have anti-bot protection, or the URL may be wrong. \
-                         Try wait_for with a selector, or try a different URL."
-              .into(),
-          );
+                         Try wait_for with a selector, or try a different URL.",
+          ));
         }
       }
     }

@@ -85,8 +85,8 @@ impl Frame {
       .await?;
     match result {
       crate::js_handle::EvaluateResult::Value(v) => Ok(v),
-      crate::js_handle::EvaluateResult::Handle(..) => Err(crate::error::FerriError::Evaluation(
-        "Frame::evaluate: backend returned handle but returnByValue=true was requested".into(),
+      crate::js_handle::EvaluateResult::Handle(..) => Err(crate::error::FerriError::evaluation(
+        "Frame::evaluate: backend returned handle but returnByValue=true was requested",
       )),
     }
   }
@@ -156,8 +156,8 @@ impl Frame {
         backing,
         is_node,
       )),
-      crate::js_handle::EvaluateResult::Value(_) => Err(crate::error::FerriError::Evaluation(
-        "Frame::evaluate_handle: backend returned value but returnByValue=false was requested".into(),
+      crate::js_handle::EvaluateResult::Value(_) => Err(crate::error::FerriError::evaluation(
+        "Frame::evaluate_handle: backend returned value but returnByValue=false was requested",
       )),
     }
   }
@@ -295,8 +295,20 @@ impl Frame {
       }
     };
     match settled {
-      Some(Err(e)) if left_its_document(&e) => Ok(None),
+      Some(Err(e)) if self.lost_its_document(&e) => Ok(None),
       settled => settled.transpose(),
+    }
+  }
+
+  /// Whether an evaluation ended because its document did. What the
+  /// function threw is its own error, whatever it says.
+  fn lost_its_document(&self, error: &crate::error::FerriError) -> bool {
+    use crate::backend::refusal::Refusal;
+    match error {
+      // The page may have moved to another process, and not be closed.
+      crate::error::FerriError::Closed(_) => !self.page.is_closed(),
+      crate::error::FerriError::Detached(_) => self.is_main_frame() || !self.is_detached(),
+      error => Refusal::of(error).is_some_and(Refusal::is_gone),
     }
   }
 
@@ -563,15 +575,6 @@ fn is_poll_again(answer: &crate::js_handle::JSHandle) -> bool {
 pub(super) fn next_wait_id() -> u64 {
   static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
   NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Whether an evaluation ended because its document did.
-fn left_its_document(error: &crate::error::FerriError) -> bool {
-  let message = error.to_string();
-  crate::locator::is_retryable_action_error(&message)
-    || message.contains("navigated or closed")
-    || message.contains("connection closed before reply")
-    || message.contains("Missing injected script")
 }
 
 /// A `pollFunction` running in a frame. It is told to stop when the wait it

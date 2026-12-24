@@ -259,7 +259,7 @@ impl WebDriverPage {
 
   /// # Errors
   ///
-  /// Returns `FerriError::InvalidSelector` when the selector matches no element, and an error when
+  /// Returns `FerriError::ElementNotFound` when the selector matches no element, and an error when
   /// the selector cannot be compiled or injecting the selector engine or the `WebDriver`
   /// `POST /session/{id}/execute/sync` command fails.
   pub async fn find_element(&self, selector: &str) -> Result<WebDriverElement> {
@@ -267,7 +267,7 @@ impl WebDriverPage {
     let expression = crate::selectors::build_selone_js(selector, "window.__fd", false)?;
     let value = self.execute_script(&format!("return ({expression});"), vec![]).await?;
     if value.is_null() {
-      return Err(FerriError::invalid_selector(selector, "not found"));
+      return Err(FerriError::element_not_found(selector));
     }
     self.element_from_value(&value)
   }

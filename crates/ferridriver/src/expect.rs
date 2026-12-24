@@ -178,7 +178,7 @@ async fn judge(
     return Err(FerriError::strict(effective, count));
   }
   if let Some(message) = envelope.error {
-    return Err(FerriError::Evaluation(message));
+    return Err(FerriError::evaluation(message));
   }
   let mut outcome = if envelope.missing == Some(true) {
     expect_nothing_matched(params)

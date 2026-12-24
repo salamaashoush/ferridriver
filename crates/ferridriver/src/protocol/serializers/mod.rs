@@ -654,6 +654,19 @@ impl SerializedValue {
     }
   }
 
+  /// Whether JavaScript takes the value for true in a condition.
+  #[must_use]
+  pub fn is_truthy(&self) -> bool {
+    match self {
+      Self::Bool(b) => *b,
+      Self::Number(n) => *n != 0.0 && !n.is_nan(),
+      Self::Str(s) => !s.is_empty(),
+      Self::BigInt(digits) => digits != "0",
+      Self::Special(special) => matches!(special, SpecialValue::Infinity | SpecialValue::NegInfinity),
+      _ => true,
+    }
+  }
+
   /// Boolean projection for call sites that expect a `Bool` result. Non-bool
   /// values return `None` — callers typically `.unwrap_or(false)`.
   #[must_use]

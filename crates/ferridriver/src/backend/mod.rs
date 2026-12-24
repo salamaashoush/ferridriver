@@ -27,6 +27,7 @@ pub(crate) mod pipe_child;
 #[cfg(any(feature = "firefox", feature = "webkit"))]
 pub(crate) mod piped_owner;
 mod popups;
+pub(crate) mod refusal;
 pub(crate) mod remote_value;
 mod scroll;
 pub(crate) mod shared_page;

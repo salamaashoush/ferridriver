@@ -90,7 +90,7 @@ impl JugglerPage {
     frame: Option<&str>,
     expression: &str,
   ) -> Result<AnyElement> {
-    let gone = || FerriError::backend("the element is gone");
+    let gone = || FerriError::detached("the element is gone");
     let context = self.documents.context(frame, &world.name, CONTEXT_WAIT).await?;
     let held = self.evaluate_in(&context, expression, false).await?;
     let held = remote(&context, &held).ok_or_else(gone)?;

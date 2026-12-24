@@ -97,7 +97,7 @@ impl Page {
       }
       tokio::fs::write(path, &bytes)
         .await
-        .map_err(|e| crate::error::FerriError::Backend(format!("screenshot write {}: {e}", path.display())))?;
+        .map_err(|e| crate::error::FerriError::io(format!("screenshot write {}", path.display()), e))?;
     }
     Ok(bytes)
   }

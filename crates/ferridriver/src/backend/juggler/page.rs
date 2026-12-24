@@ -13,7 +13,8 @@ use super::protocol::runtime::{
   RemoteObject, UnserializableValue,
 };
 use super::protocol::{Command, heap, page};
-use crate::backend::common::{ENGINE_ATTEMPTS, ENGINE_MISSING, UTILITY_EVAL_WRAPPER};
+use crate::backend::common::{ENGINE_ATTEMPTS, UTILITY_EVAL_WRAPPER};
+use crate::backend::refusal::{Refusal, engine_missing};
 use crate::backend::{FrameInfo, NavLifecycle, SharedPageState};
 use crate::error::{FerriError, Result};
 use crate::frame_cache::FrameCache;
@@ -23,10 +24,6 @@ use crate::protocol::{HandleId, SerializationContext, SerializedValue, SpecialVa
 
 /// How long a frame may be between two documents.
 pub(super) const CONTEXT_WAIT: Duration = Duration::from_secs(30);
-
-/// What the browser answers a call into a document that is gone, before
-/// it ran or while it did.
-const GONE: [&str; 2] = ["Failed to find execution context", "Execution context was destroyed"];
 
 /// Cheaply cloneable: every clone is the same page.
 #[derive(Clone)]
@@ -212,7 +209,7 @@ impl JugglerPage {
     self
       .documents
       .frame_of(&element.context)
-      .ok_or_else(|| FerriError::backend("Element is not attached to the DOM"))
+      .ok_or_else(|| FerriError::detached("Element is not attached to the DOM"))
   }
 
   /// # Errors
@@ -395,7 +392,7 @@ impl JugglerPage {
         None => self.world(frame, true).await?,
       };
       match self.call(&context, UTILITY_EVAL_WRAPPER, &arguments, by_value).await {
-        Err(error) if attempt < ENGINE_ATTEMPTS && error.to_string().contains(ENGINE_MISSING) => {
+        Err(error) if attempt < ENGINE_ATTEMPTS && engine_missing(&error) => {
           self.documents.forget_engines();
           attempt += 1;
         },
@@ -481,7 +478,7 @@ impl JugglerPage {
     adopted
       .remote_object
       .and_then(|element| remote(&context, &element))
-      .ok_or_else(|| FerriError::backend("Frame has been detached."))
+      .ok_or_else(|| FerriError::detached("Frame has been detached."))
   }
 
   // ── Content ──
@@ -626,13 +623,12 @@ async fn within<T>(timeout_ms: u64, what: String, work: impl Future<Output = Res
 }
 
 fn document_gone(error: &FerriError) -> bool {
-  let error = error.to_string();
-  GONE.iter().any(|gone| error.contains(gone))
+  Refusal::of(error).is_some_and(Refusal::is_gone)
 }
 
 /// The browser found no such context, so nothing of the call has run.
 fn never_ran(error: &FerriError) -> bool {
-  error.to_string().contains(GONE[0])
+  Refusal::of(error) == Some(Refusal::NoDocument)
 }
 
 pub(super) fn by_value_argument(value: impl Into<Value>) -> CallFunctionArgument {

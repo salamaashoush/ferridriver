@@ -144,7 +144,8 @@ impl HeadedRecorder {
         &*crate::emitter_for(self.options.language, self.options.scaffold),
         &actions,
       );
-      std::fs::write(path, source).map_err(|e| format!("cannot write output file {path}: {e}"))?;
+      std::fs::write(path, source)
+        .map_err(|e| ferridriver::error::FerriError::io(format!("cannot write output file {path}"), e))?;
     }
     let _ = browser.close().await;
     Ok(())

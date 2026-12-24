@@ -689,7 +689,9 @@ pub fn detect_ladybird() -> Result<String> {
     .map(|dir| crate::install::ladybird_executable_in(&dir))
     .find(|path| path.is_file())
     .map(|path| path.to_string_lossy().into_owned())
-    .ok_or_else(|| FerriError::backend("Ladybird not found. Run `ferridriver install ladybird` or set LADYBIRD_PATH"))
+    .ok_or_else(|| {
+      FerriError::not_installed("Ladybird not found. Run `ferridriver install ladybird` or set LADYBIRD_PATH")
+    })
 }
 
 /// The Lightpanda executable: `LIGHTPANDA_PATH`, then ferridriver's own
@@ -715,7 +717,7 @@ pub fn detect_lightpanda() -> Result<String> {
     .find(|path| path.is_file())
     .map(|path| path.to_string_lossy().into_owned())
     .ok_or_else(|| {
-      FerriError::backend("Lightpanda not found. Run `ferridriver install lightpanda` or set LIGHTPANDA_PATH")
+      FerriError::not_installed("Lightpanda not found. Run `ferridriver install lightpanda` or set LIGHTPANDA_PATH")
     })
 }
 
@@ -839,7 +841,7 @@ pub fn detect_firefox() -> Result<String> {
     }
   }
 
-  Err(FerriError::backend(
+  Err(FerriError::not_installed(
     "Firefox not found. Install with `ferridriver install moz-firefox` or set FIREFOX_PATH.",
   ))
 }

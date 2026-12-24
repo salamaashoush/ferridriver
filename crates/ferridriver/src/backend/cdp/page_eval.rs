@@ -170,7 +170,10 @@ impl CdpPage {
       };
       match self.value_in(Some(context_id), expression).await {
         Ok(value) => return Ok(value),
-        Err(err) if attempt == 0 && err.to_string().contains("Cannot find context") => {
+        Err(err)
+          if attempt == 0
+            && crate::backend::refusal::Refusal::of(&err) == Some(crate::backend::refusal::Refusal::NoDocument) =>
+        {
           self
             .utility_contexts
             .write()
@@ -235,7 +238,7 @@ impl CdpPage {
         continue;
       }
       if tokio::time::Instant::now() >= deadline {
-        return Err(FerriError::Backend(format!(
+        return Err(FerriError::detached(format!(
           "No execution context found for frame '{frame_id}'. Frame may not be loaded yet."
         )));
       }
@@ -351,7 +354,7 @@ impl CdpPage {
       return Box::pin(renderer.webmcp_invoke(frame_id, name, input)).await;
     }
     if let Err(error) = self.send_typed(&web_mcp::Enable {}).await {
-      if error.to_string().contains("wasn't found") {
+      if crate::backend::refusal::Refusal::of(&error) == Some(crate::backend::refusal::Refusal::Unknown) {
         return Ok(None);
       }
       return Err(error);
@@ -530,7 +533,9 @@ impl CdpPage {
     exception: Option<&ferridriver_cdp_proto::runtime::ExceptionDetails>,
     return_by_value: bool,
   ) -> Result<crate::js_handle::EvaluateResult> {
-    remote::thrown_in_page(exception)?;
+    if let Some(exception) = exception {
+      return Err(FerriError::evaluation_in_chromium(remote::exception_message(exception)));
+    }
     remote::evaluated(result, return_by_value, self.session_id.as_ref())
   }
 
@@ -726,7 +731,7 @@ impl CdpPage {
     let node_id = self.send_typed(&query).await?.node_id;
 
     if node_id == 0 {
-      return Err(FerriError::invalid_selector(selector, "not found"));
+      return Err(FerriError::element_not_found(selector));
     }
 
     Ok(AnyElement::Cdp(CdpElement {

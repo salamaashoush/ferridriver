@@ -18,7 +18,7 @@ pub use inspect::{
   SelectResult, console_error_count, extract_markdown, find_elements, format_find_results, format_search_results,
   get_dropdown_options, navigate_with_health_check, scroll_info, search_page, select_option,
 };
-pub(crate) use pointer::{DragStep, drag_step, hold_modifiers, restore_modifiers};
+pub(crate) use pointer::{DragStep, drag_step, hold_modifiers, intercepted, restore_modifiers};
 pub use pointer::{InstallOutcome, click_with_opts, hover_with_opts, resolve_click_point, tap_with_opts};
 
 /// What a locator's retry loop tells the pointer action it runs.
@@ -488,8 +488,8 @@ pub async fn fill(element: &AnyElement, page: &AnyPage, value: &str, force: bool
     Some("needsinput") => page.insert_text(value).await,
     // `error:notvisible`, `error:notenabled`, `error:noteditable` or
     // `error:notconnected`: `retry_resolve!` polls on `error:not*`.
-    Some(state) => Err(FerriError::backend(state)),
-    None => Err(FerriError::backend("error:notconnected")),
+    Some(state) => Err(FerriError::not_actionable(state)),
+    None => Err(FerriError::not_actionable("error:notconnected")),
   }
 }
 
@@ -532,7 +532,7 @@ pub async fn select_options(
     .unwrap_or_default();
   let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}));
   if let Some(err) = parsed.get("error").and_then(|v| v.as_str()) {
-    return Err(FerriError::Backend(err.to_string()));
+    return Err(FerriError::not_actionable(err));
   }
   Ok(
     parsed

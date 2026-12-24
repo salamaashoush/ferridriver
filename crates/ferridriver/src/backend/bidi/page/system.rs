@@ -5,6 +5,7 @@
 //! (`MOZ_REMOTE_ALLOW_SYSTEM_ACCESS`). One it only connected to does not, and each of these then
 //! fails as unsupported.
 
+use crate::backend::refusal::bidi_code;
 use ferridriver_bidi_proto::browsing_context::{GetTree, Navigate, ReadinessState};
 use ferridriver_bidi_proto::input::SourceActions;
 use ferridriver_bidi_proto::script::{CallFunction, Target};
@@ -46,7 +47,7 @@ fn modifier_flags(cdp: u32) -> u32 {
 
 /// `BiDi` refuses a pointer outside the viewport, where a drag may well take it.
 fn is_out_of_bounds(error: &FerriError) -> bool {
-  error.to_string().contains("move target out of bounds")
+  bidi_code(&error.to_string()) == Some("move target out of bounds")
 }
 
 impl BidiPage {
@@ -78,14 +79,14 @@ impl BidiPage {
         .await
     };
     let answer = match call().await {
-      Err(error) if error.to_string().contains("no such frame") => {
+      Err(error) if bidi_code(&error.to_string()) == Some("no such frame") => {
         self.session.forget_browser_window().await;
         call().await
       },
       answer => answer,
     };
     let answer = answer.map_err(|error| match error {
-      FerriError::Evaluation(thrown) => FerriError::backend(format!("Firefox: {thrown}")),
+      FerriError::Evaluation(thrown) => FerriError::backend(format!("Firefox: {}", &*thrown)),
       other => other,
     })?;
     serde_json::from_str(answer.as_str().unwrap_or("null"))
