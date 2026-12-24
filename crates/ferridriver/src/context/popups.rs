@@ -81,28 +81,22 @@ fn register_service_worker(
     service_worker_scope(worker.url()),
     events.clone(),
   );
-  worker.events().on(
-    "console",
-    Arc::new(move |event| {
-      let crate::worker::WorkerEvent::Console(message) = event else {
-        return;
+  worker.events().on(crate::event::Console, move |message| {
+    for page in pages.open(&composite) {
+      let url = {
+        let frames = page
+          .frame_cache()
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let main = frames.record(&frames.main_frame_id());
+        main.map_or_default(|frame| frame.info.url.clone())
       };
-      for page in pages.open(&composite) {
-        let url = {
-          let frames = page
-            .frame_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-          let main = frames.record(&frames.main_frame_id());
-          main.map_or_default(|frame| frame.info.url.clone())
-        };
-        if scope.as_deref().is_some_and(|scope| url.starts_with(scope)) {
-          page.events().emit(crate::events::PageEvent::Console(message.clone()));
-        }
+      if scope.as_deref().is_some_and(|scope| url.starts_with(scope)) {
+        page.events().emit(crate::events::PageEvent::Console(message.clone()));
       }
-      context.emit(crate::events::ContextEvent::Console(message));
-    }),
-  );
+    }
+    context.emit(crate::events::ContextEvent::Console(message));
+  });
   events.emit(crate::events::ContextEvent::ServiceWorker(worker));
 }
 

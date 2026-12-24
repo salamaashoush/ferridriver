@@ -8,9 +8,9 @@
 //! points.
 //!
 //! ```ignore
-//! use ferridriver::{chromium, options::LaunchOptions};
+//! use ferridriver::chromium;
 //!
-//! let browser = chromium().launch(LaunchOptions::default()).await?;
+//! let browser = chromium().launch().await?;
 //! let page = browser.new_page_with_url("https://example.com").await?;
 //! ```
 
@@ -837,7 +837,7 @@ impl Browser {
 
     let restore = options.clone();
     self.seed_context_options(&context, options);
-    let page = Box::pin(context.new_page()).await;
+    let page = context.new_page().await;
     let _ = keeper.close_impl(None).await;
     cleared?;
     let page = page?;
@@ -876,39 +876,63 @@ impl Browser {
     &self.events
   }
 
-  /// Register a browser-level event listener (`'context'`). Playwright:
-  /// `browser.on(event, listener)`. Returns a [`crate::events::ListenerId`].
-  pub fn on(&self, event_name: &str, callback: crate::events::BrowserEventCallback) -> crate::events::ListenerId {
-    self.events.on(event_name, callback)
+  /// Call `listener` with what each `event` of the browser brings. Returns
+  /// an id for [`Self::off`].
+  ///
+  /// ```ignore
+  /// browser.on(event::Disconnected, |_| println!("the browser went away"));
+  /// ```
+  pub fn on<K: crate::event::EventKey<crate::events::BrowserEvent>>(
+    &self,
+    event: K,
+    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+  ) -> crate::events::ListenerId {
+    self.events.on(event, listener)
   }
 
-  /// Single-shot variant of [`Self::on`].
-  pub fn once(&self, event_name: &str, callback: crate::events::BrowserEventCallback) -> crate::events::ListenerId {
-    self.events.once(event_name, callback)
+  /// [`Self::on`] with an async `listener`, each call a task of its own.
+  pub fn on_async<
+    K: crate::event::EventKey<crate::events::BrowserEvent>,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+  >(
+    &self,
+    event: K,
+    listener: impl Fn(K::Payload) -> Fut + Send + Sync + 'static,
+  ) -> crate::events::ListenerId {
+    self.events.on_async(event, listener)
   }
 
-  /// Remove a browser-level listener by id.
+  /// [`Self::on`], for the next `event` alone.
+  pub fn once<K: crate::event::EventKey<crate::events::BrowserEvent>>(
+    &self,
+    event: K,
+    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+  ) -> crate::events::ListenerId {
+    self.events.once(event, listener)
+  }
+
+  /// Remove a listener.
   pub fn off(&self, id: crate::events::ListenerId) {
     self.events.off(id);
   }
 
-  /// Node's `prependListener`: run before every listener already
-  /// attached to `event_name`.
-  pub fn prepend_listener(
+  /// Node's `prependListener`: [`Self::on`], ahead of every listener already
+  /// attached to the same event.
+  pub fn prepend_listener<K: crate::event::EventKey<crate::events::BrowserEvent>>(
     &self,
-    event_name: &str,
-    callback: crate::events::BrowserEventCallback,
+    event: K,
+    listener: impl Fn(K::Payload) + Send + Sync + 'static,
   ) -> crate::events::ListenerId {
-    self.events.prepend(event_name, callback)
+    self.events.prepend(event, listener)
   }
 
   /// Node's `prependOnceListener`.
-  pub fn prepend_once_listener(
+  pub fn prepend_once_listener<K: crate::event::EventKey<crate::events::BrowserEvent>>(
     &self,
-    event_name: &str,
-    callback: crate::events::BrowserEventCallback,
+    event: K,
+    listener: impl Fn(K::Payload) + Send + Sync + 'static,
   ) -> crate::events::ListenerId {
-    self.events.prepend_once(event_name, callback)
+    self.events.prepend_once(event, listener)
   }
 
   /// Remove every browser-level listener.
@@ -950,20 +974,14 @@ impl Browser {
     self.events.max_listeners()
   }
 
-  /// Wait for the next browser-level event matching `event_name`.
-  /// Playwright: `browser.waitForEvent(event, options?)`.
-  /// Listens from the call, so an event the caller triggers before
+  /// Wait for the next `event` of the browser, for 30 seconds unless told
+  /// otherwise. Listens from this call, so what the caller triggers before
   /// awaiting is not missed.
-  ///
-  /// # Errors
-  ///
-  /// Returns an error if the timeout elapses or the browser closes.
-  pub fn wait_for_event(
+  pub fn wait_for_event<K: crate::event::EventKey<crate::events::BrowserEvent>>(
     &self,
-    event_name: &str,
-    timeout_ms: u64,
-  ) -> impl std::future::Future<Output = Result<crate::events::BrowserEvent>> + Send + use<> {
-    self.events.wait_for_event(event_name, timeout_ms)
+    event: K,
+  ) -> crate::events::EventWait<crate::events::BrowserEvent, K::Payload> {
+    self.events.wait_for_event(event, 30_000)
   }
 
   /// Get the default browser context.
@@ -1021,8 +1039,10 @@ impl Browser {
   /// # Errors
   ///
   /// Returns an error if page creation fails.
-  pub async fn new_page(&self) -> Result<Arc<Page>> {
-    Box::pin(self.default_context().new_page()).await
+  #[track_caller]
+  pub fn new_page(&self) -> crate::action::Action<'static, crate::options::NewPageOptions, Arc<Page>> {
+    let context = self.default_context();
+    crate::action::Action::new(move |options| Box::pin(async move { context.new_page().options(options).await }))
   }
 
   /// Playwright's `browser.newPage(options)`: a page in a context of its
@@ -1036,7 +1056,7 @@ impl Browser {
   /// Returns an error if the context or its page cannot be created.
   pub async fn new_page_in_own_context(&self, options: crate::options::BrowserContextOptions) -> Result<Arc<Page>> {
     let context = self.new_context().options(options).await?;
-    let page = match Box::pin(context.new_page()).await {
+    let page = match context.new_page().await {
       Ok(page) => page,
       Err(error) => {
         if let Err(cleanup) = context.close().await {
@@ -1058,7 +1078,7 @@ impl Browser {
   ///
   /// Returns an error if page creation or navigation fails.
   pub async fn new_page_with_url(&self, url: &str) -> Result<Arc<Page>> {
-    let page = Box::pin(self.new_page()).await?;
+    let page = self.new_page().await?;
     if let Err(error) = page.goto_impl(url, None).await {
       if let Err(cleanup) = page.close().await {
         return Err(crate::error::FerriError::backend(format!(
@@ -1081,7 +1101,7 @@ impl Browser {
     let ctx = self.default_context();
     let mut pages = ctx.discover_pages().await.unwrap_or_default();
     if pages.is_empty() {
-      Box::pin(ctx.new_page()).await
+      ctx.new_page().await
     } else {
       Ok(pages.swap_remove(0))
     }

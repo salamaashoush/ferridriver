@@ -25,11 +25,10 @@ server, CLI binary, or Node binding, depend on `ferridriver-test`,
 
 ```rust
 use ferridriver::browser_type::chromium;
-use ferridriver::options::LaunchOptions;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let browser = chromium().launch(LaunchOptions::default()).await?;
+    let browser = chromium().launch().await?;
     let page = browser.page().await?;
 
     page.goto("https://example.com").await?;

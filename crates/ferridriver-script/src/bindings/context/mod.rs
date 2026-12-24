@@ -333,11 +333,13 @@ crate::bindings::macros::qjs_impl! {
       Some(bag) => bag.get::<_, Option<String>>("origin")?,
       None => None,
     };
+    let options = ferridriver::options::GrantPermissionsOptions { origin };
     call_site
       .scope(async move {
         self
           .inner
-          .grant_permissions(&permissions, origin.as_deref())
+          .grant_permissions(permissions)
+          .options(options)
           .await
           .into_js_with(&ctx)
       })
@@ -526,7 +528,7 @@ crate::bindings::macros::qjs_impl! {
     call_site
       .scope(async move {
         let map: FxHashMap<String, String> = serde_from_js(&ctx, headers)?;
-        self.inner.set_extra_http_headers(&map).await.into_js_with(&ctx)
+        self.inner.set_extra_http_headers(map).await.into_js_with(&ctx)
       })
       .await
   }
@@ -582,7 +584,7 @@ crate::bindings::macros::qjs_impl! {
     let inner = Arc::clone(&self.inner);
     Ok(rquickjs::promise::Promised::from(call_site.scope(async move {
       inner
-        .route(prepared.matcher, prepared.handler, prepared.times)
+        .add_route(prepared.matcher, prepared.handler, prepared.times)
         .await
         .into_js_with(&ctx)?;
       Ok(())
@@ -731,12 +733,12 @@ crate::bindings::macros::qjs_impl! {
           crate::bindings::page::routing::UnroutePlan::Noop => Ok(()),
           crate::bindings::page::routing::UnroutePlan::Predicates { matchers, handler_id } => {
             for m in matchers {
-              self.inner.unroute(&m, handler_id).await.into_js_with(&ctx)?;
+              self.inner.remove_route(&m, handler_id).await.into_js_with(&ctx)?;
             }
             Ok(())
           },
           crate::bindings::page::routing::UnroutePlan::Single { matcher, handler_id } => {
-            self.inner.unroute(&matcher, handler_id).await.into_js_with(&ctx)
+            self.inner.remove_route(&matcher, handler_id).await.into_js_with(&ctx)
           },
         }
       })
@@ -927,7 +929,7 @@ crate::bindings::macros::qjs_impl! {
     };
     call_site
       .scope(async move {
-        let page = self.inner.new_page_with_options(opts).await.into_js_with(&ctx)?;
+        let page = self.inner.new_page().options(opts).await.into_js_with(&ctx)?;
         let instance = crate::bindings::identity::page_object(&ctx, page)?;
         rquickjs::IntoJs::into_js(instance, &ctx)
       })

@@ -11,7 +11,8 @@ pub(crate) async fn run(root: &Path, name: &str, expression: Option<&str>) -> Re
   let server = ComponentServer::start(root).await?;
   let result = async {
     let browser = ferridriver::chromium()
-      .launch(LaunchOptions {
+      .launch()
+      .options(LaunchOptions {
         headless: Some(true),
         ..Default::default()
       })

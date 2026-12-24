@@ -16,14 +16,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tokio::sync::{broadcast, mpsc};
 
+use crate::event::EventKey;
+
 #[cfg(test)]
 mod tests;
 mod types;
+mod wait;
 
+pub use wait::EventWait;
+
+pub(crate) use types::exposed;
 pub use types::{
-  BindingReturn, BindingSource, BrowserEvent, BrowserEventCallback, BrowserEventEmitter, ContextEvent,
-  ContextEventCallback, ContextEventEmitter, EventCallback, ExposedBinding, ExposedFn, ExposedFnFuture, ListenerId,
-  PageEvent, event_name_matches,
+  BindingReturn, BindingSource, BrowserEvent, BrowserEventEmitter, ContextEvent, ContextEventEmitter, ExposedBinding,
+  ExposedFn, ExposedFnFuture, ListenerId, PageEvent, event_name_matches,
 };
 
 /// Receive the next value from a broadcast receiver, surviving
@@ -503,57 +508,64 @@ impl<E: EmitterEvent> Emitter<E> {
     async move { sub.drain_until(predicate, timeout_ms).await }
   }
 
-  /// Wait for the next event of a specific type, with timeout.
-  /// Subscribes synchronously, like [`Self::wait_for`].
-  ///
-  /// # Errors
-  ///
-  /// Returns an error if the timeout elapses or the emitter is dropped.
-  pub fn wait_for_event(
-    &self,
-    event_name: &str,
-    timeout_ms: u64,
-  ) -> impl Future<Output = crate::error::Result<E>> + Send + use<E> {
+  /// Wait for the next `event`, for `timeout_ms` unless told otherwise, 0
+  /// being forever. Listens from this call, like [`Self::wait_for`].
+  pub fn wait_for_event<K: EventKey<E>>(&self, event: K, timeout_ms: u64) -> EventWait<E, K::Payload> {
     let id = NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed);
-    lock_or_recover(&self.inner().shared.waiters).push((id, event_name.to_string()));
+    let name = event.into_name();
+    lock_or_recover(&self.inner().shared.waiters).push((id, name.clone()));
     let guard = WaiterGuard {
       shared: Arc::downgrade(&self.inner().shared),
       id,
     };
-    let name = event_name.to_string();
-    let wait = self.wait_for(move |e| E::matches_name(&name, e), timeout_ms);
-    async move {
-      let _registered = guard;
-      wait.await
-    }
+    EventWait::new(guard, self.subscribe(), name, K::payload, timeout_ms)
   }
 
-  /// Subscribe to events matching a name. The callback runs on the
-  /// dispatcher task for each matching event, in registration order
-  /// relative to other listeners. Returns a [`ListenerId`] for later
-  /// removal with [`Self::off`].
-  pub fn on(&self, event_name: &str, callback: Arc<dyn Fn(E) + Send + Sync>) -> ListenerId {
-    self.register(event_name, callback, false)
+  /// Call `listener` with what each `event` brings. It runs on the
+  /// dispatcher task, in registration order relative to other listeners,
+  /// and must not block. [`Self::off`] takes the returned id.
+  pub fn on<K: EventKey<E>>(&self, event: K, listener: impl Fn(K::Payload) + Send + Sync + 'static) -> ListenerId {
+    self.register_at(&event.into_name(), Self::callback::<K>(listener), false, false)
   }
 
-  /// Subscribe to a single event, then auto-remove the listener.
-  pub fn once(&self, event_name: &str, callback: Arc<dyn Fn(E) + Send + Sync>) -> ListenerId {
-    self.register(event_name, callback, true)
+  /// [`Self::on`], for the next `event` alone.
+  pub fn once<K: EventKey<E>>(&self, event: K, listener: impl Fn(K::Payload) + Send + Sync + 'static) -> ListenerId {
+    self.register_at(&event.into_name(), Self::callback::<K>(listener), true, false)
   }
 
-  /// Node's `prependListener`: register at the FRONT, so this callback
-  /// runs before every listener already attached to the same event.
-  pub fn prepend(&self, event_name: &str, callback: Arc<dyn Fn(E) + Send + Sync>) -> ListenerId {
-    self.register_at(event_name, callback, false, true)
+  /// [`Self::on`] with an async `listener`, each call a task of its own.
+  pub fn on_async<K: EventKey<E>, Fut: Future<Output = ()> + Send + 'static>(
+    &self,
+    event: K,
+    listener: impl Fn(K::Payload) -> Fut + Send + Sync + 'static,
+  ) -> ListenerId {
+    self.on(event, move |payload| {
+      tokio::spawn(listener(payload));
+    })
+  }
+
+  /// Node's `prependListener`: [`Self::on`], ahead of every listener
+  /// already attached to the same event.
+  pub fn prepend<K: EventKey<E>>(&self, event: K, listener: impl Fn(K::Payload) + Send + Sync + 'static) -> ListenerId {
+    self.register_at(&event.into_name(), Self::callback::<K>(listener), false, true)
   }
 
   /// Node's `prependOnceListener`.
-  pub fn prepend_once(&self, event_name: &str, callback: Arc<dyn Fn(E) + Send + Sync>) -> ListenerId {
-    self.register_at(event_name, callback, true, true)
+  pub fn prepend_once<K: EventKey<E>>(
+    &self,
+    event: K,
+    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+  ) -> ListenerId {
+    self.register_at(&event.into_name(), Self::callback::<K>(listener), true, true)
   }
 
-  fn register(&self, event_name: &str, callback: Arc<dyn Fn(E) + Send + Sync>, once: bool) -> ListenerId {
-    self.register_at(event_name, callback, once, false)
+  fn callback<K: EventKey<E>>(listener: impl Fn(K::Payload) + Send + Sync + 'static) -> Arc<dyn Fn(E) + Send + Sync> {
+    let payload: fn(E) -> Option<K::Payload> = K::payload;
+    Arc::new(move |event| {
+      if let Some(payload) = payload(event) {
+        listener(payload);
+      }
+    })
   }
 
   fn register_at(
@@ -570,7 +582,7 @@ impl<E: EmitterEvent> Emitter<E> {
     let slot = ListenerSlot {
       id,
       registered,
-      name: event_name.to_string(),
+      name: event_name.to_owned(),
       once,
       callback,
     };

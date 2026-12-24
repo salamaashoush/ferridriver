@@ -65,13 +65,12 @@ impl Worker {
       .weak::<true>()
       .max_queue_size::<0>()
       .build()?;
-    let callback: std::sync::Arc<dyn Fn(ferridriver::worker::WorkerEvent) + Send + Sync> =
-      std::sync::Arc::new(move |event| {
-        tsfn.call(
-          WorkerEventArg(event),
-          napi::threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
-        );
-      });
+    let callback = move |event: ferridriver::worker::WorkerEvent| {
+      tsfn.call(
+        WorkerEventArg(event),
+        napi::threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
+      );
+    };
     let id = match (once, front) {
       (true, _) => self.inner.events().once(event, callback),
       (false, true) => self.inner.events().prepend(event, callback),

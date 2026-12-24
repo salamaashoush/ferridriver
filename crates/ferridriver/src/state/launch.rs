@@ -898,7 +898,7 @@ async fn restore_session_state(
   let ctx_ref = crate::context::ContextRef::new_async(Arc::clone(state), composite.to_owned()).await;
   // Open a tab FIRST so the browser stays at >= 1 tab while
   // `restore_storage_state` opens and closes its throwaway storage page.
-  let page = Box::pin(ctx_ref.new_page()).await?;
+  let page = ctx_ref.new_page().await?;
 
   let mut storage_restored = false;
   if has_storage && let Some(ref val) = snapshot.storage {

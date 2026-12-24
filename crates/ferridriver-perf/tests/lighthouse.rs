@@ -230,7 +230,8 @@ where
     .map_err(|e| format!("tokio runtime: {e}"))?
     .block_on(async move {
       let browser = ferridriver::browser_type::chromium()
-        .launch(ferridriver::options::LaunchOptions {
+        .launch()
+        .options(ferridriver::options::LaunchOptions {
           headless: Some(true),
           ..Default::default()
         })

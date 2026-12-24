@@ -1,14 +1,13 @@
 //! Measure futex calls per operation.
 
 use ferridriver::chromium;
-use ferridriver::options::LaunchOptions;
 use std::io::Write as _;
 use std::time::Instant;
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> anyhow::Result<()> {
   ferridriver_test::logging::init(1);
-  let browser = chromium().launch(LaunchOptions::default()).await?;
+  let browser = chromium().launch().await?;
   eprintln!("=== BROWSER LAUNCHED, starting test cycles ===");
 
   // Marker so strace -e write can see it

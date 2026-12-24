@@ -21,17 +21,11 @@ use ferridriver_test::prelude::*;
 #[ferritest]
 async fn opts_in_to_beta(context: &BrowserContext, page: &Page) -> ferridriver_test::Result<()> {
     context
-        .add_cookies(vec![CookieData {
-            name: "feature_beta".into(),
-            value: "1".into(),
-            domain: ".example.com".into(),
-            path: "/".into(),
-            expires: None,
-            http_only: false,
-            secure: true,
-            same_site: Some(SameSite::Lax),
-            url: None,
-        }])
+        .add_cookies([CookieData::new("feature_beta", "1")
+            .domain(".example.com")
+            .path("/")
+            .secure(true)
+            .same_site(SameSite::Lax)])
         .await?;
 
     page.goto("https://app.example.com/").await?;

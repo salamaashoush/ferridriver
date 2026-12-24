@@ -37,7 +37,8 @@ pub(crate) async fn run(context: &RunContext, request: Request) -> Result<Value>
   let browser = if request.browser {
     Some(
       ferridriver::chromium()
-        .launch(LaunchOptions {
+        .launch()
+        .options(LaunchOptions {
           headless: Some(true),
           ..Default::default()
         })

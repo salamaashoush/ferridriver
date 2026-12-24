@@ -127,6 +127,69 @@ pub struct CookieData {
   #[serde(default, rename = "partitionKey", skip_serializing_if = "Option::is_none")]
   pub partition_key: Option<String>,
 }
+impl CookieData {
+  /// A cookie for the session, which needs a [`Self::url`] or a
+  /// [`Self::domain`] to be set.
+  pub fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
+    Self {
+      name: name.into(),
+      value: value.into(),
+      domain: String::new(),
+      path: String::new(),
+      secure: false,
+      http_only: false,
+      expires: None,
+      same_site: None,
+      url: None,
+      partition_key: None,
+    }
+  }
+
+  /// The URL to take the domain and path from.
+  #[must_use]
+  pub fn url(mut self, url: impl Into<String>) -> Self {
+    self.url = Some(url.into());
+    self
+  }
+
+  #[must_use]
+  pub fn domain(mut self, domain: impl Into<String>) -> Self {
+    self.domain = domain.into();
+    self
+  }
+
+  #[must_use]
+  pub fn path(mut self, path: impl Into<String>) -> Self {
+    self.path = path.into();
+    self
+  }
+
+  #[must_use]
+  pub fn secure(mut self, secure: bool) -> Self {
+    self.secure = secure;
+    self
+  }
+
+  #[must_use]
+  pub fn http_only(mut self, http_only: bool) -> Self {
+    self.http_only = http_only;
+    self
+  }
+
+  /// When it goes, in seconds since 1970.
+  #[must_use]
+  pub fn expires(mut self, at: f64) -> Self {
+    self.expires = Some(at);
+    self
+  }
+
+  #[must_use]
+  pub fn same_site(mut self, same_site: SameSite) -> Self {
+    self.same_site = Some(same_site);
+    self
+  }
+}
+
 /// Cookie `SameSite` attribute (`Strict | Lax | None`).
 pub use ferrijs_fetch::SameSite;
 

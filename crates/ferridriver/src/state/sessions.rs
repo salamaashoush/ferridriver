@@ -879,8 +879,15 @@ impl BrowserState {
     Ok(())
   }
 
-  pub async fn list_contexts(&self) -> Vec<ContextInfo> {
-    let snapshots: Vec<_> = self
+  /// Every context with the URL and title its pages answer.
+  ///
+  /// Takes the lock itself, for as long as it copies the list: a page asked
+  /// while it is held may be one that waits for a popup of its process to be
+  /// let go, which needs the lock.
+  pub async fn list_contexts(state: &tokio::sync::RwLock<Self>) -> Vec<ContextInfo> {
+    let snapshots: Vec<_> = state
+      .read()
+      .await
       .instances
       .iter()
       .flat_map(|(inst_name, inst)| {
@@ -1139,9 +1146,6 @@ pub struct ContextInfo {
   pub context: String,
   pub pages: Vec<PageInfo>,
 }
-
-// Backward-compat alias for code that still references SessionInfo.
-pub type SessionInfo = ContextInfo;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PageInfo {

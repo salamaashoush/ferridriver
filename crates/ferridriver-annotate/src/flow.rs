@@ -641,7 +641,8 @@ impl Ground {
     } else {
       let launched = shown
         .browser_type()
-        .launch(LaunchOptions {
+        .launch()
+        .options(LaunchOptions {
           headless: Some(true),
           ..LaunchOptions::default()
         })

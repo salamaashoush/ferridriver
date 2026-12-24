@@ -692,12 +692,12 @@ impl WebSocket {
       .max_queue_size::<0>()
       .build()?;
     let socket = self.inner.clone();
-    let callback: Arc<dyn Fn(WebSocketEvent) + Send + Sync> = Arc::new(move |ev| {
+    let callback = move |ev: WebSocketEvent| {
       tsfn.call(
         WebSocketEventArg::from_event(ev, &socket),
         napi::threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
       );
-    });
+    };
     let id = if once {
       self.inner.events().once(event, callback)
     } else {

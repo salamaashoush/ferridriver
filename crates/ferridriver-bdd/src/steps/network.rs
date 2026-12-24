@@ -88,18 +88,14 @@ async fn mock_fixture_route(
     UrlMatcher::glob(pattern).map_err(|e| StepError::wrap(format!("invalid url pattern \"{pattern}\""), &e))?;
   world
     .page()?
-    .route(
-      matcher,
-      Arc::new(move |route| {
-        route.fulfill(FulfillResponse {
-          status,
-          body: body.clone(),
-          content_type: Some(content_type.clone()),
-          ..FulfillResponse::default()
-        });
-      }),
-      None,
-    )
+    .route(matcher, move |route| {
+      route.fulfill(FulfillResponse {
+        status,
+        body: body.clone(),
+        content_type: Some(content_type.clone()),
+        ..FulfillResponse::default()
+      });
+    })
     .await
     .map_err(|e| StepError::wrap(format!("mock with fixture \"{fixture_path}\""), &e))?;
   Ok(())
@@ -123,17 +119,13 @@ async fn mock_with_status_and_body(world: &mut BrowserWorld, pattern: String, st
     UrlMatcher::glob(&pattern).map_err(|e| StepError::wrap(format!("invalid url pattern \"{pattern}\""), &e))?;
   world
     .page()?
-    .route(
-      matcher,
-      Arc::new(move |route| {
-        route.fulfill(FulfillResponse {
-          status,
-          body: body_bytes.clone(),
-          ..FulfillResponse::default()
-        });
-      }),
-      None,
-    )
+    .route(matcher, move |route| {
+      route.fulfill(FulfillResponse {
+        status,
+        body: body_bytes.clone(),
+        ..FulfillResponse::default()
+      });
+    })
     .await
     .map_err(|e| StepError::wrap(format!("mock requests to \"{pattern}\""), &e))?;
 }
@@ -145,18 +137,14 @@ async fn mock_with_json(world: &mut BrowserWorld, pattern: String, json_body: St
     UrlMatcher::glob(&pattern).map_err(|e| StepError::wrap(format!("invalid url pattern \"{pattern}\""), &e))?;
   world
     .page()?
-    .route(
-      matcher,
-      Arc::new(move |route| {
-        route.fulfill(FulfillResponse {
-          status: 200,
-          body: body_bytes.clone(),
-          content_type: Some("application/json".to_string()),
-          ..FulfillResponse::default()
-        });
-      }),
-      None,
-    )
+    .route(matcher, move |route| {
+      route.fulfill(FulfillResponse {
+        status: 200,
+        body: body_bytes.clone(),
+        content_type: Some("application/json".to_string()),
+        ..FulfillResponse::default()
+      });
+    })
     .await
     .map_err(|e| StepError::wrap(format!("mock JSON requests to \"{pattern}\""), &e))?;
 }
@@ -178,13 +166,9 @@ async fn block_requests(world: &mut BrowserWorld, pattern: String) {
     UrlMatcher::glob(&pattern).map_err(|e| StepError::wrap(format!("invalid url pattern \"{pattern}\""), &e))?;
   world
     .page()?
-    .route(
-      matcher,
-      Arc::new(|route| {
-        route.abort(Some("BlockedByClient"));
-      }),
-      None,
-    )
+    .route(matcher, |route| {
+      route.abort(Some("BlockedByClient"));
+    })
     .await
     .map_err(|e| StepError::wrap(format!("block requests to \"{pattern}\""), &e))?;
 }
@@ -196,14 +180,10 @@ async fn intercept_requests(world: &mut BrowserWorld, pattern: String) {
     UrlMatcher::glob(&pattern).map_err(|e| StepError::wrap(format!("invalid url pattern \"{pattern}\""), &e))?;
   world
     .page()?
-    .route(
-      matcher,
-      Arc::new(move |route| {
-        tracker.push(route.request().clone());
-        route.continue_route(ContinueOverrides::default());
-      }),
-      None,
-    )
+    .route(matcher, move |route| {
+      tracker.push(route.request().clone());
+      route.continue_route(ContinueOverrides::default());
+    })
     .await
     .map_err(|e| StepError::wrap(format!("intercept requests to \"{pattern}\""), &e))?;
 }
@@ -214,7 +194,7 @@ async fn remove_route(world: &mut BrowserWorld, pattern: String) {
     UrlMatcher::glob(&pattern).map_err(|e| StepError::wrap(format!("invalid url pattern \"{pattern}\""), &e))?;
   world
     .page()?
-    .unroute(&matcher, None)
+    .unroute(matcher)
     .await
     .map_err(|e| StepError::wrap(format!("remove route for \"{pattern}\""), &e))?;
 }

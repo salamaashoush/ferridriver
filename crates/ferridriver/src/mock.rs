@@ -1905,11 +1905,10 @@ mocks:
       crate::state::BrowserState::with_plan(crate::state::ConnectMode::Launch, crate::options::LaunchPlan::default())
         .into_shared();
     let ctx = crate::context::ContextRef::new_async(Arc::clone(&state), "default".to_owned()).await;
-    let user_handler: RouteHandler = Arc::new(|route: Route| {
-      route.fulfill(FulfillResponse::text("still-here"));
-    });
     let _user_disp = ctx
-      .route(UrlMatcher::any(), user_handler, None)
+      .route(UrlMatcher::any(), |route| {
+        route.fulfill(FulfillResponse::text("still-here"));
+      })
       .await
       .expect("register user route");
     let mock_disp = ctx.route_mock(Arc::clone(&router)).await.expect("register mock route");

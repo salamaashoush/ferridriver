@@ -19,7 +19,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let out = args.next().unwrap_or_else(|| "trace.json".into());
 
   let browser = ferridriver::browser_type::chromium()
-    .launch(ferridriver::options::LaunchOptions {
+    .launch()
+    .options(ferridriver::options::LaunchOptions {
       headless: Some(true),
       ..Default::default()
     })

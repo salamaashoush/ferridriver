@@ -11,16 +11,12 @@
 //! Usage:
 //!
 //! ```ignore
-//! page.on("download", Arc::new(|event| {
-//!     if let PageEvent::Download(d) = event {
-//!         tokio::spawn(async move {
-//!             let _ = d.save_as(std::path::Path::new("/tmp/saved.bin")).await;
-//!         });
-//!     }
-//! }));
+//! page.on_async(event::Download, |download| async move {
+//!     let _ = download.save_as("/tmp/saved.bin").await;
+//! });
 //!
 //! let download = page.wait_for_download(5_000).await?;
-//! download.save_as(std::path::Path::new("/tmp/x.bin")).await?;
+//! download.save_as("/tmp/x.bin").await?;
 //! ```
 //!
 //! Lifecycle rules (Playwright-faithful):
@@ -360,7 +356,8 @@ impl Download {
   ///
   /// Returns [`FerriError::Backend`] if the download failed, or a
   /// filesystem error if the copy fails.
-  pub async fn save_as(&self, target: &Path) -> Result<()> {
+  pub async fn save_as(&self, target: impl AsRef<std::path::Path>) -> Result<()> {
+    let target = target.as_ref();
     let src = self.path().await?;
     if let Some(parent) = target.parent()
       && !parent.as_os_str().is_empty()

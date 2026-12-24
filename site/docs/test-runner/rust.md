@@ -159,17 +159,26 @@ let png = page.screenshot().full_page(true).await?;
 let count: u32 = page.eval("() => document.images.length").await?;
 
 // Network mocking with ergonomic JSON responses.
-page.route(
-    UrlMatcher::glob("**/api/status")?,
-    Arc::new(|route: Route| {
-        let _ = route.fulfill_json(&json!({ "ok": true }));
-    }),
-    None,
-)
+page.route("**/api/status", |route| {
+    let _ = route.fulfill_json(&json!({ "ok": true }));
+})
 .await?;
 
 // Event waits arm before the action runs — no subscribe race.
 let (download, ()) = page.expect_download(|| page.click("#export")).await?;
+
+// Listeners and waits name an event by type and get what it carries.
+page.on(event::Console, |message| println!("{}", message.text()));
+let saved = page
+    .wait_for_event(event::Response)
+    .matching(|response| response.status() == 201)
+    .timeout(5_000);
+page.click("#save").await?;
+let saved = saved.await?;
+
+// The page calls this with its arguments as a tuple.
+page.expose_function("add", |(a, b): (f64, f64)| async move { Ok::<_, FerriError>(a + b) })
+    .await?;
 ```
 
 ## Custom fixtures

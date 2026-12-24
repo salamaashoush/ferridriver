@@ -158,10 +158,19 @@ pub(super) fn build_launch_plan(browser_config: &crate::config::BrowserConfig) -
 /// Launch a browser using the runner's internal `LaunchPlan`. Wraps
 /// `BrowserState::with_plan` + `Browser::from_state` so callers don't
 /// need to repeat the handshake-await dance.
-pub(crate) async fn launch_with_plan(plan: LaunchPlan, connection: ConnectMode) -> ferridriver::error::Result<Browser> {
-  let mut state = BrowserState::with_plan(connection, plan);
-  Box::pin(state.ensure_browser()).await?;
-  Ok(Browser::from_state(state))
+///
+/// Boxed as a trait object: whoever spawns or nests it is spared the proof
+/// that everything a launch holds is `Send`, which rustc otherwise repeats
+/// to a depth past its limit.
+pub(crate) fn launch_with_plan(
+  plan: LaunchPlan,
+  connection: ConnectMode,
+) -> futures::future::BoxFuture<'static, ferridriver::error::Result<Browser>> {
+  Box::pin(async move {
+    let mut state = BrowserState::with_plan(connection, plan);
+    Box::pin(state.ensure_browser()).await?;
+    Ok(Browser::from_state(state))
+  })
 }
 
 /// Lazy-launch handle for a worker's browser. The browser is launched

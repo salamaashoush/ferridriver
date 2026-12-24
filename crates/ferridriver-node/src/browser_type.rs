@@ -45,7 +45,7 @@ impl BrowserType {
   #[napi]
   pub async fn launch(&self, options: Option<LaunchOptions>) -> Result<Browser> {
     let core = lower_launch_options(options.unwrap_or_default());
-    let inner = Box::pin(self.inner.launch(core)).await.into_napi()?;
+    let inner = self.inner.launch().options(core).await.into_napi()?;
     Ok(Browser::wrap(inner))
   }
 
@@ -53,7 +53,7 @@ impl BrowserType {
   #[napi]
   pub async fn connect(&self, ws_endpoint: String, options: Option<ConnectOptions>) -> Result<Browser> {
     let core = lower_connect_options(options.unwrap_or_default());
-    let inner = Box::pin(self.inner.connect(&ws_endpoint, core)).await.into_napi()?;
+    let inner = self.inner.connect(ws_endpoint).options(core).await.into_napi()?;
     Ok(Browser::wrap(inner))
   }
 
@@ -66,7 +66,10 @@ impl BrowserType {
     options: Option<ConnectOverCdpOptions>,
   ) -> Result<Browser> {
     let core = lower_connect_over_cdp_options(options.unwrap_or_default());
-    let inner = Box::pin(self.inner.connect_over_cdp(&endpoint_url, core))
+    let inner = self
+      .inner
+      .connect_over_cdp(endpoint_url)
+      .options(core)
       .await
       .into_napi()?;
     Ok(Browser::wrap(inner))
@@ -136,13 +139,12 @@ impl BrowserType {
       .transpose()?
       .unwrap_or_default();
     let core = core_opts::LaunchPersistentContextOptions { launch, context };
-    let ctx = Box::pin(
-      self
-        .inner
-        .launch_persistent_context(std::path::Path::new(&user_data_dir), core),
-    )
-    .await
-    .into_napi()?;
+    let ctx = self
+      .inner
+      .launch_persistent_context(user_data_dir)
+      .options(core)
+      .await
+      .into_napi()?;
     Ok(crate::context::BrowserContext::wrap(ctx))
   }
 

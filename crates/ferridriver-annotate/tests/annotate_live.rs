@@ -70,7 +70,8 @@ impl Fixture {
       }
     });
     let browser = ferridriver::chromium()
-      .launch(LaunchOptions {
+      .launch()
+      .options(LaunchOptions {
         headless: Some(true),
         ..Default::default()
       })

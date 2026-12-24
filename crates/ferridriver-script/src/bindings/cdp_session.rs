@@ -308,21 +308,17 @@ impl CdpSessionJs {
     let core_id = match event {
       "close" => {
         let session = self.inner.clone();
-        let cb: ferridriver::cdp_session::CdpCloseCallback = std::sync::Arc::new(move || {
+        let cb = move || {
           // Close fires at most once, so always release the saved callback.
           let _ = pump.try_send((id, true, CdpPumpPayload::Close(session.clone())));
-        });
-        if once {
-          self.inner.once_close(cb)
-        } else {
-          self.inner.on_close(cb)
-        }
+        };
+        self.inner.on_close(cb)
       },
       "event" => {
-        let cb: ferridriver::cdp_session::CdpWildcardCallback = std::sync::Arc::new(move |method, params| {
+        let cb = move |method: String, params: serde_json::Value| {
           let payload = serde_json::json!({ "method": method, "params": params });
           let _ = pump.try_send((id, once, CdpPumpPayload::Json(payload)));
-        });
+        };
         if once {
           self.inner.once_event(cb)
         } else {
@@ -330,11 +326,11 @@ impl CdpSessionJs {
         }
       },
       _ => {
-        let cb: ferridriver::cdp_session::CdpEventCallback = std::sync::Arc::new(move |payload| {
+        let cb = move |payload: serde_json::Value| {
           // Backend thread — never touch the VM here; buffer through the
           // pump (dropped beyond capacity, same as the page-event pump).
           let _ = pump.try_send((id, once, CdpPumpPayload::Json(payload)));
-        });
+        };
         if once {
           self.inner.once(event, cb)
         } else {

@@ -15,18 +15,17 @@ Use `page.route()` or `context.route()` to intercept requests matching a URL glo
 <Tab label="Rust">
 
 ```rust title="tests/network.rs"
-use ferridriver::route::{Route, RouteHandler};
 use ferridriver_test::prelude::*;
 
 #[ferritest]
 async fn mocks_user_list(page: &Page) -> ferridriver_test::Result<()> {
-    let handler: RouteHandler = Arc::new(|route: Route| {
+    page.route("**/api/users", |route| {
         let _ = route.fulfill_json(&json!([
             { "id": 1, "name": "Ada" },
             { "id": 2, "name": "Grace" },
         ]));
-    });
-    page.route(UrlMatcher::glob("**/api/users")?, handler, None).await?;
+    })
+    .await?;
 
     page.goto("https://app.example.com/users").await?;
     expect(page.locator(".user-row")).timeout(2_000).to_have_count(2).await?;
@@ -68,17 +67,12 @@ Abort analytics, ads, or heavy assets so tests stay fast and deterministic.
 <Tab label="Rust">
 
 ```rust title="tests/network.rs"
-use ferridriver::route::{Route, RouteHandler};
 use ferridriver_test::prelude::*;
 
-let block: RouteHandler = Arc::new(|route: Route| {
+page.route("**/{google-analytics,segment,mixpanel}.com/**", |route| {
     route.abort(Some("blockedbyclient"));
-});
-page.route(
-    UrlMatcher::glob("**/{google-analytics,segment,mixpanel}.com/**")?,
-    block,
-    None,
-).await?;
+})
+.await?;
 ```
 
 </Tab>
@@ -101,10 +95,10 @@ Forward a request to the real server while injecting headers or overriding the U
 <Tab label="Rust">
 
 ```rust title="tests/network.rs"
-use ferridriver::route::{ContinueOverrides, Route, RouteHandler};
+use ferridriver::route::ContinueOverrides;
 use ferridriver_test::prelude::*;
 
-let modify: RouteHandler = Arc::new(|route: Route| {
+page.route("**/api/**", |route| {
     let mut headers: Vec<(String, String)> = route
         .request()
         .headers
@@ -116,8 +110,8 @@ let modify: RouteHandler = Arc::new(|route: Route| {
         headers: Some(headers),
         ..Default::default()
     });
-});
-page.route(UrlMatcher::glob("**/api/**")?, modify, None).await?;
+})
+.await?;
 ```
 
 </Tab>
@@ -146,7 +140,7 @@ Start waiting before or alongside the action that triggers the request so you ne
 ```rust title="tests/network.rs"
 use ferridriver_test::prelude::*;
 
-let wait = page.wait_for_response(UrlMatcher::glob("**/api/checkout")?, Some(30_000));
+let wait = page.wait_for_response("**/api/checkout").timeout(30_000);
 page.get_by_role("button").name("Place order").click().await?;
 let response = wait.await?;
 
@@ -210,13 +204,13 @@ A page that answers its own requests from a service worker, such as one running 
 <Tab label="Rust">
 
 ```rust title="tests/network.rs"
-use ferridriver::route::{Route, RouteHandler};
 use ferridriver_test::prelude::*;
 
-let handler: RouteHandler = Arc::new(|route: Route| {
-    let _ = route.fulfill_json(&json!({ "ok": true }));
-});
-context.route(UrlMatcher::glob("**/api/**")?, handler, None).await?;
+context
+    .route("**/api/**", |route| {
+        let _ = route.fulfill_json(&json!({ "ok": true }));
+    })
+    .await?;
 ```
 
 </Tab>
@@ -251,7 +245,7 @@ use ferridriver_test::prelude::*;
 #[ferritest]
 async fn replays_har(page: &Page) -> ferridriver_test::Result<()> {
     page.route_from_har(Path::new("fixtures/api.har"))
-        .url(UrlMatcher::glob("**/api/**")?)
+        .url("**/api/**")
         .await?;
 
     page.goto("https://app.example.com/users").await?;
@@ -324,11 +318,11 @@ Remove a route when you no longer want to intercept matching requests, or let co
 
 ```rust title="tests/network.rs"
 // Remove all page-scoped handlers matching this pattern
-page.unroute(&UrlMatcher::glob("**/api/users")?, None).await?;
+page.unroute("**/api/users").await?;
 
 // Or dispose the handle returned by page.route(...)
-let sub = page.route(UrlMatcher::glob("**/api/users")?, handler, None).await?;
-sub.dispose().await?;
+let users = page.route("**/api/users", |route| route.abort(None)).await?;
+users.dispose().await?;
 ```
 
 </Tab>

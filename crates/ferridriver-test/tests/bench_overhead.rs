@@ -3,7 +3,6 @@
 use std::time::Instant;
 
 use ferridriver::chromium;
-use ferridriver::options::LaunchOptions;
 
 fn avg_ms(total: std::time::Duration, n: u32) -> f64 {
   total.as_secs_f64() * 1000.0 / f64::from(n)
@@ -16,7 +15,7 @@ async fn measure_operation_costs() {
 
   // 1. Browser launch
   let start = Instant::now();
-  let browser = chromium().launch(LaunchOptions::default()).await.unwrap();
+  let browser = chromium().launch().await.unwrap();
   println!("  Browser launch:        {:>6}ms", start.elapsed().as_millis());
 
   // 2. Context creation (10x average)

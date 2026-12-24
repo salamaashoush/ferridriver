@@ -8,9 +8,8 @@
 //!
 //! ```ignore
 //! use ferridriver::chromium;
-//! use ferridriver::options::LaunchOptions;
 //!
-//! let browser = chromium().launch(LaunchOptions::default()).await?;
+//! let browser = chromium().launch().await?;
 //! let page = browser.new_page_with_url("https://example.com").await?;
 //!
 //! // Playwright-style locators; options chain as builder setters
@@ -62,6 +61,7 @@ pub use ferridriver_driver::disposable;
 pub mod download;
 pub mod element_handle;
 pub use ferridriver_error as error;
+pub mod event;
 pub mod events;
 pub mod expect;
 pub mod extension;
@@ -140,6 +140,7 @@ pub mod prelude {
   pub use crate::browser_type::{BrowserType, chromium};
   pub use crate::context::ContextRef;
   pub use crate::error::{FerriError, Result};
+  pub use crate::event;
   pub use crate::frame::Frame;
   pub use crate::http_client::{HttpClient, HttpResponse};
   pub use crate::locator::Locator;

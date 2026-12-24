@@ -314,6 +314,27 @@ fn ready_jobs() -> Vec<Job> {
       &["lint"],
     ));
   }
+  // The crates over the library, which name no browser of their own.
+  jobs.push(Job::new(
+    "only-dependents",
+    &[
+      "cargo",
+      "check",
+      "--locked",
+      "--package=ferridriver-session",
+      "--package=ferridriver-annotate",
+      "--package=ferridriver-audits",
+      "--package=ferridriver-codegen",
+      "--package=ferridriver-viewer",
+      "--package=ferridriver-script",
+      "--package=ferridriver-test",
+      "--package=ferridriver-bdd",
+      "--package=ferridriver-mcp",
+      "--config",
+      r#"build.warnings="deny""#,
+    ],
+    &["lint"],
+  ));
   let mut docs = Job::new(
     "docs",
     &["cargo", "doc", "--locked", "--workspace", "--no-deps", "--keep-going"],

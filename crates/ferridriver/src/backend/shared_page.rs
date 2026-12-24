@@ -391,17 +391,14 @@ mod tests {
     state.register_emitter_bridges();
     let seen = Arc::new(AtomicBool::new(false));
     let seen_cb = Arc::clone(&seen);
-    let _id = state.events.on(
-      "dialog",
-      Arc::new(move |ev| {
-        if let PageEvent::Dialog(dialog) = ev {
-          seen_cb.store(true, Ordering::SeqCst);
-          tokio::spawn(async move {
-            let _ = dialog.accept(Some("alice".to_string())).await;
-          });
-        }
-      }),
-    );
+    let _id = state.events.on("dialog", move |ev| {
+      if let PageEvent::Dialog(dialog) = ev {
+        seen_cb.store(true, Ordering::SeqCst);
+        tokio::spawn(async move {
+          let _ = dialog.accept(Some("alice")).await;
+        });
+      }
+    });
 
     let (tx2, rx2) = tokio::sync::oneshot::channel();
     let tx2 = Arc::new(std::sync::Mutex::new(Some(tx2)));

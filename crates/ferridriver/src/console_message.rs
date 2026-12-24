@@ -15,12 +15,10 @@
 //! Usage:
 //!
 //! ```ignore
-//! page.on("console", Arc::new(|event| {
-//!     if let PageEvent::Console(msg) = event {
-//!         println!("[{}] {}", msg.type_str(), msg.text());
-//!         for arg in msg.args() { /* inspect */ }
-//!     }
-//! }));
+//! page.on(event::Console, |message| {
+//!     println!("[{}] {}", message.type_str(), message.text());
+//!     for arg in message.args() { /* inspect */ }
+//! });
 //! ```
 //!
 //! Lifecycle rules (Playwright-faithful):

@@ -326,7 +326,7 @@ impl super::PageJs {
     let id_slot = Arc::new(AtomicU64::new(0));
     let id_slot_cb = Arc::clone(&id_slot);
     let page_for_cb = Arc::clone(&self.inner);
-    let callback: ferridriver::events::EventCallback = Arc::new(move |ev: ferridriver::events::PageEvent| {
+    let callback = move |ev: ferridriver::events::PageEvent| {
       let id = id_slot_cb.load(Ordering::Relaxed);
       let msg = super::callbacks::PageEventMsg::Event {
         id,
@@ -341,7 +341,7 @@ impl super::PageJs {
           "page event pump full (VM idle between scripts?); dropping event"
         );
       }
-    });
+    };
     let id = match (once, front) {
       (false, false) => self.inner.on(event, callback),
       (true, false) => self.inner.once(event, callback),

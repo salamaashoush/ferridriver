@@ -13,7 +13,8 @@ pub(crate) struct Script {
 
 pub(crate) async fn run(context: &RunContext, scripts: Vec<Script>) -> Result<Value> {
   let browser = ferridriver::chromium()
-    .launch(LaunchOptions {
+    .launch()
+    .options(LaunchOptions {
       headless: Some(true),
       ..Default::default()
     })

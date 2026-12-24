@@ -126,7 +126,8 @@ async fn open_app_window(url: &str) -> anyhow::Result<()> {
   use ferridriver::options::LaunchOptions;
 
   let browser = chromium()
-    .launch(LaunchOptions {
+    .launch()
+    .options(LaunchOptions {
       headless: Some(false),
       args: vec![format!("--app={url}"), "--window-size=1280,800".to_string()],
       ..LaunchOptions::default()
@@ -150,7 +151,7 @@ async fn open_app_window(url: &str) -> anyhow::Result<()> {
   // opening a second one.
   let page = Box::pin(browser.page()).await?;
   tokio::select! {
-    _ = page.wait_for_event("close", Some(86_400_000)) => {},
+    _ = page.wait_for_event("close").timeout(86_400_000) => {},
     _ = tokio::signal::ctrl_c() => {},
   }
   let _ = browser.close().await;

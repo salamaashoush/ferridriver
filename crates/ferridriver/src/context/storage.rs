@@ -333,7 +333,8 @@ impl ContextRef {
   /// # Errors
   ///
   /// Returns an error if the context does not exist or setting cookies fails.
-  pub async fn add_cookies(&self, cookies: Vec<CookieData>) -> Result<()> {
+  pub async fn add_cookies(&self, cookies: impl IntoIterator<Item = CookieData>) -> Result<()> {
+    let cookies: Vec<CookieData> = cookies.into_iter().collect();
     let count = cookies.len();
     self
       .traced("addCookies", serde_json::json!({ "cookies": count }), async move {

@@ -227,25 +227,21 @@ impl CDPSession {
     let id = match event {
       "close" => {
         let session = self.inner.clone();
-        let cb: ferridriver::cdp_session::CdpCloseCallback = std::sync::Arc::new(move || {
+        let cb = move || {
           tsfn.call(
             CdpEventArg::Session(session.clone()),
             napi::threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
           );
-        });
-        if once {
-          self.inner.once_close(cb)
-        } else {
-          self.inner.on_close(cb)
-        }
+        };
+        self.inner.on_close(cb)
       },
       "event" => {
-        let cb: ferridriver::cdp_session::CdpWildcardCallback = std::sync::Arc::new(move |method, params| {
+        let cb = move |method: String, params: serde_json::Value| {
           tsfn.call(
             CdpEventArg::Json(serde_json::json!({ "method": method, "params": params })),
             napi::threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
           );
-        });
+        };
         if once {
           self.inner.once_event(cb)
         } else {
@@ -253,12 +249,12 @@ impl CDPSession {
         }
       },
       _ => {
-        let cb: ferridriver::cdp_session::CdpEventCallback = std::sync::Arc::new(move |params| {
+        let cb = move |params: serde_json::Value| {
           tsfn.call(
             CdpEventArg::Json(params),
             napi::threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
           );
-        });
+        };
         if once {
           self.inner.once(event, cb)
         } else {

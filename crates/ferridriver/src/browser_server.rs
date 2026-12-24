@@ -155,7 +155,7 @@ impl BrowserType {
   /// bound.
   pub async fn launch_server(self, options: LaunchServerOptions) -> Result<BrowserServer> {
     let launcher = Self::server_launcher(self.kind())?;
-    let browser = launcher.launch(options.launch).await?;
+    let browser = launcher.launch().options(options.launch).await?;
     BrowserServer::serve(browser, options.serve).await
   }
 

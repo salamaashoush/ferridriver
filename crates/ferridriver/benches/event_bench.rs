@@ -46,12 +46,12 @@ fn elapsed_ns(t0: Instant) -> u64 {
   u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
-fn stamped_listener(s: &Arc<Stamped>, t0: Instant) -> Arc<dyn Fn(PageEvent) + Send + Sync> {
+fn stamped_listener(s: &Arc<Stamped>, t0: Instant) -> impl Fn(PageEvent) + Send + Sync + use<> {
   let s = Arc::clone(s);
-  Arc::new(move |_| {
+  move |_| {
     s.count.fetch_add(1, Ordering::AcqRel);
     s.last_nanos.store(elapsed_ns(t0), Ordering::Release);
-  })
+  }
 }
 
 /// Fixed-point milliseconds with one decimal, integer math.
@@ -276,8 +276,7 @@ async fn wait_for_prearm(iters: usize) -> std::io::Result<()> {
 /// -> callback. `FERRI_EVENT_BENCH_E2E_CHUNK` splits the storm to
 /// probe burst-size sensitivity.
 async fn e2e_console_storm(n: u64, chunk: u64) -> std::io::Result<()> {
-  use ferridriver::options::LaunchOptions;
-  let browser = match ferridriver::chromium().launch(LaunchOptions::default()).await {
+  let browser = match ferridriver::chromium().launch().await {
     Ok(b) => b,
     Err(e) => {
       writeln!(

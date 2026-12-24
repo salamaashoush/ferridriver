@@ -552,9 +552,7 @@ impl McpServer {
           DOC_TOPICS.iter().map(|(topic, _, _, _)| (*topic).to_string()).collect()
         },
         ("browser://session/{session}/{kind}", "session") => {
-          let state = self.state.read().await;
-          let contexts = state.list_contexts().await;
-          drop(state);
+          let contexts = self.state.list_contexts().await;
           contexts.into_iter().map(|c| c.name).collect()
         },
         ("browser://session/{session}/{kind}", "kind") => {
@@ -565,9 +563,7 @@ impl McpServer {
       },
       Reference::Prompt(p) => match (p.name.as_str(), arg_name) {
         ("compare-sessions", "session_a" | "session_b") => {
-          let state = self.state.read().await;
-          let contexts = state.list_contexts().await;
-          drop(state);
+          let contexts = self.state.list_contexts().await;
           contexts.into_iter().map(|c| c.name).collect()
         },
         _ => Vec::new(),

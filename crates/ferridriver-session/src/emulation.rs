@@ -49,11 +49,12 @@ pub(crate) enum Capability {
 impl BackendKind {
   #[must_use]
   pub(crate) fn of(page: &AnyPage) -> Self {
-    match page {
-      AnyPage::Cdp(_) => Self::Chromium,
-      AnyPage::Juggler(_) | AnyPage::Bidi(_) => Self::Firefox,
-      AnyPage::WebKit(_) => Self::WebKit,
-      AnyPage::WebDriver(_) => Self::WebDriver,
+    use ferridriver::backend::BackendKind as Backend;
+    match page.kind() {
+      Backend::CdpPipe | Backend::CdpWs => Self::Chromium,
+      Backend::Juggler | Backend::Bidi => Self::Firefox,
+      Backend::WebKit => Self::WebKit,
+      Backend::WebDriver => Self::WebDriver,
     }
   }
 
@@ -581,7 +582,7 @@ async fn apply_geolocation(
       }
     }
   } else if let Some(geo) = resolved.geolocation {
-    let _ = ctx_ref.grant_permissions(&["geolocation".to_owned()], None).await;
+    let _ = ctx_ref.grant_permissions(["geolocation"]).await;
     let opts = BrowserContextOptions {
       viewport: ViewportOption::Null,
       geolocation: Some(geo),

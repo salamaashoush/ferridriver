@@ -9,9 +9,7 @@
 //! with no modifications (fail-open).
 //!
 //! ```ignore
-//! use ferridriver::url_matcher::UrlMatcher;
-//!
-//! page.route(UrlMatcher::glob("**/api/*")?, Arc::new(|route: Route| {
+//! page.route("**/api/*", |route| {
 //!     if route.request().url.contains("block-me") {
 //!         route.abort(Some("blockedbyclient"));
 //!     } else {
@@ -22,7 +20,7 @@
 //!             ..Default::default()
 //!         });
 //!     }
-//! }), None).await?;
+//! }).await?;
 //! ```
 
 use rustc_hash::FxHashMap;

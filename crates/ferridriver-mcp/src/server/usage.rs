@@ -75,7 +75,7 @@ impl McpServer {
   }
 
   async fn open_sessions(&self) -> Vec<(String, String)> {
-    let contexts = self.state.read().await.list_contexts().await;
+    let contexts = self.state.list_contexts().await;
     contexts
       .into_iter()
       .filter_map(|context| {
@@ -154,7 +154,7 @@ impl McpServer {
         continue;
       }
       let sessions: Vec<_> = {
-        let contexts = self.state.read().await.list_contexts().await;
+        let contexts = self.state.list_contexts().await;
         contexts
           .into_iter()
           .filter(|context| context.instance == info.instance)

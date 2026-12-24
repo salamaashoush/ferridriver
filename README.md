@@ -212,18 +212,16 @@ Platform binaries are pulled in via `optionalDependencies`
 
 ```rust
 use ferridriver::{Browser, browser_type::chromium};
-use ferridriver::options::LaunchOptions;
-use ferridriver::url_matcher::UrlMatcher;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let browser = chromium().launch(LaunchOptions::default()).await?;
+    let browser = chromium().launch().await?;
     let page = browser.page().await?;
 
     page.goto("https://example.com").await?;
     page.locator("#email").fill("test@example.com").await?;
     page.locator("button[type=submit]").click().await?;
-    page.wait_for_url(UrlMatcher::glob("**/dashboard")?).await?;
+    page.wait_for_url("**/dashboard").await?;
 
     let png = page.screenshot().await?;
     std::fs::write("home.png", png)?;

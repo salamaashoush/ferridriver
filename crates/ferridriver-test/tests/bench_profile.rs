@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ferridriver::chromium;
-use ferridriver::options::LaunchOptions;
 use ferridriver_test::config::{CliOverrides, ReporterConfig, TestConfig};
 use ferridriver_test::model::*;
 use ferridriver_test::runner::TestRunner;
@@ -39,7 +38,7 @@ async fn deep_profile() -> anyhow::Result<()> {
   // ── 1. Browser launch cost ──
   println!("  [1] Browser launch (parallel vs sequential)");
   let t = Instant::now();
-  let b1 = chromium().launch(LaunchOptions::default()).await?;
+  let b1 = chromium().launch().await?;
   println!(
     "      Single browser launch:   {:>7.1}ms",
     t.elapsed().as_secs_f64() * 1000.0
@@ -47,9 +46,9 @@ async fn deep_profile() -> anyhow::Result<()> {
 
   let t = Instant::now();
   let (b2, b3, b4) = tokio::join!(
-    chromium().launch(LaunchOptions::default()),
-    chromium().launch(LaunchOptions::default()),
-    chromium().launch(LaunchOptions::default()),
+    chromium().launch().into_future(),
+    chromium().launch().into_future(),
+    chromium().launch().into_future(),
   );
   let (b2, b3, b4) = (b2?, b3?, b4?);
   println!(

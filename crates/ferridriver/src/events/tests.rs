@@ -22,12 +22,9 @@ async fn late_listeners_and_subscribers_do_not_receive_queued_history() {
   let mut subscription = emitter.subscribe();
   let calls = Arc::new(AtomicUsize::new(0));
   let observed = Arc::clone(&calls);
-  emitter.once(
-    "load",
-    Arc::new(move |_| {
-      observed.fetch_add(1, Ordering::Relaxed);
-    }),
-  );
+  emitter.once("load", move |_| {
+    observed.fetch_add(1, Ordering::Relaxed);
+  });
   emitter.emit(PageEvent::Close);
   let event = tokio::time::timeout(std::time::Duration::from_secs(1), subscription.recv())
     .await
@@ -52,12 +49,9 @@ async fn forwarding_keeps_the_original_event_registration_boundary() {
   let mut subscription = destination.subscribe();
   let calls = Arc::new(AtomicUsize::new(0));
   let observed = Arc::clone(&calls);
-  destination.once(
-    "load",
-    Arc::new(move |_| {
-      observed.fetch_add(1, Ordering::Relaxed);
-    }),
-  );
+  destination.once("load", move |_| {
+    observed.fetch_add(1, Ordering::Relaxed);
+  });
   let (event, sequence) = tokio::time::timeout(std::time::Duration::from_secs(1), bridge.recv_stamped())
     .await
     .unwrap()
@@ -90,12 +84,9 @@ async fn state_updates_precede_listeners_and_raw_subscribers() -> Result<(), Box
   emitter.remove_all_listeners();
   let (tx, mut delivered) = mpsc::unbounded_channel();
   let observed = Arc::clone(&state);
-  emitter.prepend_once(
-    "load",
-    Arc::new(move |_| {
-      let _ = tx.send(observed.load(Ordering::SeqCst));
-    }),
-  );
+  emitter.prepend_once("load", move |_| {
+    let _ = tx.send(observed.load(Ordering::SeqCst));
+  });
   let mut subscription = emitter.subscribe();
   emitter.emit(PageEvent::Load);
   let value = tokio::time::timeout(std::time::Duration::from_secs(1), delivered.recv()).await?;
@@ -105,11 +96,11 @@ async fn state_updates_precede_listeners_and_raw_subscribers() -> Result<(), Box
   Ok(())
 }
 
-fn counting(counter: &Arc<AtomicUsize>) -> EventCallback {
+fn counting(counter: &Arc<AtomicUsize>) -> impl Fn(PageEvent) + Send + Sync + use<> {
   let counter = Arc::clone(counter);
-  Arc::new(move |_| {
+  move |_| {
     counter.fetch_add(1, Ordering::SeqCst);
-  })
+  }
 }
 
 async fn settle(counter: &Arc<AtomicUsize>, expect: usize) {
@@ -139,12 +130,9 @@ async fn listeners_fire_in_registration_order() {
   let order = Arc::new(std::sync::Mutex::new(Vec::new()));
   for tag in 0..8usize {
     let order = Arc::clone(&order);
-    emitter.on(
-      "load",
-      Arc::new(move |_| {
-        lock_or_recover(&order).push(tag);
-      }),
-    );
+    emitter.on("load", move |_| {
+      lock_or_recover(&order).push(tag);
+    });
   }
   for _ in 0..100 {
     emitter.emit(PageEvent::Load);
@@ -235,15 +223,12 @@ async fn callback_can_reenter_emitter() {
   let counter = Arc::new(AtomicUsize::new(0));
   let em2 = emitter.clone();
   let counter2 = Arc::clone(&counter);
-  emitter.on(
-    "load",
-    Arc::new(move |_| {
-      // Reentrant registration + emit from inside a callback must not
-      // deadlock the dispatcher.
-      em2.once("domcontentloaded", counting(&counter2));
-      em2.emit(PageEvent::DomContentLoaded);
-    }),
-  );
+  emitter.on("load", move |_| {
+    // Reentrant registration + emit from inside a callback must not
+    // deadlock the dispatcher.
+    em2.once("domcontentloaded", counting(&counter2));
+    em2.emit(PageEvent::DomContentLoaded);
+  });
   emitter.emit(PageEvent::Load);
   settle(&counter, 1).await;
   assert_eq!(counter.load(Ordering::SeqCst), 1);
@@ -283,4 +268,54 @@ async fn idle_emitter_stays_lazy_and_resumes_on_attach_detach_cycles() {
   // Double off is a no-op and must not underflow consumers.
   emitter.off(id);
   assert_eq!(emitter.inner().shared.consumers.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn an_event_named_by_type_gives_what_it_carries() {
+  let emitter = EventEmitter::new();
+  let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+  emitter.on(crate::event::Load, move |()| {
+    let _ = tell.send("load");
+  });
+  emitter.emit(PageEvent::DomContentLoaded);
+  emitter.emit(PageEvent::Load);
+  assert_eq!(told.recv().await, Some("load"));
+  assert!(told.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_wait_passes_over_what_its_predicate_turns_down() {
+  let emitter = EventEmitter::new();
+  let seen = Arc::new(AtomicUsize::new(0));
+  let counting = Arc::clone(&seen);
+  let second = emitter
+    .wait_for_event(crate::event::Load, 1_000)
+    .matching(move |()| counting.fetch_add(1, Ordering::SeqCst) == 1);
+  emitter.emit(PageEvent::Load);
+  emitter.emit(PageEvent::Close);
+  emitter.emit(PageEvent::Load);
+  assert!(second.await.is_ok());
+  assert_eq!(seen.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_wait_ends_at_the_timeout_set_on_it() {
+  let emitter = EventEmitter::new();
+  let wait = emitter.wait_for_event(crate::event::Load, 0).timeout(20);
+  assert!(matches!(wait.await, Err(crate::error::FerriError::Timeout { .. })));
+}
+
+#[tokio::test]
+async fn an_exposed_function_reads_its_arguments_and_sends_its_answer() {
+  let add = exposed(|(a, b): (f64, f64)| async move {
+    if b < 0.0 {
+      return Err("no subtraction");
+    }
+    Ok(serde_json::json!({ "sum": a + b }))
+  });
+  let call = |arguments: serde_json::Value| add(arguments.as_array().cloned().unwrap_or_default());
+  let answer = call(serde_json::json!([20, 22])).await;
+  assert!(matches!(answer, Ok(BindingReturn::Json(value)) if value == serde_json::json!({ "sum": 42.0 })));
+  assert!(matches!(call(serde_json::json!([1, -1])).await, Err(error) if error == "no subtraction"));
+  assert!(matches!(call(serde_json::json!(["a"])).await, Err(error) if error.contains("arguments")));
 }

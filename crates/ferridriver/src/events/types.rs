@@ -209,6 +209,26 @@ pub type ExposedFnFuture = Pin<Box<dyn Future<Output = Result<BindingReturn, Str
 /// dispatch must `await` this before resolving the page binding.
 pub type ExposedFn = Arc<dyn Fn(Vec<serde_json::Value>) -> ExposedFnFuture + Send + Sync>;
 
+/// `function` as the page calls it: its arguments read as `A`, a tuple, and
+/// its answer or error sent back.
+pub(crate) fn exposed<A, R, E, Fut>(function: impl Fn(A) -> Fut + Send + Sync + 'static) -> ExposedFn
+where
+  A: serde::de::DeserializeOwned,
+  R: serde::Serialize,
+  E: std::fmt::Display,
+  Fut: Future<Output = Result<R, E>> + Send + 'static,
+{
+  Arc::new(move |arguments| {
+    let answer = serde_json::from_value(serde_json::Value::Array(arguments)).map(&function);
+    Box::pin(async move {
+      let answer = answer.map_err(|error| format!("the arguments are not what the function takes: {error}"))?;
+      let answer = answer.await.map_err(|error| error.to_string())?;
+      let answer = serde_json::to_value(answer).map_err(|error| error.to_string())?;
+      Ok(answer.into())
+    })
+  })
+}
+
 /// The `source` Playwright passes as the first argument to an
 /// `exposeBinding` callback: `BindingSource = { context, page, frame }`
 /// (`packages/playwright-core/types/structs.d.ts`).
@@ -272,9 +292,6 @@ impl std::fmt::Debug for BindingSource {
 /// binding layers wrap a source-less callback by discarding the
 /// [`BindingSource`] before invoking it.
 pub type ExposedBinding = Arc<dyn Fn(BindingSource, Vec<serde_json::Value>) -> ExposedFnFuture + Send + Sync>;
-
-/// Event listener callback type.
-pub type EventCallback = Arc<dyn Fn(PageEvent) + Send + Sync>;
 
 /// Handle for removing an event listener.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -424,9 +441,6 @@ impl EmitterEvent for ContextEvent {
   }
 }
 
-/// Callback type for context-level event listeners.
-pub type ContextEventCallback = Arc<dyn Fn(ContextEvent) + Send + Sync>;
-
 /// Context-event emitter. See [`Emitter`].
 pub type ContextEventEmitter = Emitter<ContextEvent>;
 
@@ -452,9 +466,6 @@ impl EmitterEvent for BrowserEvent {
     )
   }
 }
-
-/// Callback type for browser-level event listeners.
-pub type BrowserEventCallback = Arc<dyn Fn(BrowserEvent) + Send + Sync>;
 
 /// Browser-event emitter. See [`Emitter`].
 pub type BrowserEventEmitter = Emitter<BrowserEvent>;

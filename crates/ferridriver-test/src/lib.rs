@@ -362,6 +362,7 @@ pub mod prelude {
   pub use std::time::Duration;
 
   pub use ferridriver::UrlMatcher;
+  pub use ferridriver::event;
   pub use ferridriver::http_client::{HttpClient, HttpResponse};
   pub use ferridriver::options::{
     FilePayload, LoadState, MediaOverride, Modifier, MouseButton, Role, ScreenshotFormat, SelectOptionValue,

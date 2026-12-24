@@ -211,7 +211,8 @@ fn ferridriver_bin() -> std::path::PathBuf {
 #[tokio::test(flavor = "multi_thread")]
 async fn relayed_input_is_recorded_and_the_spec_passes() -> anyhow::Result<()> {
   let browser = ferridriver::chromium()
-    .launch(LaunchOptions {
+    .launch()
+    .options(LaunchOptions {
       headless: Some(true),
       ..Default::default()
     })
@@ -437,7 +438,8 @@ async fn input_reaches_the_page_it_names(browser: ferridriver::Browser, cdp: boo
 async fn launch(browser: ferridriver::BrowserType) -> anyhow::Result<ferridriver::Browser> {
   Ok(
     browser
-      .launch(LaunchOptions {
+      .launch()
+      .options(LaunchOptions {
         headless: Some(true),
         ..Default::default()
       })
@@ -842,7 +844,7 @@ async fn a_popup_opened_after_another_step_replaces_the_step_that_opened_it() ->
 
   // The opener's button opens its popup only after a step on the first
   // popup has been recorded, in the popup a viewer selected.
-  let later = opener.wait_for_event("popup", Some(15_000));
+  let later = opener.wait_for_event("popup").timeout(15_000);
   for kind in ["mouse_move", "mouse_down", "mouse_up"] {
     ok(
       &endpoint,

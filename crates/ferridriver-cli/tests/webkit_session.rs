@@ -43,7 +43,8 @@ fn serve() -> anyhow::Result<u16> {
 async fn launch(browser: ferridriver::BrowserType) -> anyhow::Result<ferridriver::Browser> {
   Ok(
     browser
-      .launch(LaunchOptions {
+      .launch()
+      .options(LaunchOptions {
         headless: Some(true),
         ..Default::default()
       })

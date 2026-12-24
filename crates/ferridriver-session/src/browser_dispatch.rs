@@ -319,7 +319,7 @@ pub async fn page_for(browser: &Browser, context: &str) -> ferridriver::Result<A
       return Ok(Page::with_context(any_page, ctx_ref));
     }
   }
-  Box::pin(ctx_ref.new_page()).await
+  ctx_ref.new_page().await
 }
 
 /// How long a target id the context does not know yet is waited for. A
@@ -343,14 +343,11 @@ pub async fn page_with_target_id(browser: &Browser, context: &str, target_id: &s
   let named = |page: &Arc<Page>| !page.is_closed() && &**page.main_frame().id() == target_id;
   // Listening before looking, so a page announced in between is not missed.
   let (announced, mut opened) = tokio::sync::mpsc::unbounded_channel();
-  let listener = ctx_ref.on(
-    "page",
-    Arc::new(move |event| {
-      if let ferridriver::events::ContextEvent::Page(page) = event {
-        let _ = announced.send(page);
-      }
-    }),
-  );
+  let listener = ctx_ref.on("page", move |event| {
+    if let ferridriver::events::ContextEvent::Page(page) = event {
+      let _ = announced.send(page);
+    }
+  });
   let found = async {
     if let Some(page) = ctx_ref.pages().into_iter().find(|page| named(page)) {
       return Some(page);

@@ -1025,11 +1025,11 @@ pub use action::{
   UnrouteBehavior, ViewportConfig, WaitForFunctionOptions, pdf_paper_format_size,
 };
 pub use context::{
-  BrowserContextOptions, FrameSelector, Geolocation, HighlightStyle, HttpCredentials, HttpCredentialsSend,
-  IndexedDbDatabase, IndexedDbIndex, IndexedDbRecord, IndexedDbStore, NameValue, NetworkConditions, NewPageOptions,
-  OpfsEntry, OpfsEntryKind, OriginState, ProxyConfig, RecordHarContent, RecordHarMode, RecordHarOptions, ScreenSize,
-  ServiceWorkerPolicy, StorageState, StorageStateInput, StorageStateOptions, ViewportOption, WebStorageKind,
-  matching_http_credentials,
+  BrowserContextOptions, FrameSelector, Geolocation, GrantPermissionsOptions, HighlightStyle, HttpCredentials,
+  HttpCredentialsSend, IndexedDbDatabase, IndexedDbIndex, IndexedDbRecord, IndexedDbStore, NameValue,
+  NetworkConditions, NewPageOptions, OpfsEntry, OpfsEntryKind, OriginState, ProxyConfig, RecordHarContent,
+  RecordHarMode, RecordHarOptions, RouteOptions, ScreenSize, ServiceWorkerPolicy, StorageState, StorageStateInput,
+  StorageStateOptions, ViewportOption, WebStorageKind, matching_http_credentials,
 };
 pub use launch::{
   AutoConnectOptions, BrowserKind, BrowserSelection, BrowserTypeOptions, ChromiumTransport, ConnectOptions,

@@ -146,12 +146,9 @@ impl EvidenceWatch {
       .into_iter()
       .map(|name| {
         let tx = tx.clone();
-        context.on(
-          name,
-          Arc::new(move |event| {
-            let _ = tx.send(event);
-          }),
-        )
+        context.on(name, move |event| {
+          let _ = tx.send(event);
+        })
       })
       .collect();
 

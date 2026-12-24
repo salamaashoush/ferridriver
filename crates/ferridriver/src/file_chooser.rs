@@ -10,13 +10,9 @@
 //! Usage:
 //!
 //! ```ignore
-//! page.on("filechooser", Arc::new(|event| {
-//!     if let PageEvent::FileChooser(fc) = event {
-//!         let _ = tokio::spawn(async move {
-//!             let _ = fc.set_files(InputFiles::Paths(vec!["/tmp/a.txt".into()]), None).await;
-//!         });
-//!     }
-//! }));
+//! page.on_async(event::FileChooser, |chooser| async move {
+//!     let _ = chooser.set_files(InputFiles::Paths(vec!["/tmp/a.txt".into()]), None).await;
+//! });
 //!
 //! let chooser = page.wait_for_file_chooser(5_000).await?;
 //! chooser.set_files(InputFiles::Paths(vec!["/tmp/a.txt".into()]), None).await?;

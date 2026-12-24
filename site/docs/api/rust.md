@@ -68,7 +68,7 @@ use ferridriver::prelude::*;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let browser = chromium().launch(Default::default()).await?;
+    let browser = chromium().launch().await?;
     let page = browser.new_page_with_url("https://example.com").await?;
     println!("{}", page.title().await?);
     browser.close().await?;

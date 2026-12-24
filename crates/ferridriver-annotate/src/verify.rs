@@ -14,9 +14,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use ferridriver::backend::AnyPage;
 use ferridriver::error::{FerriError, Result};
-use ferridriver::events::{EventCallback, ListenerId, PageEvent};
+use ferridriver::events::{ListenerId, PageEvent};
 use ferridriver::locator::Locator;
 use ferridriver::observed::ObservedFilter;
 use ferridriver::page::Page;
@@ -1795,7 +1794,7 @@ impl<'a> ErrorWatch<'a> {
   fn start(page: &'a Page, since_ms: f64) -> Self {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&seen);
-    let callback: EventCallback = Arc::new(move |event| {
+    let callback = Arc::new(move |event: PageEvent| {
       if let PageEvent::Console(ref msg) = event
         && Duration::from_millis(msg.timestamp()).as_secs_f64() * 1000.0 < since_ms
       {
@@ -1805,12 +1804,13 @@ impl<'a> ErrorWatch<'a> {
         sink.lock().unwrap_or_else(PoisonError::into_inner).push(error);
       }
     });
+    let watch = || {
+      let callback = Arc::clone(&callback);
+      move |event| callback(event)
+    };
     Self {
       page,
-      listeners: [
-        page.on("console", Arc::clone(&callback)),
-        page.on("pageerror", callback),
-      ],
+      listeners: [page.on("console", watch()), page.on("pageerror", watch())],
       seen,
     }
   }
@@ -1876,7 +1876,7 @@ pub(crate) fn is_ignorable_favicon_error(text: &str, location_url: &str) -> bool
 /// page's own viewport and scale factor.
 async fn check_mobile_overflow(page: &Arc<Page>) -> Result<bool> {
   let own = page.viewport_size();
-  if let AnyPage::Cdp(cdp) = page.inner() {
+  if let Some(cdp) = page.inner().as_cdp() {
     cdp
       .override_viewport_briefly(MOBILE_VIEWPORT_WIDTH, MOBILE_VIEWPORT_HEIGHT)
       .await?;
@@ -1890,7 +1890,7 @@ async fn check_mobile_overflow(page: &Arc<Page>) -> Result<bool> {
     page.eval::<bool>(CHECK_DOC_OVERFLOW_JS).await
   }
   .await;
-  if let AnyPage::Cdp(cdp) = page.inner() {
+  if let Some(cdp) = page.inner().as_cdp() {
     cdp.restore_viewport_override().await?;
   } else if let Some((width, height)) = own {
     page.set_viewport_size(width, height).await?;

@@ -86,10 +86,9 @@ impl WorkerJs {
     let saved = crate::bindings::page::SavedCallback::save(ctx, handler);
     crate::bindings::page::with_page_callbacks(ctx, |r| r.insert_object_listener(id, saved))?;
     let pump = ensure_worker_pump(ctx);
-    let callback: std::sync::Arc<dyn Fn(ferridriver::worker::WorkerEvent) + Send + Sync> =
-      std::sync::Arc::new(move |event| {
-        let _ = pump.try_send((id, event));
-      });
+    let callback = move |event: ferridriver::worker::WorkerEvent| {
+      let _ = pump.try_send((id, event));
+    };
     let core = match (once, front) {
       (true, _) => self.inner.events().once(&event, callback),
       (false, true) => self.inner.events().prepend(&event, callback),

@@ -554,26 +554,27 @@ impl ContextRef {
         return Ok(page.clone());
       }
     }
-    Ok(Box::pin(self.new_page()).await?.inner().clone())
+    Ok(self.new_page().await?.inner().clone())
   }
 
-  /// Create a new page in this context.
+  /// Open a page in this context.
+  ///
+  /// Playwright: `browserContext.newPage({ background?: boolean })`.
+  ///
+  /// ```ignore
+  /// let page = context.new_page().await?;
+  /// let beside = context.new_page().background(true).await?;
+  /// ```
   ///
   /// # Errors
   ///
   /// Returns an error if page creation fails.
-  pub async fn new_page(&self) -> Result<Arc<Page>> {
-    Box::pin(self.new_page_with_options(crate::options::NewPageOptions::default())).await
+  #[track_caller]
+  pub fn new_page(&self) -> crate::action::Action<'_, crate::options::NewPageOptions, Arc<Page>> {
+    crate::action::Action::new(move |options| Box::pin(self.open_page(options)))
   }
 
-  /// Create a new page in this context with explicit [`crate::options::NewPageOptions`].
-  ///
-  /// Playwright: `browserContext.newPage({ background?: boolean })` (#44146).
-  ///
-  /// # Errors
-  ///
-  /// Returns an error if page creation fails.
-  pub async fn new_page_with_options(&self, options: crate::options::NewPageOptions) -> Result<Arc<Page>> {
+  async fn open_page(&self, options: crate::options::NewPageOptions) -> Result<Arc<Page>> {
     if self.debugger.is_armed() {
       let location = crate::trace::call_origin_here()
         .location
@@ -1156,9 +1157,22 @@ impl ContextRef {
   ///
   /// An unparseable origin, a permission the engine does not know, or a
   /// failure applying the grant to an open page.
-  pub async fn grant_permissions(&self, permissions: &[String], origin: Option<&str>) -> Result<()> {
-    let origin = origin.map(crate::permissions::origin_of).transpose()?;
-    let added = permissions.to_vec();
+  #[track_caller]
+  pub fn grant_permissions(
+    &self,
+    permissions: impl IntoIterator<Item = impl Into<String>>,
+  ) -> crate::action::Action<'_, crate::options::GrantPermissionsOptions, ()> {
+    let permissions: Vec<String> = permissions.into_iter().map(Into::into).collect();
+    crate::action::Action::new(move |options| Box::pin(self.grant(permissions, options)))
+  }
+
+  async fn grant(&self, permissions: Vec<String>, options: crate::options::GrantPermissionsOptions) -> Result<()> {
+    let origin = options
+      .origin
+      .as_deref()
+      .map(crate::permissions::origin_of)
+      .transpose()?;
+    let added = permissions.clone();
     let params = serde_json::json!({ "permissions": permissions, "origin": origin });
     self
       .traced(

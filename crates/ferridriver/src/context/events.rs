@@ -10,41 +10,63 @@ use super::{ContextRef, bind_source};
 impl ContextRef {
   // ── Context-level events ────────────────────────────────────────────────
 
-  /// Register a context-level event listener. Supported events:
-  /// `'weberror'` (unhandled errors / rejections on any page in this
-  /// context — mirrors Playwright's
-  /// `browserContext.on('weberror', (webError: WebError) => ...)`).
-  pub fn on(&self, event_name: &str, callback: crate::events::ContextEventCallback) -> crate::events::ListenerId {
-    self.events.on(event_name, callback)
+  /// Call `listener` with what each `event` of the context brings. Returns
+  /// an id for [`Self::off`].
+  ///
+  /// ```ignore
+  /// context.on(event::Page, |page| println!("opened {}", page.url()));
+  /// ```
+  pub fn on<K: crate::event::EventKey<crate::events::ContextEvent>>(
+    &self,
+    event: K,
+    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+  ) -> crate::events::ListenerId {
+    self.events.on(event, listener)
   }
 
-  /// One-shot context-level listener — see [`Self::on`].
-  pub fn once(&self, event_name: &str, callback: crate::events::ContextEventCallback) -> crate::events::ListenerId {
-    self.events.once(event_name, callback)
+  /// [`Self::on`] with an async `listener`, each call a task of its own.
+  pub fn on_async<
+    K: crate::event::EventKey<crate::events::ContextEvent>,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+  >(
+    &self,
+    event: K,
+    listener: impl Fn(K::Payload) -> Fut + Send + Sync + 'static,
+  ) -> crate::events::ListenerId {
+    self.events.on_async(event, listener)
   }
 
-  /// Remove a previously registered context-level listener.
+  /// [`Self::on`], for the next `event` alone.
+  pub fn once<K: crate::event::EventKey<crate::events::ContextEvent>>(
+    &self,
+    event: K,
+    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+  ) -> crate::events::ListenerId {
+    self.events.once(event, listener)
+  }
+
+  /// Remove a listener.
   pub fn off(&self, id: crate::events::ListenerId) {
     self.events.off(id);
   }
 
-  /// Node's `prependListener`: run before every listener already
-  /// attached to `event_name`.
-  pub fn prepend_listener(
+  /// Node's `prependListener`: [`Self::on`], ahead of every listener already
+  /// attached to the same event.
+  pub fn prepend_listener<K: crate::event::EventKey<crate::events::ContextEvent>>(
     &self,
-    event_name: &str,
-    callback: crate::events::ContextEventCallback,
+    event: K,
+    listener: impl Fn(K::Payload) + Send + Sync + 'static,
   ) -> crate::events::ListenerId {
-    self.events.prepend(event_name, callback)
+    self.events.prepend(event, listener)
   }
 
   /// Node's `prependOnceListener`.
-  pub fn prepend_once_listener(
+  pub fn prepend_once_listener<K: crate::event::EventKey<crate::events::ContextEvent>>(
     &self,
-    event_name: &str,
-    callback: crate::events::ContextEventCallback,
+    event: K,
+    listener: impl Fn(K::Payload) + Send + Sync + 'static,
   ) -> crate::events::ListenerId {
-    self.events.prepend_once(event_name, callback)
+    self.events.prepend_once(event, listener)
   }
 
   /// Remove every context-level listener.
@@ -86,21 +108,14 @@ impl ContextRef {
     self.events.max_listeners()
   }
 
-  /// Wait for the next context-level event matching `event_name`, with
-  /// `timeout_ms`. Mirrors Playwright's
-  /// `browserContext.waitForEvent(event, options?)`.
-  /// Listens from the call, so an event the caller triggers before
+  /// Wait for the next `event` of the context, for its default timeout unless
+  /// told otherwise. Listens from this call, so what the caller triggers before
   /// awaiting is not missed.
-  ///
-  /// # Errors
-  ///
-  /// Returns an error if the timeout elapses or the event channel is closed.
-  pub fn wait_for_event(
+  pub fn wait_for_event<K: crate::event::EventKey<crate::events::ContextEvent>>(
     &self,
-    event_name: &str,
-    timeout_ms: u64,
-  ) -> impl std::future::Future<Output = Result<crate::events::ContextEvent>> + Send + use<> {
-    self.events.wait_for_event(event_name, timeout_ms)
+    event: K,
+  ) -> crate::events::EventWait<crate::events::ContextEvent, K::Payload> {
+    self.events.wait_for_event(event, self.default_timeout())
   }
 
   // ── Context-level APIs (apply to all pages) ────────────────────────────
@@ -325,7 +340,9 @@ impl ContextRef {
         self.set_cpu_throttling(None).await?;
       }
       if options.extra_http_headers.is_some_and(|headers| !headers.is_empty()) {
-        self.set_extra_http_headers(&rustc_hash::FxHashMap::default()).await?;
+        self
+          .set_extra_http_headers(std::iter::empty::<(String, String)>())
+          .await?;
       }
       if options.http_credentials.is_some() {
         self.set_http_credentials(None).await?;
@@ -379,10 +396,14 @@ impl ContextRef {
   /// # Errors
   ///
   /// Returns an error if re-application fails on any page.
-  pub async fn set_extra_http_headers(&self, headers: &rustc_hash::FxHashMap<String, String>) -> Result<()> {
+  pub async fn set_extra_http_headers(
+    &self,
+    headers: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+  ) -> Result<()> {
+    let headers = headers.into_iter().map(|(name, value)| (name.into(), value.into()));
+    let headers: rustc_hash::FxHashMap<String, String> = headers.collect();
     let names: Vec<&String> = headers.keys().collect();
     let params = serde_json::json!({ "headers": names });
-    let headers = headers.clone();
     self
       .traced(
         "setExtraHTTPHeaders",
@@ -531,6 +552,49 @@ impl ContextRef {
     Ok(())
   }
 
+  /// Answer the requests to URLs `matcher` takes (a glob, a `Regex` or a
+  /// predicate) with `handler`, which must not block: [`Self::route_async`]
+  /// is for one that waits.
+  ///
+  /// ```ignore
+  /// context.route("**/api/user", |route| {
+  ///   let _ = route.fulfill_json(&serde_json::json!({ "name": "Ada" }));
+  /// })
+  /// .times(1)
+  /// .await?;
+  /// ```
+  ///
+  /// # Errors
+  ///
+  /// As [`Self::add_route`].
+  #[track_caller]
+  pub fn route(
+    &self,
+    matcher: impl Into<crate::url_matcher::UrlMatcher>,
+    handler: impl Fn(crate::route::Route) + Send + Sync + 'static,
+  ) -> crate::action::Action<'_, crate::options::RouteOptions, crate::disposable::Disposable> {
+    let matcher = matcher.into();
+    crate::action::Action::new(move |options: crate::options::RouteOptions| {
+      Box::pin(self.add_route(matcher, Arc::new(handler), options.times))
+    })
+  }
+
+  /// [`Self::route`] with an async `handler`, each request a task of its own.
+  ///
+  /// # Errors
+  ///
+  /// As [`Self::add_route`].
+  #[track_caller]
+  pub fn route_async<Fut: std::future::Future<Output = ()> + Send + 'static>(
+    &self,
+    matcher: impl Into<crate::url_matcher::UrlMatcher>,
+    handler: impl Fn(crate::route::Route) -> Fut + Send + Sync + 'static,
+  ) -> crate::action::Action<'_, crate::options::RouteOptions, crate::disposable::Disposable> {
+    self.route(matcher, move |route| {
+      tokio::spawn(handler(route));
+    })
+  }
+
   /// Register a route handler for all pages in this context — current
   /// AND future (the registration lives in the per-context registry and
   /// is re-applied by [`Self::new_page`], matching Playwright's
@@ -546,7 +610,7 @@ impl ContextRef {
   /// # Errors
   ///
   /// Returns an error if the context does not exist or route registration fails.
-  pub async fn route(
+  pub async fn add_route(
     &self,
     matcher: impl Into<crate::url_matcher::UrlMatcher>,
     handler: crate::route::RouteHandler,
@@ -569,7 +633,7 @@ impl ContextRef {
         Box::pin(self.install_context_route(registration)).await?;
         let ctx = self.clone();
         Ok(crate::disposable::Disposable::new(move || async move {
-          ctx.unroute(&matcher, Some(handler_id)).await
+          ctx.remove_route(&matcher, Some(handler_id)).await
         }))
       })
       .await
@@ -594,7 +658,7 @@ impl ContextRef {
       .cloned()
       .unwrap_or_else(crate::url_matcher::UrlMatcher::any);
     let http_disp = self
-      .route(matcher.clone(), Arc::clone(&router).into_route_handler(), None)
+      .add_route(matcher.clone(), Arc::clone(&router).into_route_handler(), None)
       .await?;
     if !router.has_ws_mocks() {
       return Ok(http_disp);
@@ -772,6 +836,16 @@ impl ContextRef {
     Ok(())
   }
 
+  /// Remove every route set for `matcher`. To remove one of several,
+  /// dispose of what [`Self::route`] returned.
+  ///
+  /// # Errors
+  ///
+  /// As [`Self::remove_route`].
+  pub async fn unroute(&self, matcher: impl Into<crate::url_matcher::UrlMatcher>) -> Result<()> {
+    self.remove_route(&matcher.into(), None).await
+  }
+
   /// Remove context-scoped route handlers matching the given matcher
   /// from the registry and from all pages. Page-scoped routes with the
   /// same matcher stay active, matching Playwright where
@@ -783,7 +857,7 @@ impl ContextRef {
   /// With a `handler_id` — [`crate::route::RegisteredRoute::handler_id`]
   /// of the registration to drop — only that one goes, which is what
   /// Playwright's `browserContext.unroute(url, handler)` means.
-  pub async fn unroute(&self, matcher: &crate::url_matcher::UrlMatcher, handler_id: Option<usize>) -> Result<()> {
+  pub async fn remove_route(&self, matcher: &crate::url_matcher::UrlMatcher, handler_id: Option<usize>) -> Result<()> {
     self
       .traced(
         "unroute",

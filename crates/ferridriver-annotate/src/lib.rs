@@ -33,7 +33,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{broadcast, mpsc, watch};
 
-use ferridriver::backend::AnyPage;
 use ferridriver::error::{FerriError, Result};
 use ferridriver::observed::ObservedFilter;
 use ferridriver::page::Page;
@@ -202,7 +201,7 @@ impl AnnotatePageState {
       Arc::clone(&binding),
       Arc::clone(&self.hub),
     ));
-    if let AnyPage::Cdp(cdp) = page.inner() {
+    if let Some(cdp) = page.inner().as_cdp() {
       cdp.abort_task_on_close(worker.abort_handle());
     }
     self.hud = Some(HudSession {
@@ -260,24 +259,21 @@ fn follow_new_tabs(
   let tabs = FollowedTabs::default();
   let (options, on_batch, store) = (binding.options.clone(), binding.on_batch.clone(), hub.store());
   let followed = Arc::clone(&tabs);
-  let listener = context.on(
-    "page",
-    Arc::new(move |event| {
-      let ferridriver::events::ContextEvent::Page(tab) = event else {
-        return;
-      };
-      followed
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(Arc::downgrade(&tab));
-      let (options, on_batch, store) = (options.clone(), on_batch.clone(), Arc::clone(&store));
-      tokio::spawn(async move {
-        if let Err(err) = Box::pin(mount_followed_tab(&tab, options, store, on_batch)).await {
-          tracing::debug!(%err, "cannot annotate the new tab");
-        }
-      });
-    }),
-  );
+  let listener = context.on("page", move |event| {
+    let ferridriver::events::ContextEvent::Page(tab) = event else {
+      return;
+    };
+    followed
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .push(Arc::downgrade(&tab));
+    let (options, on_batch, store) = (options.clone(), on_batch.clone(), Arc::clone(&store));
+    tokio::spawn(async move {
+      if let Err(err) = Box::pin(mount_followed_tab(&tab, options, store, on_batch)).await {
+        tracing::debug!(%err, "cannot annotate the new tab");
+      }
+    });
+  });
   Some((context, listener, tabs))
 }
 

@@ -397,9 +397,9 @@ async fn mcp_2025_11_25_conformance_passes_ferrimock_verify_mcp_01_through_09() 
     report.render_text()
   );
   ensure!(
-    report.proved_count >= 15,
-    "expected substantial proved checks from MCP-01..09, got only {}",
-    report.proved_count
+    report.sampled_ok_count >= 15,
+    "expected substantial passing checks from MCP-01..09, got only {}",
+    report.sampled_ok_count
   );
   Ok(())
 }

@@ -38,16 +38,16 @@ pub struct CdpSendOptions {
 }
 
 /// Callback invoked with a protocol event's `params` object.
-pub type CdpEventCallback = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
+type CdpEventCallback = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
 
 /// Callback invoked for every protocol event on the session with `(method, params)`.
-pub type CdpWildcardCallback = Arc<dyn Fn(String, serde_json::Value) + Send + Sync>;
+type CdpWildcardCallback = Arc<dyn Fn(String, serde_json::Value) + Send + Sync>;
 
 /// Callback handed every event ferridriver has a type for.
 type TypedCallback = Arc<dyn Fn(&CdpEvent) + Send + Sync>;
 
 /// Callback invoked once when the session closes (via `detach()` or transport/target close).
-pub type CdpCloseCallback = Arc<dyn Fn() + Send + Sync>;
+type CdpCloseCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// Identifier returned by [`CdpSession::on`] for [`CdpSession::off`].
 pub type CdpListenerId = u64;
@@ -297,13 +297,13 @@ impl CdpSession {
   /// Register a listener for one protocol event method. The callback
   /// receives the event's `params` object. Mirrors
   /// `cdpSession.on('Network.requestWillBeSent', params => ...)`.
-  pub fn on(&self, method: &str, callback: CdpEventCallback) -> CdpListenerId {
-    self.register_method(method, callback, false)
+  pub fn on(&self, method: &str, callback: impl Fn(serde_json::Value) + Send + Sync + 'static) -> CdpListenerId {
+    self.register_method(method, Arc::new(callback), false)
   }
 
   /// One-shot variant of [`Self::on`].
-  pub fn once(&self, method: &str, callback: CdpEventCallback) -> CdpListenerId {
-    self.register_method(method, callback, true)
+  pub fn once(&self, method: &str, callback: impl Fn(serde_json::Value) + Send + Sync + 'static) -> CdpListenerId {
+    self.register_method(method, Arc::new(callback), true)
   }
 
   /// Have `callback` see every event of this session that [`crate::cdp`] has
@@ -324,42 +324,20 @@ impl CdpSession {
   /// Register a lazy wildcard listener for EVERY protocol event on this
   /// session (Playwright 1.59 `'event'`). Delivers `(method, params)` only
   /// when at least one wildcard subscriber is active.
-  pub fn on_event(&self, callback: CdpWildcardCallback) -> CdpListenerId {
-    self.register_wildcard(callback, false)
+  pub fn on_event(&self, callback: impl Fn(String, serde_json::Value) + Send + Sync + 'static) -> CdpListenerId {
+    self.register_wildcard(Arc::new(callback), false)
   }
 
   /// One-shot variant of [`Self::on_event`].
-  pub fn once_event(&self, callback: CdpWildcardCallback) -> CdpListenerId {
-    self.register_wildcard(callback, true)
-  }
-
-  /// Listener for EVERY protocol event on this session. The callback
-  /// receives the `{ method, params }` envelope (Playwright's `'event'`
-  /// wildcard, `client/cdpSession.ts:33`).
-  pub fn on_any(&self, callback: CdpEventCallback) -> CdpListenerId {
-    self.on_event(Arc::new(move |method, params| {
-      callback(serde_json::json!({ "method": method, "params": params }));
-    }))
-  }
-
-  /// One-shot variant of [`Self::on_any`].
-  pub fn once_any(&self, callback: CdpEventCallback) -> CdpListenerId {
-    self.once_event(Arc::new(move |method, params| {
-      callback(serde_json::json!({ "method": method, "params": params }));
-    }))
+  pub fn once_event(&self, callback: impl Fn(String, serde_json::Value) + Send + Sync + 'static) -> CdpListenerId {
+    self.register_wildcard(Arc::new(callback), true)
   }
 
   /// Register a lifecycle listener invoked once when this session closes
   /// (either via [`Self::detach`] or because the underlying target/transport
   /// closed). Mirrors Playwright 1.59's `cdpSession.on('close', ...)`.
-  pub fn on_close(&self, callback: CdpCloseCallback) -> CdpListenerId {
-    self.register_close(callback)
-  }
-
-  /// One-shot variant of [`Self::on_close`] (equivalent since `'close'`
-  /// fires at most once).
-  pub fn once_close(&self, callback: CdpCloseCallback) -> CdpListenerId {
-    self.register_close(callback)
+  pub fn on_close(&self, callback: impl Fn() + Send + Sync + 'static) -> CdpListenerId {
+    self.register_close(Arc::new(callback))
   }
 
   /// Subscribe to the idempotent `'close'` broadcast notification.
@@ -762,9 +740,9 @@ mod tests {
     let (session, dispatcher) = test_session("sess-close-1");
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count_cb = Arc::clone(&count);
-    session.on_close(Arc::new(move || {
+    session.on_close(move || {
       count_cb.fetch_add(1, Ordering::SeqCst);
-    }));
+    });
     let mut close_rx = session.subscribe_close();
     assert!(!session.is_closed());
 
@@ -796,13 +774,13 @@ mod tests {
     let removed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     let fired_cb = Arc::clone(&fired);
-    session.once_close(Arc::new(move || {
+    session.on_close(move || {
       fired_cb.fetch_add(1, Ordering::SeqCst);
-    }));
+    });
     let removed_cb = Arc::clone(&removed);
-    let removed_id = session.on_close(Arc::new(move || {
+    let removed_id = session.on_close(move || {
       removed_cb.fetch_add(1, Ordering::SeqCst);
-    }));
+    });
     session.off(removed_id);
 
     let mut close_rx = session.subscribe_close();
@@ -824,12 +802,9 @@ mod tests {
 
     let method_seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
     let method_seen_cb = Arc::clone(&method_seen);
-    session.on(
-      "Page.loadEventFired",
-      Arc::new(move |params| {
-        method_seen_cb.lock().unwrap().push(params);
-      }),
-    );
+    session.on("Page.loadEventFired", move |params| {
+      method_seen_cb.lock().unwrap().push(params);
+    });
     // Method-only subscription keeps wildcard fast-path disabled.
     assert!(!session.inner.has_wildcard.load(Ordering::Acquire));
 
@@ -841,14 +816,14 @@ mod tests {
     // Subscribe wildcard 'event' (both persistent and once).
     let wild_seen = Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
     let wild_seen_cb = Arc::clone(&wild_seen);
-    let wild_id = session.on_event(Arc::new(move |method, params| {
+    let wild_id = session.on_event(move |method, params| {
       wild_seen_cb.lock().unwrap().push((method, params));
-    }));
+    });
     let once_seen = Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
     let once_seen_cb = Arc::clone(&once_seen);
-    session.once_event(Arc::new(move |method, params| {
+    session.once_event(move |method, params| {
       once_seen_cb.lock().unwrap().push((method, params));
-    }));
+    });
     assert!(session.inner.has_wildcard.load(Ordering::Acquire));
 
     dispatcher.dispatch_message(

@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context as _;
 use ferridriver::backend::BackendKind;
-use ferridriver::options::{BrowserKind, ConnectOverCdpOptions, LaunchPlan};
+use ferridriver::options::{BrowserKind, LaunchPlan};
 use ferridriver::state::{BrowserState, ConnectMode};
 use ferridriver::{Browser, BrowserType};
 use ferridriver_annotate::{
@@ -295,21 +295,17 @@ async fn acquire_browser(
   kind: BrowserKind,
 ) -> anyhow::Result<AcquiredBrowser> {
   let (browser, owns_browser, fallback_ws) = if let Some(ref ws_url) = args.ws_endpoint {
-    let browser = Box::pin(
-      BrowserType::with_backend(BrowserKind::Chromium, BackendKind::CdpWs)
-        .connect_over_cdp(ws_url, ConnectOverCdpOptions::default()),
-    )
-    .await
-    .with_context(|| format!("connecting to CDP endpoint {ws_url}"))?;
+    let browser = BrowserType::with_backend(BrowserKind::Chromium, BackendKind::CdpWs)
+      .connect_over_cdp(ws_url)
+      .await
+      .with_context(|| format!("connecting to CDP endpoint {ws_url}"))?;
     (browser, false, Some(ws_url.clone()))
   } else if let Some(ref session_id) = args.attach {
     let ws_url = resolve_session_cdp_ws(session_id).await?;
-    let browser = Box::pin(
-      BrowserType::with_backend(BrowserKind::Chromium, BackendKind::CdpWs)
-        .connect_over_cdp(&ws_url, ConnectOverCdpOptions::default()),
-    )
-    .await
-    .with_context(|| format!("connecting to session '{session_id}' at {ws_url}"))?;
+    let browser = BrowserType::with_backend(BrowserKind::Chromium, BackendKind::CdpWs)
+      .connect_over_cdp(&ws_url)
+      .await
+      .with_context(|| format!("connecting to session '{session_id}' at {ws_url}"))?;
     (browser, false, Some(ws_url))
   } else if args.auto_connect {
     let channel = args.browser_channel.clone().unwrap_or_else(|| "chrome".to_string());

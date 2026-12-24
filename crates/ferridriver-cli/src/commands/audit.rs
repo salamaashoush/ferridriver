@@ -218,7 +218,8 @@ async fn run_live_standalone(
   };
 
   let browser = ferridriver::BrowserType::with_backend(selection.browser, selection.backend)
-    .launch(launch_opts)
+    .launch()
+    .options(launch_opts)
     .await
     .with_context(|| format!("launching {} for audit", selection.browser.name()))?;
 

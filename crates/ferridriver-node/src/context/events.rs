@@ -132,20 +132,20 @@ impl ContextEventArg {
 
 /// Lower a JS listener `Function<'_>` (which is `!Send` because it
 /// holds a raw NAPI value pointer) into a pure-Send
-/// [`ferridriver::events::ContextEventCallback`].
+/// [`ferridriver::ContextRef::on`] listener.
 pub(super) fn build_context_event_callback(
   listener: &napi::bindgen_prelude::Function<'_, ContextEventArg, ()>,
-) -> Result<ferridriver::events::ContextEventCallback> {
+) -> Result<impl Fn(ferridriver::events::ContextEvent) + Send + Sync + use<>> {
   let tsfn = listener
     .build_threadsafe_function()
     .callee_handled::<false>()
     .weak::<true>()
     .max_queue_size::<0>()
     .build()?;
-  Ok(std::sync::Arc::new(move |ev| {
+  Ok(move |ev: ferridriver::events::ContextEvent| {
     tsfn.call(
       ContextEventArg::from_event(ev),
       napi::threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
     );
-  }))
+  })
 }

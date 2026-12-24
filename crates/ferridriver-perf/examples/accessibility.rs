@@ -15,7 +15,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .nth(1)
     .unwrap_or_else(|| "http://127.0.0.1:8732/rich/".into());
   let browser = ferridriver::browser_type::chromium()
-    .launch(ferridriver::options::LaunchOptions {
+    .launch()
+    .options(ferridriver::options::LaunchOptions {
       headless: Some(true),
       ..Default::default()
     })

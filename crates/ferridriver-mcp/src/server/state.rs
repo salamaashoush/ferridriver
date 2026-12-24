@@ -590,6 +590,11 @@ impl SharedState {
     self.inner.read().await.list_instances()
   }
 
+  /// Every context with the URL and title its pages answer.
+  pub(crate) async fn list_contexts(&self) -> Vec<ferridriver::state::ContextInfo> {
+    BrowserState::list_contexts(&self.inner).await
+  }
+
   /// Whether this server started the browser of `instance`, rather than attach to it.
   pub(crate) async fn instance_is_launched(&self, instance: &str) -> bool {
     let instances = self.list_instances().await;

@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use crate::backend::AnyPage;
 use crate::error::Result;
-use crate::events::{EventEmitter, PageEvent};
+use crate::event::{self, EventKey};
+use crate::events::{EventEmitter, EventWait, PageEvent};
 use crate::frame::Frame;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -52,25 +53,45 @@ impl Page {
     self.inner.events()
   }
 
-  /// Subscribe to page events. Calls the callback for each matching event.
-  /// Returns a `ListenerId` for later removal with `off()`.
+  /// Call `listener` with what each `event` brings. Returns an id for
+  /// [`Self::off`].
   ///
   /// ```ignore
-  /// let id = page.on("response", Arc::new(|event| {
-  ///     if let PageEvent::Response(r) = event {
-  ///         println!("Response: {} {}", r.status, r.url);
-  ///     }
-  /// }));
+  /// page.on(event::Response, |response| println!("{} {}", response.status(), response.url()));
   /// ```
-  pub fn on(&self, event_name: &str, callback: crate::events::EventCallback) -> crate::events::ListenerId {
-    self.lazy_enable_for_event(event_name);
-    self.inner.events().on(event_name, callback)
+  pub fn on<K: EventKey<PageEvent>>(
+    &self,
+    event: K,
+    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+  ) -> crate::events::ListenerId {
+    self.lazy_enable_for_event(event.name());
+    self.inner.events().on(event, listener)
   }
 
-  /// Subscribe to a single event, then auto-remove the listener.
-  pub fn once(&self, event_name: &str, callback: crate::events::EventCallback) -> crate::events::ListenerId {
-    self.lazy_enable_for_event(event_name);
-    self.inner.events().once(event_name, callback)
+  /// [`Self::on`] with an async `listener`, each call a task of its own.
+  ///
+  /// ```ignore
+  /// page.on_async(event::Dialog, |dialog| async move {
+  ///   let _ = dialog.accept(None).await;
+  /// });
+  /// ```
+  pub fn on_async<K: EventKey<PageEvent>, Fut: std::future::Future<Output = ()> + Send + 'static>(
+    &self,
+    event: K,
+    listener: impl Fn(K::Payload) -> Fut + Send + Sync + 'static,
+  ) -> crate::events::ListenerId {
+    self.lazy_enable_for_event(event.name());
+    self.inner.events().on_async(event, listener)
+  }
+
+  /// [`Self::on`], for the next `event` alone.
+  pub fn once<K: EventKey<PageEvent>>(
+    &self,
+    event: K,
+    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+  ) -> crate::events::ListenerId {
+    self.lazy_enable_for_event(event.name());
+    self.inner.events().once(event, listener)
   }
 
   /// Some events depend on a backend command being fired (file
@@ -309,23 +330,23 @@ impl Page {
 
   /// Node's `prependListener`: run before every listener already
   /// attached to `event_name`.
-  pub fn prepend_listener(
+  pub fn prepend_listener<K: EventKey<PageEvent>>(
     &self,
-    event_name: &str,
-    callback: crate::events::EventCallback,
+    event: K,
+    listener: impl Fn(K::Payload) + Send + Sync + 'static,
   ) -> crate::events::ListenerId {
-    self.lazy_enable_for_event(event_name);
-    self.inner.events().prepend(event_name, callback)
+    self.lazy_enable_for_event(event.name());
+    self.inner.events().prepend(event, listener)
   }
 
   /// Node's `prependOnceListener`.
-  pub fn prepend_once_listener(
+  pub fn prepend_once_listener<K: EventKey<PageEvent>>(
     &self,
-    event_name: &str,
-    callback: crate::events::EventCallback,
+    event: K,
+    listener: impl Fn(K::Payload) + Send + Sync + 'static,
   ) -> crate::events::ListenerId {
-    self.lazy_enable_for_event(event_name);
-    self.inner.events().prepend_once(event_name, callback)
+    self.lazy_enable_for_event(event.name());
+    self.inner.events().prepend_once(event, listener)
   }
 
   /// Node's `listenerCount(type)`.
@@ -400,52 +421,44 @@ impl Page {
     }
   }
 
-  /// Wait for a specific event (by name) with timeout. Listens from the
-  /// call, so an event the caller triggers before awaiting is not missed.
-  ///
-  /// # Errors
-  ///
-  /// Returns an error if the event does not occur within the timeout.
-  pub fn wait_for_event(
-    &self,
-    event_name: &str,
-    timeout_ms: Option<u64>,
-  ) -> impl std::future::Future<Output = Result<PageEvent>> + Send + use<> {
-    self
-      .inner
-      .events()
-      .wait_for_event(event_name, timeout_ms.unwrap_or_else(|| self.default_timeout()))
-  }
-
-  /// Arm a waiter for `event_name`, run `action`, then resolve with the
-  /// event and the action's result. The subscription is registered
-  /// before `action` runs, so an event fired by the action can't be
-  /// missed — the wait-for-event + trigger pattern without the race:
+  /// Wait for the next `event`, for the page's default timeout unless told
+  /// otherwise. Listens from this call, so what the caller triggers before
+  /// awaiting is not missed.
   ///
   /// ```ignore
-  /// let (event, ()) = page.expect_event("download", || page.click("#export")).await?;
+  /// let download = page.wait_for_event(event::Download).timeout(5_000);
+  /// page.click("#export").await?;
+  /// download.await?.save_as("report.csv").await?;
   /// ```
+  pub fn wait_for_event<K: EventKey<PageEvent>>(&self, event: K) -> EventWait<PageEvent, K::Payload> {
+    self.lazy_enable_for_event(event.name());
+    self.inner.events().wait_for_event(event, self.default_timeout())
+  }
+
+  /// Listen for `event`, run `action`, and answer with what the event
+  /// brought and what the action did, as Playwright's `Promise.all` of the
+  /// two:
   ///
-  /// Typed wrappers exist for the common events ([`Self::expect_download`],
-  /// [`Self::expect_dialog`], [`Self::expect_console`], ...).
+  /// ```ignore
+  /// let (download, ()) = page.expect_event(event::Download, || page.click("#export")).await?;
+  /// ```
   ///
   /// # Errors
   ///
   /// Returns the action's error if it fails, or a timeout error when the
   /// event does not arrive within the page's default timeout.
-  pub async fn expect_event<F, Fut, R>(&self, event_name: &str, action: F) -> Result<(PageEvent, R)>
+  pub async fn expect_event<K, F, Fut, R>(&self, event: K, action: F) -> Result<(K::Payload, R)>
   where
+    K: EventKey<PageEvent>,
     F: FnOnce() -> Fut,
     Fut: std::future::IntoFuture<Output = Result<R>>,
   {
-    // Subscribes synchronously at the call — armed before the action.
-    let waiter = self.inner.events().wait_for_event(event_name, self.default_timeout());
+    let next = self.wait_for_event(event);
     let result = action().await?;
-    let event = waiter.await?;
-    Ok((event, result))
+    Ok((next.await?, result))
   }
 
-  /// [`Self::expect_event`] for `download`, yielding the [`crate::download::Download`].
+  /// [`Self::expect_event`] for the download `action` starts.
   ///
   /// # Errors
   ///
@@ -455,15 +468,10 @@ impl Page {
     F: FnOnce() -> Fut,
     Fut: std::future::IntoFuture<Output = Result<R>>,
   {
-    match self.expect_event("download", action).await? {
-      (PageEvent::Download(download), r) => Ok((download, r)),
-      _ => Err(crate::error::FerriError::Backend(
-        "expect_download: waiter resolved with a non-download event".into(),
-      )),
-    }
+    self.expect_event(event::Download, action).await
   }
 
-  /// [`Self::expect_event`] for `popup`, yielding the page `action` opened.
+  /// [`Self::expect_event`] for the page `action` opens.
   ///
   /// # Errors
   ///
@@ -473,15 +481,10 @@ impl Page {
     F: FnOnce() -> Fut,
     Fut: std::future::IntoFuture<Output = Result<R>>,
   {
-    match self.expect_event("popup", action).await? {
-      (PageEvent::Popup(popup), r) => Ok((popup, r)),
-      _ => Err(crate::error::FerriError::Backend(
-        "expect_popup: waiter resolved with a non-popup event".into(),
-      )),
-    }
+    self.expect_event(event::Popup, action).await
   }
 
-  /// [`Self::expect_event`] for `dialog`, yielding the live [`crate::dialog::Dialog`].
+  /// [`Self::expect_event`] for the dialog `action` opens.
   ///
   /// # Errors
   ///
@@ -491,15 +494,10 @@ impl Page {
     F: FnOnce() -> Fut,
     Fut: std::future::IntoFuture<Output = Result<R>>,
   {
-    match self.expect_event("dialog", action).await? {
-      (PageEvent::Dialog(dialog), r) => Ok((dialog, r)),
-      _ => Err(crate::error::FerriError::Backend(
-        "expect_dialog: waiter resolved with a non-dialog event".into(),
-      )),
-    }
+    self.expect_event(event::Dialog, action).await
   }
 
-  /// [`Self::expect_event`] for `console`, yielding the [`crate::console_message::ConsoleMessage`].
+  /// [`Self::expect_event`] for what `action` has the page log.
   ///
   /// # Errors
   ///
@@ -509,16 +507,10 @@ impl Page {
     F: FnOnce() -> Fut,
     Fut: std::future::IntoFuture<Output = Result<R>>,
   {
-    match self.expect_event("console", action).await? {
-      (PageEvent::Console(message), r) => Ok((message, r)),
-      _ => Err(crate::error::FerriError::Backend(
-        "expect_console: waiter resolved with a non-console event".into(),
-      )),
-    }
+    self.expect_event(event::Console, action).await
   }
 
-  /// [`Self::expect_event`] for `filechooser`, yielding the live
-  /// [`crate::file_chooser::FileChooser`].
+  /// [`Self::expect_event`] for the file chooser `action` opens.
   ///
   /// # Errors
   ///
@@ -528,15 +520,10 @@ impl Page {
     F: FnOnce() -> Fut,
     Fut: std::future::IntoFuture<Output = Result<R>>,
   {
-    match self.expect_event("filechooser", action).await? {
-      (PageEvent::FileChooser(chooser), r) => Ok((chooser, r)),
-      _ => Err(crate::error::FerriError::Backend(
-        "expect_file_chooser: waiter resolved with a non-filechooser event".into(),
-      )),
-    }
+    self.expect_event(event::FileChooser, action).await
   }
 
-  /// [`Self::expect_event`] for `request`, yielding the [`crate::network::Request`].
+  /// [`Self::expect_event`] for the request `action` makes.
   ///
   /// # Errors
   ///
@@ -546,15 +533,10 @@ impl Page {
     F: FnOnce() -> Fut,
     Fut: std::future::IntoFuture<Output = Result<R>>,
   {
-    match self.expect_event("request", action).await? {
-      (PageEvent::Request(request), r) => Ok((request, r)),
-      _ => Err(crate::error::FerriError::Backend(
-        "expect_request: waiter resolved with a non-request event".into(),
-      )),
-    }
+    self.expect_event(event::Request, action).await
   }
 
-  /// [`Self::expect_event`] for `response`, yielding the [`crate::network::Response`].
+  /// [`Self::expect_event`] for the response to what `action` requests.
   ///
   /// # Errors
   ///
@@ -564,15 +546,10 @@ impl Page {
     F: FnOnce() -> Fut,
     Fut: std::future::IntoFuture<Output = Result<R>>,
   {
-    match self.expect_event("response", action).await? {
-      (PageEvent::Response(response), r) => Ok((response, r)),
-      _ => Err(crate::error::FerriError::Backend(
-        "expect_response: waiter resolved with a non-response event".into(),
-      )),
-    }
+    self.expect_event(event::Response, action).await
   }
 
-  /// [`Self::expect_event`] for `websocket`, yielding the [`crate::network::WebSocket`].
+  /// [`Self::expect_event`] for the `WebSocket` `action` opens.
   ///
   /// # Errors
   ///
@@ -582,15 +559,10 @@ impl Page {
     F: FnOnce() -> Fut,
     Fut: std::future::IntoFuture<Output = Result<R>>,
   {
-    match self.expect_event("websocket", action).await? {
-      (PageEvent::WebSocket(ws), r) => Ok((ws, r)),
-      _ => Err(crate::error::FerriError::Backend(
-        "expect_websocket: waiter resolved with a non-websocket event".into(),
-      )),
-    }
+    self.expect_event(event::WebSocket, action).await
   }
 
-  /// [`Self::expect_event`] for `pageerror`, yielding the [`crate::web_error::WebError`].
+  /// [`Self::expect_event`] for the error `action` has the page throw.
   ///
   /// # Errors
   ///
@@ -600,62 +572,29 @@ impl Page {
     F: FnOnce() -> Fut,
     Fut: std::future::IntoFuture<Output = Result<R>>,
   {
-    match self.expect_event("pageerror", action).await? {
-      (PageEvent::PageError(error), r) => Ok((error, r)),
-      _ => Err(crate::error::FerriError::Backend(
-        "expect_page_error: waiter resolved with a non-pageerror event".into(),
-      )),
-    }
+    self.expect_event(event::PageError, action).await
   }
 
-  /// Wait for a network request matching a URL pattern. Listens from the
-  /// call, so a request the caller triggers before awaiting is not missed.
-  ///
-  /// # Errors
-  ///
-  /// Returns an error if no matching request occurs within the timeout.
+  /// Wait for a request to a URL that `matcher` takes: a glob, a `Regex`, or
+  /// a predicate. Listens from this call, so what the caller triggers before
+  /// awaiting is not missed.
   pub fn wait_for_request(
     &self,
-    matcher: crate::url_matcher::UrlMatcher,
-    timeout_ms: Option<u64>,
-  ) -> impl std::future::Future<Output = Result<crate::network::Request>> + Send + use<> {
-    let event = self.inner.events().wait_for(
-      move |e| matches!(e, PageEvent::Request(r) if matcher.matches(r.url())),
-      timeout_ms.unwrap_or_else(|| self.default_timeout()),
-    );
-    async move {
-      match event.await? {
-        PageEvent::Request(r) => Ok(r),
-        _ => Err(crate::error::FerriError::backend(
-          "event wait returned unexpected event type",
-        )),
-      }
-    }
+    matcher: impl Into<crate::url_matcher::UrlMatcher>,
+  ) -> EventWait<PageEvent, crate::network::Request> {
+    let matcher = matcher.into();
+    let request = self.wait_for_event(event::Request);
+    request.matching(move |request| matcher.matches(request.url()))
   }
 
-  /// Wait for a network response matching a URL pattern. Listens from the
-  /// call, so a response the caller triggers before awaiting is not missed.
-  ///
-  /// # Errors
-  ///
-  /// Returns an error if no matching response occurs within the timeout.
+  /// [`Self::wait_for_request`] for a response.
   pub fn wait_for_response(
     &self,
-    matcher: crate::url_matcher::UrlMatcher,
-    timeout_ms: Option<u64>,
-  ) -> impl std::future::Future<Output = Result<crate::network::Response>> + Send + use<> {
-    let event = self.inner.events().wait_for(
-      move |e| matches!(e, PageEvent::Response(r) if matcher.matches(r.url())),
-      timeout_ms.unwrap_or_else(|| self.default_timeout()),
-    );
-    async move {
-      match event.await? {
-        PageEvent::Response(r) => Ok(r),
-        _ => Err(crate::error::FerriError::backend(
-          "event wait returned unexpected event type",
-        )),
-      }
-    }
+    matcher: impl Into<crate::url_matcher::UrlMatcher>,
+  ) -> EventWait<PageEvent, crate::network::Response> {
+    let matcher = matcher.into();
+    let response = self.wait_for_event(event::Response);
+    response.matching(move |response| matcher.matches(response.url()))
   }
 
   // ── Dialog handling ─────────────────────────────────────────────────────

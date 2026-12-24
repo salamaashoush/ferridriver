@@ -373,6 +373,16 @@ impl AnyPage {
     }
   }
 
+  /// The page as Chromium's protocol has it, or `None` in another browser.
+  #[must_use]
+  pub fn as_cdp(&self) -> Option<&cdp::CdpPage> {
+    match self {
+      AnyPage::Cdp(page) => Some(page),
+      #[cfg(any(feature = "webkit", feature = "firefox", feature = "webdriver"))]
+      _ => None,
+    }
+  }
+
   /// The backend kind this page lives on. Used by action paths that
   /// branch per-backend (e.g. `tap` needs a CDP-only native touch API
   /// and returns `FerriError::Unsupported` on `BiDi` / `WebKit` where

@@ -16,11 +16,9 @@
 //! Usage:
 //!
 //! ```ignore
-//! page.on("pageerror", Arc::new(|event| {
-//!     if let PageEvent::PageError(err) = event {
-//!         eprintln!("[{}] {}\n{}", err.error().name, err.error().message, err.error().stack);
-//!     }
-//! }));
+//! page.on(event::PageError, |error| {
+//!     eprintln!("[{}] {}\n{}", error.error().name, error.error().message, error.error().stack);
+//! });
 //! ```
 
 use std::sync::Arc;

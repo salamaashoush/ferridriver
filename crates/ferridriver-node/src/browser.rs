@@ -93,19 +93,19 @@ impl napi::bindgen_prelude::ToNapiValue for BrowserEventArg {
 
 fn build_browser_event_callback(
   listener: &napi::bindgen_prelude::Function<'_, BrowserEventArg, ()>,
-) -> Result<ferridriver::events::BrowserEventCallback> {
+) -> Result<impl Fn(ferridriver::events::BrowserEvent) + Send + Sync + use<>> {
   let tsfn = listener
     .build_threadsafe_function()
     .callee_handled::<false>()
     .weak::<true>()
     .max_queue_size::<0>()
     .build()?;
-  Ok(std::sync::Arc::new(move |ev| {
+  Ok(move |ev: ferridriver::events::BrowserEvent| {
     tsfn.call(
       BrowserEventArg::from_event(ev),
       napi::threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
     );
-  }))
+  })
 }
 
 #[napi]
@@ -269,7 +269,7 @@ impl Browser {
   ) -> Result<napi::bindgen_prelude::AsyncBlock<BrowserEventArg>> {
     let timeout = crate::types::f64_to_u64(timeout_ms.unwrap_or(30000.0));
     // Listening from the call, before the promise is returned.
-    let next = self.inner.wait_for_event(&event, timeout);
+    let next = self.inner.wait_for_event(&event).timeout(timeout);
     napi::bindgen_prelude::AsyncBlockBuilder::new(
       async move { Ok(BrowserEventArg::from_event(next.await.into_napi()?)) },
     )

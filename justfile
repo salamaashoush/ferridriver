@@ -97,6 +97,9 @@ lint-browsers:
   for browsers in "" firefox webkit webdriver; do \
     cargo check -p ferridriver --no-default-features --features "$browsers" --config 'build.warnings="deny"' || exit 1; \
   done
+  cargo check -p ferridriver-session -p ferridriver-annotate -p ferridriver-audits -p ferridriver-codegen \
+    -p ferridriver-viewer -p ferridriver-script -p ferridriver-test -p ferridriver-bdd -p ferridriver-mcp \
+    --config 'build.warnings="deny"'
 
 # Format check
 fmt:

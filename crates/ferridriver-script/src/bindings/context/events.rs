@@ -190,7 +190,7 @@ impl BrowserContextJs {
     let tx = ensure_context_event_pump(ctx);
     let id_slot = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let id_slot_cb = Arc::clone(&id_slot);
-    let callback: ferridriver::events::ContextEventCallback = Arc::new(move |ev: ferridriver::events::ContextEvent| {
+    let callback = move |ev: ferridriver::events::ContextEvent| {
       let id = id_slot_cb.load(std::sync::atomic::Ordering::Relaxed);
       let msg = ContextEventMsg::Event {
         id,
@@ -204,7 +204,7 @@ impl BrowserContextJs {
           "context event pump full (VM idle between scripts?); dropping event"
         );
       }
-    });
+    };
     let id = match (once, front) {
       (false, false) => self.inner.on(event, callback),
       (true, false) => self.inner.once(event, callback),
@@ -354,7 +354,7 @@ impl BrowserContextJs {
       }
       let timeout = timeout_ms.map_or_else(|| self.inner.default_timeout(), crate::bindings::convert::ms_f64_to_u64);
       let armed = match predicate {
-        None => ContextWait::Next(Box::pin(self.inner.wait_for_event(&event, timeout))),
+        None => ContextWait::Next(self.inner.wait_for_event(&event).timeout(timeout).into_future()),
         Some(predicate) => ContextWait::Matching(self.inner.events().subscribe(), predicate),
       };
       Ok((timeout, armed))

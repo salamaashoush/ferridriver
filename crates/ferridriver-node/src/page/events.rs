@@ -199,12 +199,12 @@ impl Page {
       .max_queue_size::<0>()
       .build()?;
     let page = Arc::clone(&self.inner);
-    let callback: ferridriver::events::EventCallback = std::sync::Arc::new(move |ev| {
+    let callback = move |ev: ferridriver::events::PageEvent| {
       tsfn.call(
         live_event_arg(&page, ev),
         napi::threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
       );
-    });
+    };
     let id = match (once, front) {
       (false, false) => self.inner.on(event, callback),
       (true, false) => self.inner.once(event, callback),

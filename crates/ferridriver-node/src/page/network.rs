@@ -43,7 +43,7 @@ impl Page {
     napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
       let matcher = prepared.spec.build()?;
       let disposable = inner
-        .route(matcher, prepared.handler, prepared.times)
+        .add_route(matcher, prepared.handler, prepared.times)
         .await
         .map_err(crate::error::to_napi)?;
       Ok(crate::disposable::Disposable::wrap(disposable))
@@ -100,7 +100,7 @@ impl Page {
       for spec in unroute.specs {
         let m = spec.build()?;
         inner
-          .unroute(&m, unroute.handler_id)
+          .remove_route(&m, unroute.handler_id)
           .await
           .map_err(crate::error::to_napi)?;
       }

@@ -2,7 +2,6 @@
 //! Does 20 test cycles: ctx+page+navigate+click+text+close.
 
 use ferridriver::chromium;
-use ferridriver::options::LaunchOptions;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -14,7 +13,7 @@ async fn main() -> anyhow::Result<()> {
   // Launch 4 browsers in parallel.
   let mut browsers = Vec::new();
   let handles: Vec<_> = (0..4)
-    .map(|_| tokio::spawn(chromium().launch(LaunchOptions::default())))
+    .map(|_| tokio::spawn(chromium().launch().into_future()))
     .collect();
   for h in handles {
     browsers.push(Arc::new(h.await??));

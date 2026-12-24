@@ -117,6 +117,17 @@ macro_rules! action_setter {
       }
     }
   };
+  // Whole numbers are taken as they are: through `Into`, a bare literal is
+  // an `i32` and does not convert.
+  ($opts:path, num $name:ident, $ty:ty) => {
+    impl<T> Action<'_, $opts, T> {
+      #[doc = concat!("Set the `", stringify!($name), "` option.")]
+      pub fn $name(mut self, value: $ty) -> Self {
+        self.opts.$name = Some(value);
+        self
+      }
+    }
+  };
   ($opts:path, vec $name:ident, $ty:ty) => {
     impl<T> Action<'_, $opts, T> {
       #[doc = concat!("Set the `", stringify!($name), "` option.")]
@@ -155,6 +166,21 @@ macro_rules! action_setter {
       }
     }
   };
+  // Maps of text to text: accept any iterator of pairs, a map or an array.
+  ($opts:path, pairs $name:ident, $ty:ty) => {
+    impl<T> Action<'_, $opts, T> {
+      #[doc = concat!("Set the `", stringify!($name), "` option.")]
+      pub fn $name(mut self, value: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>) -> Self {
+        self.opts.$name = Some(
+          value
+            .into_iter()
+            .map(|(name, value)| (name.into(), value.into()))
+            .collect(),
+        );
+        self
+      }
+    }
+  };
   // For fields whose name would collide with a Rust method-naming
   // convention (`is_*` setters taking `self` by value trip
   // `clippy::wrong_self_convention`).
@@ -175,6 +201,58 @@ macro_rules! action_options {
   };
 }
 
+action_options!(crate::options::LaunchOptions {
+  opt headless: bool,
+  opt executable_path: String,
+  strs args: String,
+  vec extensions: std::path::PathBuf,
+  opt channel: String,
+  pairs env: String,
+  ms slow_mo: u64,
+  ms timeout: u64,
+  opt downloads_path: std::path::PathBuf,
+  opt ignore_default_args: crate::options::IgnoreDefaultArgs,
+  opt chromium_sandbox: bool,
+  opt firefox_user_prefs: rustc_hash::FxHashMap<String, serde_json::Value>,
+  opt proxy: crate::options::ProxyConfig,
+  opt traces_dir: std::path::PathBuf,
+});
+
+action_options!(crate::options::ConnectOptions {
+  pairs headers: String,
+  ms slow_mo: u64,
+  ms timeout: u64,
+  opt expose_network: String,
+  opt capabilities: serde_json::Value,
+});
+
+action_options!(crate::options::ConnectOverCdpOptions {
+  pairs headers: String,
+  ms slow_mo: u64,
+  ms timeout: u64,
+  opt artifacts_dir: std::path::PathBuf,
+  raw no_defaults: bool,
+  named local is_local: bool,
+});
+
+action_options!(crate::options::LaunchPersistentContextOptions {
+  raw launch: crate::options::LaunchOptions,
+  raw context: crate::options::BrowserContextOptions,
+});
+
+action_options!(crate::options::NewPageOptions {
+  raw background: bool,
+  raw window: bool,
+});
+
+action_options!(crate::options::RouteOptions {
+  num times: u32,
+});
+
+action_options!(crate::options::GrantPermissionsOptions {
+  opt origin: String,
+});
+
 action_options!(crate::options::GotoOptions {
   opt wait_until: crate::options::LoadState,
   ms timeout: u64,
@@ -182,13 +260,13 @@ action_options!(crate::options::GotoOptions {
 
 action_options!(crate::options::ClickOptions {
   opt button: crate::options::MouseButton,
-  opt click_count: u32,
+  num click_count: u32,
   ms delay: u64,
   opt force: bool,
   vec modifiers: crate::options::Modifier,
   opt no_wait_after: bool,
   opt position: crate::options::Point,
-  opt steps: u32,
+  num steps: u32,
   ms timeout: u64,
   opt trial: bool,
 });
@@ -200,7 +278,7 @@ action_options!(crate::options::DblClickOptions {
   vec modifiers: crate::options::Modifier,
   opt no_wait_after: bool,
   opt position: crate::options::Point,
-  opt steps: u32,
+  num steps: u32,
   ms timeout: u64,
   opt trial: bool,
 });
@@ -269,7 +347,7 @@ action_options!(crate::options::DragAndDropOptions {
   opt no_wait_after: bool,
   opt source_position: crate::options::Point,
   opt target_position: crate::options::Point,
-  opt steps: u32,
+  num steps: u32,
   opt strict: bool,
   ms timeout: u64,
   opt trial: bool,
@@ -369,13 +447,13 @@ action_options!(crate::options::WaitForLoadStateOptions {
 
 action_options!(crate::options::AriaSnapshotOptions {
   opt mode: crate::options::AriaSnapshotMode,
-  opt depth: i32,
+  num depth: i32,
   opt boxes: bool,
   ms timeout: u64,
 });
 
 action_options!(crate::snapshot::SnapshotOptions {
-  opt depth: i32,
+  num depth: i32,
   opt track: String,
   raw strip_hidden_text: bool,
 });
@@ -390,7 +468,7 @@ action_options!(crate::options::ScreenshotOptions {
   opt mask_color: String,
   opt omit_background: bool,
   opt path: std::path::PathBuf,
-  opt quality: i64,
+  num quality: i64,
   opt scale: crate::options::ScreenshotScale,
   opt style: String,
   ms timeout: u64,
@@ -423,7 +501,7 @@ action_options!(crate::options::ElementScreenshotOptions {
   opt mask_color: String,
   opt omit_background: bool,
   opt path: std::path::PathBuf,
-  opt quality: i64,
+  num quality: i64,
   opt scale: crate::options::ScreenshotScale,
   opt style: String,
   ms timeout: u64,
@@ -434,7 +512,7 @@ action_options!(crate::options::ContextCloseOptions {
 });
 
 action_options!(crate::page::MouseMoveOptions {
-  opt steps: u32,
+  num steps: u32,
 });
 
 action_options!(crate::options::PageCloseOptions {
@@ -457,18 +535,18 @@ action_options!(crate::page::KeyboardTypeOptions {
 
 action_options!(crate::page::MouseClickOptions {
   opt button: crate::options::MouseButton,
-  opt click_count: u32,
+  num click_count: u32,
   ms delay: u64,
 });
 
 action_options!(crate::page::MouseDownOptions {
   opt button: crate::options::MouseButton,
-  opt click_count: u32,
+  num click_count: u32,
 });
 
 action_options!(crate::page::MouseUpOptions {
   opt button: crate::options::MouseButton,
-  opt click_count: u32,
+  num click_count: u32,
 });
 
 action_options!(crate::options::EmulateMediaOptions {

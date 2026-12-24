@@ -1,12 +1,10 @@
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use ferridriver::BrowserType;
 use ferridriver::options::LaunchOptions;
 use ferridriver::protocol::SerializedArgument;
-use ferridriver::route::{FulfillResponse, Route, RouteHandler};
-use ferridriver::url_matcher::UrlMatcher;
+use ferridriver::route::{FulfillResponse, Route};
 
 const HUNG: Duration = Duration::from_secs(120);
 
@@ -18,8 +16,8 @@ const SHEET: &str = "#mark { color: rgb(1, 2, 3); }";
 
 const READING: &str = "() => [document.contentType, document.getElementById('mark')?.textContent ?? null, document.getElementById('mark') ? getComputedStyle(document.getElementById('mark')).color : null]";
 
-fn serving(document_type: &'static str, sheet_type: &'static str) -> RouteHandler {
-  Arc::new(move |route: Route| {
+fn serving(document_type: &'static str, sheet_type: &'static str) -> impl Fn(Route) + Send + Sync {
+  move |route| {
     let sheet = route.request().url.ends_with("/sheet.css");
     route.fulfill(FulfillResponse {
       status: 200,
@@ -27,7 +25,7 @@ fn serving(document_type: &'static str, sheet_type: &'static str) -> RouteHandle
       body: if sheet { SHEET } else { DOCUMENT }.as_bytes().to_vec(),
       content_type: Some(if sheet { sheet_type } else { document_type }.to_string()),
     });
-  })
+  }
 }
 
 async fn read_as_served(
@@ -39,7 +37,8 @@ async fn read_as_served(
     HUNG,
     Box::pin(async {
       let browser = browser
-        .launch(LaunchOptions {
+        .launch()
+        .options(LaunchOptions {
           headless: Some(true),
           ..Default::default()
         })
@@ -47,11 +46,7 @@ async fn read_as_served(
       let context = browser.new_context().await?;
       let page = context.new_page().await?;
       page
-        .route(
-          UrlMatcher::glob(format!("{ORIGIN}/**"))?,
-          serving(document_type, sheet_type),
-          None,
-        )
+        .route(format!("{ORIGIN}/**"), serving(document_type, sheet_type))
         .await?;
       page.goto(&format!("{ORIGIN}/")).await?;
       let read = page

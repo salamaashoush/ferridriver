@@ -149,7 +149,7 @@ impl BrowserContext {
       background: options.and_then(|o| o.background).unwrap_or(false),
       ..Default::default()
     };
-    let page = Box::pin(self.inner.new_page_with_options(opts)).await.into_napi()?;
+    let page = self.inner.new_page().options(opts).await.into_napi()?;
     Ok(crate::identity::PageObject(page))
   }
 
@@ -264,10 +264,12 @@ impl BrowserContext {
     permissions: Vec<String>,
     options: Option<crate::types::GrantPermissionsOptions>,
   ) -> Result<()> {
-    let origin = options.and_then(|options| options.origin);
     self
       .inner
-      .grant_permissions(&permissions, origin.as_deref())
+      .grant_permissions(permissions)
+      .options(ferridriver::options::GrantPermissionsOptions {
+        origin: options.and_then(|options| options.origin),
+      })
       .await
       .into_napi()
   }
@@ -293,7 +295,7 @@ impl BrowserContext {
 
   #[napi(js_name = "setExtraHTTPHeaders")]
   pub async fn set_extra_http_headers(&self, headers: crate::types::HashMap<String, String>) -> Result<()> {
-    self.inner.set_extra_http_headers(&headers).await.into_napi()
+    self.inner.set_extra_http_headers(headers).await.into_napi()
   }
 
   /// Playwright: `browserContext.serviceWorkers(): Worker[]`. Chromium
@@ -416,7 +418,7 @@ impl BrowserContext {
     napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
       let matcher = prepared.spec.build()?;
       inner
-        .route(matcher, prepared.handler, prepared.times)
+        .add_route(matcher, prepared.handler, prepared.times)
         .await
         .map_err(crate::error::to_napi)?;
       Ok(())
@@ -472,7 +474,7 @@ impl BrowserContext {
       for spec in unroute.specs {
         let m = spec.build()?;
         inner
-          .unroute(&m, unroute.handler_id)
+          .remove_route(&m, unroute.handler_id)
           .await
           .map_err(crate::error::to_napi)?;
       }
@@ -566,7 +568,7 @@ impl BrowserContext {
   ) -> Result<napi::bindgen_prelude::AsyncBlock<ContextEventArg>> {
     let timeout = crate::types::f64_to_u64(timeout_ms.unwrap_or(30000.0));
     // Listening from the call, before the promise is returned.
-    let next = self.inner.wait_for_event(&event, timeout);
+    let next = self.inner.wait_for_event(&event).timeout(timeout);
     napi::bindgen_prelude::AsyncBlockBuilder::new(
       async move { Ok(ContextEventArg::from_event(next.await.into_napi()?)) },
     )

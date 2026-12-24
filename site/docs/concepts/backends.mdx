@@ -41,7 +41,7 @@ If a browser lacks BiDi user contexts, it runs with a single browsing context pe
 By default, headless Chromium launches **`chrome-headless-shell`** — a lighter, faster binary that omits full desktop UI chrome. Run `ferridriver install chromium-headless-shell` (or `ferridriver install chromium`) to populate the cache.
 
 - **Headless default:** resolves `CHROMIUM_HEADLESS_SHELL_PATH`, `CHROMIUM_PATH`, ferridriver's cache (`chromium-headless-shell`, then `chromium`), Playwright's cache, and finally system Chrome.
-- **Full Chromium in headless mode:** set `channel: "chromium"` or `"chrome-for-testing"` (or `LaunchOptions { channel: Some("chromium".into()), .. }`) to opt out of `chrome-headless-shell` when you need full-Chromium headless features such as browser extensions.
+- **Full Chromium in headless mode:** set `channel: "chromium"` or `"chrome-for-testing"` (or `chromium().launch().channel("chromium")`) to opt out of `chrome-headless-shell` when you need full-Chromium headless features such as browser extensions.
 - **BiDi & Classic WebDriver (`chromedriver`):** Chromium `bidi` and `webdriver` sessions are connect-only (`--connect`); run `ferridriver install chromium chromedriver` to fetch the matching ChromeDriver binary for your cached Chromium version.
 
 ### `cdp` (`transport = "pipe"`) — default
@@ -60,19 +60,19 @@ The same CDP protocol over a WebSocket (`--backend cdp --cdp-transport ws`, or `
 
 ```rust title="cdp_ws.rs"
 use ferridriver::browser_type::{BrowserType, chromium};
-use ferridriver::options::{BrowserTypeOptions, ChromiumTransport, LaunchOptions};
+use ferridriver::options::{BrowserTypeOptions, ChromiumTransport};
 
 // Launch Chromium over WebSocket
 let browser = BrowserType::chromium_with(&BrowserTypeOptions {
     transport: Some(ChromiumTransport::Ws),
     ..Default::default()
 })
-.launch(LaunchOptions::default())
+.launch()
 .await?;
 
 // Or attach to an already-running Chrome instance
 let browser = chromium()
-    .connect("ws://localhost:9222/devtools/browser/abcd-1234", Default::default())
+    .connect("ws://localhost:9222/devtools/browser/abcd-1234")
     .await?;
 ```
 

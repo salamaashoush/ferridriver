@@ -97,35 +97,32 @@ fn set_dialog_action(world: &mut BrowserWorld, action: DialogAction) -> Result<(
   let entries = Arc::clone(&state.entries);
   let action_slot = Arc::clone(&state.action);
 
-  page.events().on(
-    "dialog",
-    Arc::new(move |event: PageEvent| {
-      if let PageEvent::Dialog(dialog) = event {
-        entries
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner)
-          .push(DialogRecord {
-            message: dialog.message().to_string(),
-          });
-        let current_action = action_slot
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner)
-          .clone();
-        // Dispatch the async accept/dismiss on a single tokio task so
-        // the broadcast callback stays non-blocking.
-        tokio::spawn(async move {
-          match current_action {
-            DialogAction::Accept(prompt_text) => {
-              let _ = dialog.accept(prompt_text).await;
-            },
-            DialogAction::Dismiss => {
-              let _ = dialog.dismiss().await;
-            },
-          }
+  page.events().on("dialog", move |event: PageEvent| {
+    if let PageEvent::Dialog(dialog) = event {
+      entries
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(DialogRecord {
+          message: dialog.message().to_string(),
         });
-      }
-    }),
-  );
+      let current_action = action_slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+      // Dispatch the async accept/dismiss on a single tokio task so
+      // the broadcast callback stays non-blocking.
+      tokio::spawn(async move {
+        match current_action {
+          DialogAction::Accept(prompt_text) => {
+            let _ = dialog.accept(prompt_text.as_deref()).await;
+          },
+          DialogAction::Dismiss => {
+            let _ = dialog.dismiss().await;
+          },
+        }
+      });
+    }
+  });
 
   Ok(())
 }

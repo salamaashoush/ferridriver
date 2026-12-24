@@ -242,18 +242,15 @@ impl PagesWatch {
       .into_iter()
       .map(|name| {
         let tx = tx.clone();
-        context.on(
-          name,
-          Arc::new(move |event| {
-            let relevant = match &event {
-              ContextEvent::FrameNavigated { page, frame_id } => **page.main_frame().id() == **frame_id,
-              _ => true,
-            };
-            if relevant {
-              let _ = tx.send(());
-            }
-          }),
-        )
+        context.on(name, move |event| {
+          let relevant = match &event {
+            ContextEvent::FrameNavigated { page, frame_id } => **page.main_frame().id() == **frame_id,
+            _ => true,
+          };
+          if relevant {
+            let _ = tx.send(());
+          }
+        })
       })
       .collect();
     let held = context.pages();

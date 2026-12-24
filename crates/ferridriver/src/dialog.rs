@@ -9,11 +9,9 @@
 //! Usage:
 //!
 //! ```ignore
-//! page.on("dialog", Arc::new(|event: PageEvent| {
-//!     if let PageEvent::Dialog(d) = event {
-//!         let _ = tokio::spawn(async move { let _ = d.accept(None).await; });
-//!     }
-//! }));
+//! page.on_async(event::Dialog, |dialog| async move {
+//!     let _ = dialog.accept(None).await;
+//! });
 //! ```
 //!
 //! Lifecycle rules (Playwright-faithful):
@@ -233,11 +231,12 @@ impl Dialog {
   ///   after the dialog was already accepted or dismissed.
   /// * Returns [`FerriError::Backend`] wrapping the backend error if the
   ///   underlying protocol call fails.
-  pub async fn accept(&self, prompt_text: Option<String>) -> Result<()> {
+  pub async fn accept(&self, prompt_text: Option<&str>) -> Result<()> {
     self.mark_handled_or_error("accept")?;
     if let Some(mgr) = &self.inner.manager {
       mgr.dialog_will_close(self);
     }
+    let prompt_text = prompt_text.map(str::to_string);
     (self.inner.responder)(DialogResponse::Accept { prompt_text }).await?;
     self.did_close();
     Ok(())

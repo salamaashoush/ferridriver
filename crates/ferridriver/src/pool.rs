@@ -294,7 +294,7 @@ impl PoolBackend for RealPoolBackend {
   fn launch<'a>(&'a self, fingerprint: &'a LaunchFingerprint) -> BoxFut<'a, Result<Self::BrowserHandle>> {
     Box::pin(async move {
       let browser_type = BrowserType::of(fingerprint.browser);
-      browser_type.launch(fingerprint.to_launch_options()).await
+      browser_type.launch().options(fingerprint.to_launch_options()).await
     })
   }
 

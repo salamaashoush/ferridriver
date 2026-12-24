@@ -617,12 +617,17 @@ impl Page {
   /// # Errors
   ///
   /// Returns an error if the headers cannot be set.
-  pub async fn set_extra_http_headers(&self, headers: &rustc_hash::FxHashMap<String, String>) -> Result<()> {
+  pub async fn set_extra_http_headers(
+    &self,
+    headers: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+  ) -> Result<()> {
+    let headers = headers.into_iter().map(|(name, value)| (name.into(), value.into()));
+    let headers: rustc_hash::FxHashMap<String, String> = headers.collect();
     self
       .traced(
         "setExtraHTTPHeaders",
         serde_json::json!({ "headers": headers.keys().collect::<Vec<_>>() }),
-        self.inner.set_extra_http_headers(headers),
+        self.inner.set_extra_http_headers(&headers),
       )
       .await
   }

@@ -264,13 +264,9 @@ async fn seeds_via_api_navigates_and_intercepts_json_route(
     done: true,
   }];
   let _route = page
-    .route(
-      UrlMatcher::glob("**/api/todos")?,
-      Arc::new(move |route: Route| {
-        let _ = route.fulfill_json(&mocked_payload);
-      }),
-      None,
-    )
+    .route("**/api/todos", move |route| {
+      let _ = route.fulfill_json(&mocked_payload);
+    })
     .await?;
 
   let mocked_title: String = page

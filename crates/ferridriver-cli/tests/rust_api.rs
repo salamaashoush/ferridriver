@@ -1,0 +1,192 @@
+//! The shape of the API a Rust program writes against: launch options and
+//! call options chained, events by type, closures and plain values taken as
+//! they are. Each step has an effect that is only there when what it was
+//! given arrived.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context as _, ensure};
+use ferridriver::backend::CookieData;
+use ferridriver::prelude::*;
+
+const ORIGIN: &str = "http://rust-api.test";
+
+const WAIT: u64 = 30_000;
+
+async fn answered(page: &Arc<Page>, path: &str) -> Result<String> {
+  page
+    .eval_with(
+      "path => fetch(path).then(answer => answer.text()).catch(() => 'nothing')",
+      &path,
+    )
+    .await
+}
+
+async fn routes(page: &Arc<Page>) -> anyhow::Result<()> {
+  let api = page
+    .route("**/api/*", |route| {
+      let _ = route.fulfill_json(&serde_json::json!("every"));
+    })
+    .await?;
+  page
+    .route("**/api/*", |route| {
+      let _ = route.fulfill_json(&serde_json::json!("once"));
+    })
+    .times(1)
+    .await?;
+  page
+    .route_async("**/api/slow", |route| async move {
+      tokio::time::sleep(Duration::from_millis(20)).await;
+      let _ = route.fulfill_json(&serde_json::json!("slow"));
+    })
+    .await?;
+  ensure!(answered(page, "/api/a").await? == "\"once\"", "the route of one time");
+  ensure!(answered(page, "/api/a").await? == "\"every\"", "the route under it");
+  ensure!(answered(page, "/api/slow").await? == "\"slow\"", "the async route");
+  page.unroute("**/api/slow").await?;
+  ensure!(answered(page, "/api/slow").await? == "\"every\"", "the route unrouted");
+  api.dispose().await?;
+  ensure!(answered(page, "/api/a").await? == "page", "the route disposed of");
+  Ok(())
+}
+
+async fn events(page: &Arc<Page>) -> anyhow::Result<()> {
+  let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+  let listener = page.on(event::Console, move |message| {
+    let _ = tell.send(message.text().to_string());
+  });
+  let second = page
+    .wait_for_event(event::Console)
+    .matching(|message| message.text() == "second")
+    .timeout(WAIT);
+  page
+    .eval::<Option<()>>("() => { console.log('first'); console.log('second'); }")
+    .await?;
+  ensure!(second.await?.text() == "second");
+  let heard = tokio::time::timeout(Duration::from_millis(WAIT), async {
+    [told.recv().await, told.recv().await]
+  });
+  ensure!(heard.await? == [Some("first".into()), Some("second".into())]);
+  page.off(listener);
+
+  page.on_async(event::Dialog, |dialog| async move {
+    let _ = dialog.accept(Some("Ada")).await;
+  });
+  let named: String = page.eval("() => prompt('Who?')").await?;
+  ensure!(named == "Ada", "the prompt was answered {named:?}");
+  Ok(())
+}
+
+async fn values(context: &ContextRef, page: &Arc<Page>) -> anyhow::Result<()> {
+  page
+    .expose_function("add", |(a, b): (f64, f64)| async move {
+      if b < 0.0 {
+        return Err("no subtraction");
+      }
+      Ok(a + b)
+    })
+    .await?;
+  let sum: f64 = page.eval("() => window.add(20, 22)").await?;
+  ensure!((sum - 42.0).abs() < f64::EPSILON, "20 + 22 is {sum}");
+  let refused: String = page
+    .eval("() => window.add(1, -1).catch(error => error.message)")
+    .await?;
+  ensure!(refused.contains("no subtraction"), "the page was told {refused:?}");
+
+  context
+    .add_cookies([
+      CookieData::new("beta", "1").url(ORIGIN),
+      CookieData::new("theme", "dark").url(ORIGIN),
+    ])
+    .await?;
+  let cookies: String = page.eval("() => document.cookie").await?;
+  ensure!(
+    cookies.contains("beta=1") && cookies.contains("theme=dark"),
+    "{cookies}"
+  );
+
+  let request = page.wait_for_request("**/headers").timeout(WAIT);
+  context.set_extra_http_headers([("x-from", "rust")]).await?;
+  answered(page, "/headers").await?;
+  let headers = request.await?.all_headers().await?;
+  ensure!(
+    headers.get("x-from").is_some_and(|value| value == "rust"),
+    "{headers:?}"
+  );
+  Ok(())
+}
+
+async fn drives(browser: BrowserType) -> anyhow::Result<()> {
+  let browser = browser.launch().headless(true).timeout(WAIT).await?;
+  let context = browser.new_context().await?;
+  context
+    .route(format!("{ORIGIN}/**"), |route| {
+      let page = route.request().url.ends_with(".test/");
+      route.fulfill(FulfillResponse {
+        status: 200,
+        body: if page {
+          "<!doctype html><title>Rust</title>"
+        } else {
+          "page"
+        }
+        .into(),
+        content_type: Some("text/html".into()),
+        ..Default::default()
+      });
+    })
+    .await?;
+  let (opened, page) = tokio::join!(
+    context.wait_for_event(event::Page).timeout(WAIT).into_future(),
+    context.new_page().into_future()
+  );
+  let page = page?;
+  ensure!(Arc::ptr_eq(&opened?, &page), "the page announced is not the one opened");
+  page.goto(&format!("{ORIGIN}/")).await?;
+  routes(&page).await.context("routes")?;
+  events(&page).await.context("events")?;
+  values(&context, &page).await.context("values")?;
+  browser.close().await?;
+  Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rust_program_drives_chromium() -> anyhow::Result<()> {
+  Box::pin(drives(chromium())).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rust_program_drives_firefox() -> anyhow::Result<()> {
+  Box::pin(drives(firefox())).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rust_program_drives_webkit() -> anyhow::Result<()> {
+  Box::pin(drives(webkit())).await
+}
+
+/// A permission granted to one origin is not granted to another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_permission_goes_to_the_origin_named() -> anyhow::Result<()> {
+  let browser = chromium().launch().await?;
+  let context = browser.new_context().await?;
+  context
+    .route("https://*.test/", |route| route.fulfill(FulfillResponse::text("page")))
+    .await?;
+  context
+    .grant_permissions(["geolocation"])
+    .origin("https://one.test")
+    .await?;
+  let page = context.new_page().await?;
+  for (origin, expected) in [("https://one.test", "granted"), ("https://two.test", "prompt")] {
+    page.goto(&format!("{origin}/")).await?;
+    let state: String = page
+      .eval(
+        "() => isSecureContext ? navigator.permissions.query({ name: 'geolocation' }).then(p => p.state) : 'insecure'",
+      )
+      .await?;
+    ensure!(state == expected, "{origin} has geolocation {state}");
+  }
+  browser.close().await?;
+  Ok(())
+}

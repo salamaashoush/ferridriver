@@ -9,30 +9,52 @@ use super::Page;
 impl Page {
   // ── Network Interception ────────────────────────────────────────────────
 
-  /// Intercept network requests matching a [`crate::url_matcher::UrlMatcher`].
-  /// The handler receives a [`crate::route::Route`] and must call exactly one
-  /// of `fulfill()`, `continue_route()`, or `abort()`.
+  /// Answer the requests to URLs `matcher` takes (a glob, a `Regex` or a
+  /// predicate) with `handler`, which must not block: [`Self::route_async`]
+  /// is for one that waits.
   ///
   /// ```ignore
-  /// use ferridriver::route::{Route, FulfillResponse};
-  /// use ferridriver::url_matcher::UrlMatcher;
-  /// use std::sync::Arc;
-  ///
-  /// // Mock an API endpoint
-  /// page.route(UrlMatcher::glob("**/api/data")?, Arc::new(|route: Route| {
-  ///     route.fulfill(FulfillResponse {
-  ///         status: 200,
-  ///         body: b"{\"mocked\": true}".to_vec(),
-  ///         content_type: Some("application/json".into()),
-  ///         ..Default::default()
-  ///     });
-  /// }), None).await?;
-  ///
-  /// // Block image loading
-  /// page.route(UrlMatcher::glob("**/*.{png,jpg,gif}")?, Arc::new(|route: Route| {
-  ///     route.abort(Some("blockedbyclient"));
-  /// }), None).await?;
+  /// page.route("**/api/user", |route| {
+  ///   let _ = route.fulfill_json(&serde_json::json!({ "name": "Ada" }));
+  /// })
+  /// .times(1)
+  /// .await?;
   /// ```
+  ///
+  /// # Errors
+  ///
+  /// As [`Self::add_route`].
+  #[track_caller]
+  pub fn route(
+    &self,
+    matcher: impl Into<crate::url_matcher::UrlMatcher>,
+    handler: impl Fn(crate::route::Route) + Send + Sync + 'static,
+  ) -> crate::action::Action<'_, crate::options::RouteOptions, crate::disposable::Disposable> {
+    let matcher = matcher.into();
+    crate::action::Action::new(move |options: crate::options::RouteOptions| {
+      Box::pin(self.add_route(matcher, Arc::new(handler), options.times))
+    })
+  }
+
+  /// [`Self::route`] with an async `handler`, each request a task of its own.
+  ///
+  /// # Errors
+  ///
+  /// As [`Self::add_route`].
+  #[track_caller]
+  pub fn route_async<Fut: std::future::Future<Output = ()> + Send + 'static>(
+    &self,
+    matcher: impl Into<crate::url_matcher::UrlMatcher>,
+    handler: impl Fn(crate::route::Route) -> Fut + Send + Sync + 'static,
+  ) -> crate::action::Action<'_, crate::options::RouteOptions, crate::disposable::Disposable> {
+    self.route(matcher, move |route| {
+      tokio::spawn(handler(route));
+    })
+  }
+
+  /// [`Self::route`] for a handler already shared, as a binding layer holds
+  /// one. It must call exactly one of `fulfill()`, `continue_route()` or
+  /// `abort()` on the [`crate::route::Route`] it is given.
   ///
   /// Returns a [`crate::disposable::Disposable`] whose `dispose()` reverses
   /// the registration (equivalent to calling [`Page::unroute`] with the same
@@ -42,7 +64,7 @@ impl Page {
   /// # Errors
   ///
   /// Returns an error if the route interception cannot be set up.
-  pub async fn route(
+  pub async fn add_route(
     &self,
     matcher: impl Into<crate::url_matcher::UrlMatcher>,
     handler: crate::route::RouteHandler,
@@ -89,7 +111,7 @@ impl Page {
       .cloned()
       .unwrap_or_else(crate::url_matcher::UrlMatcher::any);
     let http_disp = self
-      .route(matcher.clone(), Arc::clone(&router).into_route_handler(), None)
+      .add_route(matcher.clone(), Arc::clone(&router).into_route_handler(), None)
       .await?;
     if !router.has_ws_mocks() {
       return Ok(http_disp);
@@ -156,6 +178,16 @@ impl Page {
       .await
   }
 
+  /// Remove every route set for `matcher`. To remove one of several,
+  /// dispose of what [`Self::route`] returned.
+  ///
+  /// # Errors
+  ///
+  /// As [`Self::remove_route`].
+  pub async fn unroute(&self, matcher: impl Into<crate::url_matcher::UrlMatcher>) -> Result<()> {
+    self.remove_route(&matcher.into(), None).await
+  }
+
   /// Remove page-scoped routes registered for `matcher`. With a
   /// `handler_id` — [`crate::route::RegisteredRoute::handler_id`] of the
   /// registration to drop — only that one goes, which is what
@@ -165,7 +197,7 @@ impl Page {
   /// # Errors
   ///
   /// Returns an error if the route handlers cannot be removed.
-  pub async fn unroute(&self, matcher: &crate::url_matcher::UrlMatcher, handler_id: Option<usize>) -> Result<()> {
+  pub async fn remove_route(&self, matcher: &crate::url_matcher::UrlMatcher, handler_id: Option<usize>) -> Result<()> {
     self
       .inner
       .unroute(matcher, crate::route::RouteScope::Page, handler_id)
@@ -384,28 +416,41 @@ impl Page {
 
   // ── Exposed Functions ───────────────────────────────────────────────────
 
-  /// Expose a Rust function to the page as `window.<name>(...)`.
-  /// The page can call it as an async function and receive the return value.
-  /// The exposed function persists across navigations.
+  /// Playwright: `page.exposeFunction(name, callback)`. The page calls
+  /// `window[name]` with the arguments `function` takes, as a tuple, and
+  /// gets a promise of what it answers.
   ///
   /// ```ignore
-  /// use std::sync::Arc;
-  ///
-  /// page.expose_function("compute", Arc::new(|args| {
-  ///     Box::pin(async move {
-  ///         let x = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
-  ///         Ok(serde_json::json!(x * 2.0).into())
-  ///     })
-  /// })).await?;
-  ///
-  /// // In the page:
-  /// // const result = await window.compute(21); // returns 42
+  /// page
+  ///   .expose_function("add", |(a, b): (f64, f64)| async move { Ok::<_, std::convert::Infallible>(a + b) })
+  ///   .await?;
+  /// // in the page: await window.add(20, 22)
   /// ```
   ///
   /// # Errors
   ///
   /// Returns an error if the function cannot be exposed to the page.
-  pub async fn expose_function(&self, name: &str, func: crate::events::ExposedFn) -> Result<()> {
+  pub async fn expose_function<A, R, E, Fut>(
+    &self,
+    name: &str,
+    function: impl Fn(A) -> Fut + Send + Sync + 'static,
+  ) -> Result<()>
+  where
+    A: serde::de::DeserializeOwned,
+    R: serde::Serialize,
+    E: std::fmt::Display,
+    Fut: std::future::Future<Output = std::result::Result<R, E>> + Send + 'static,
+  {
+    self.expose_callback(name, crate::events::exposed(function)).await
+  }
+
+  /// [`Self::expose_function`] for a callback that takes its arguments as
+  /// JSON, as a binding layer has them.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the function cannot be exposed to the page.
+  pub async fn expose_callback(&self, name: &str, func: crate::events::ExposedFn) -> Result<()> {
     self.inner.expose_function(name, func).await
   }
 

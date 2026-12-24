@@ -854,6 +854,21 @@ pub struct NewPageOptions {
   pub window: bool,
 }
 
+/// Playwright's `page.route(url, handler, { times })`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouteOptions {
+  /// How many requests the handler takes before it is removed. Every one
+  /// when `None`.
+  pub times: Option<u32>,
+}
+
+/// Playwright's `browserContext.grantPermissions(permissions, { origin })`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GrantPermissionsOptions {
+  /// The origin to grant to. Every one when `None`.
+  pub origin: Option<String>,
+}
+
 /// Service-worker policy.
 /// `serviceWorkers: "allow" | "block"` — types.d.ts:22557.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

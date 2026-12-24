@@ -1607,4 +1607,4 @@ pub use discover::{
   detect_lightpanda, resolve_chromium,
 };
 use launch::{LaunchSpec, LaunchedProxies, browser_executable, connect_browser};
-pub use sessions::{ContextInfo, PageInfo, SessionInfo};
+pub use sessions::{ContextInfo, PageInfo};

@@ -404,6 +404,24 @@ impl UrlMatcher {
   }
 }
 
+impl From<&str> for UrlMatcher {
+  fn from(pattern: &str) -> Self {
+    Self::glob_or_literal(pattern)
+  }
+}
+
+impl From<String> for UrlMatcher {
+  fn from(pattern: String) -> Self {
+    Self::glob_or_literal(pattern)
+  }
+}
+
+impl From<&String> for UrlMatcher {
+  fn from(pattern: &String) -> Self {
+    Self::glob_or_literal(pattern)
+  }
+}
+
 impl From<regex::Regex> for UrlMatcher {
   fn from(re: regex::Regex) -> Self {
     Self::Regex(re)

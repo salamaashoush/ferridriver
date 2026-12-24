@@ -108,9 +108,7 @@ impl McpServer {
               window: p.new_window,
               ..Default::default()
             };
-            let page = Box::pin(ctx_ref.new_page_with_options(options))
-              .await
-              .map_err(Self::err)?;
+            let page = ctx_ref.new_page().options(options).await.map_err(Self::err)?;
             if !p.size.is_empty() {
               Self::apply_size(&page, &p.size, &self.sized_options(&s, &p.size).await?).await?;
             }
@@ -163,10 +161,7 @@ impl McpServer {
       },
       PageAction::List => {
         let instances = self.state.list_instances().await;
-        let contexts = {
-          let state = self.state.read().await;
-          state.list_contexts().await
-        };
+        let contexts = self.state.list_contexts().await;
         let inst_map: FxHashMap<&str, &ferridriver::state::InstanceInfo> =
           instances.iter().map(|info| (info.instance.as_str(), info)).collect();
         let mut out = String::from("### Sessions\n");
@@ -602,10 +597,7 @@ impl McpServer {
     let instances = self.state.list_instances().await;
     let default_kind = self.state.default_browser_kind().await;
     let default_headless = self.state.default_is_headless().await;
-    let contexts = {
-      let state = self.state.read().await;
-      state.list_contexts().await
-    };
+    let contexts = self.state.list_contexts().await;
 
     let mut out = String::from("### Browser Instances\n");
     if instances.is_empty() {

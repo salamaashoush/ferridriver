@@ -587,14 +587,14 @@ impl WebSocketJs {
     crate::bindings::page::with_page_callbacks(ctx, |r| r.insert_object_listener(id, saved))?;
     let pump = ensure_socket_pump(ctx);
     let socket = self.inner.clone();
-    let callback: Arc<dyn Fn(WebSocketEvent) + Send + Sync> = Arc::new(move |event| {
+    let callback = move |event: WebSocketEvent| {
       if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = pump.try_send((id, event, socket.clone())) {
         tracing::warn!(
           capacity = SOCKET_PUMP_CAPACITY,
           "WebSocket listener pump full; dropping an event"
         );
       }
-    });
+    };
     let core = if once {
       self.inner.events().once(&event, callback)
     } else {

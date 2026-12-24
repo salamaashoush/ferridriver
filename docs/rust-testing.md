@@ -289,13 +289,9 @@ let res = request.post("/api/todos").json(json!({ "title": "milk" })).header("x-
 expect(&res).to_have_status(201)?;
 let todos: Vec<Todo> = request.get("/api/todos").param("done", "false").await?.json()?;
 
-page.route(
-    UrlMatcher::glob("**/api/health")?,
-    Arc::new(|route: Route| {
-        let _ = route.fulfill_json(&json!({ "ok": true }));
-    }),
-    None,
-)
+page.route("**/api/health", |route| {
+    let _ = route.fulfill_json(&json!({ "ok": true }));
+})
 .await?;
 
 page.wait_for_function("() => window.appReady").polling(100).await?;
@@ -328,7 +324,32 @@ let (msg, ()) = page.expect_console(|| page.click("button")).await?;
 
 (`expect_dialog`, `expect_request`, `expect_response`, `expect_websocket`,
 `expect_file_chooser`, `expect_page_error`, and the generic
-`expect_event(name, action)` follow the same shape.)
+`expect_event(event, action)` follow the same shape.)
+
+Listeners name the event by type and are handed what it carries. The same types
+name what to wait for; a name as text works too, and gives the whole `PageEvent`:
+
+```rust
+page.on(event::Console, |message| println!("{}", message.text()));
+page.on_async(event::Dialog, |dialog| async move {
+    let _ = dialog.accept(None).await;
+});
+
+let saved = page
+    .wait_for_event(event::Response)
+    .matching(|response| response.status() == 201)
+    .timeout(5_000);
+page.click("#save").await?;
+let saved = saved.await?;
+```
+
+A function the page calls takes its arguments as a tuple and answers anything
+serde can write:
+
+```rust
+page.expose_function("add", |(a, b): (f64, f64)| async move { Ok::<_, FerriError>(a + b) })
+    .await?;
+```
 
 ## Assertions
 

@@ -1074,7 +1074,7 @@ impl Page {
   pub async fn set_extra_http_headers(&self, headers: crate::types::HashMap<String, String>) -> Result<()> {
     self
       .inner
-      .set_extra_http_headers(&headers)
+      .set_extra_http_headers(headers)
       .await
       .map_err(crate::error::to_napi)
   }

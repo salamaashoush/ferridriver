@@ -71,11 +71,14 @@ impl PageJs {
     // next statement may already send the request.
     let wait = arm_now(&ctx, || {
       let timeout = parse_wait_timeout(&ctx, options)?;
-      let wait = match url.as_function() {
-        Some(pred) => NetworkWait::Predicate(page.events().subscribe(), pred.clone()),
-        None => NetworkWait::Matched(Box::pin(
-          page.wait_for_request(url_value_to_matcher(&ctx, url)?, timeout),
-        )),
+      let wait = if let Some(pred) = url.as_function() {
+        NetworkWait::Predicate(page.events().subscribe(), pred.clone())
+      } else {
+        let wait = page.wait_for_request(url_value_to_matcher(&ctx, url)?);
+        NetworkWait::Matched(match timeout {
+          Some(timeout) => wait.timeout(timeout).into_future(),
+          None => wait.into_future(),
+        })
       };
       Ok((timeout, wait))
     });
@@ -101,11 +104,14 @@ impl PageJs {
     let page = Arc::clone(&self.inner);
     let wait = arm_now(&ctx, || {
       let timeout = parse_wait_timeout(&ctx, options)?;
-      let wait = match url.as_function() {
-        Some(pred) => NetworkWait::Predicate(page.events().subscribe(), pred.clone()),
-        None => NetworkWait::Matched(Box::pin(
-          page.wait_for_response(url_value_to_matcher(&ctx, url)?, timeout),
-        )),
+      let wait = if let Some(pred) = url.as_function() {
+        NetworkWait::Predicate(page.events().subscribe(), pred.clone())
+      } else {
+        let wait = page.wait_for_response(url_value_to_matcher(&ctx, url)?);
+        NetworkWait::Matched(match timeout {
+          Some(timeout) => wait.timeout(timeout).into_future(),
+          None => wait.into_future(),
+        })
       };
       Ok((timeout, wait))
     });

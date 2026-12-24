@@ -36,10 +36,13 @@ impl AnnotateSupport {
   /// Whether `page` can be annotated.
   #[must_use]
   pub fn for_page(page: &AnyPage) -> Self {
-    match page {
-      AnyPage::Cdp(cdp) if cdp.is_lightpanda() => Self::Unsupported,
-      _ => Self::Full,
+    if page
+      .as_cdp()
+      .is_some_and(ferridriver::backend::cdp::CdpPage::is_lightpanda)
+    {
+      return Self::Unsupported;
     }
+    Self::Full
   }
 }
 

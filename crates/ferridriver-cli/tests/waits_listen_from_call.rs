@@ -12,7 +12,6 @@ use anyhow::{Context as _, ensure};
 use ferridriver::Page;
 use ferridriver::events::{ContextEvent, PageEvent};
 use ferridriver::options::LaunchOptions;
-use ferridriver::url_matcher::UrlMatcher;
 
 // Hosted Windows (especially ARM64 running x64-emulated Firefox) can stall a
 // browser IPC or download round-trip under parallel gate load; 30s is an upper
@@ -59,7 +58,8 @@ fn serve() -> anyhow::Result<String> {
 async fn launch(browser: ferridriver::BrowserType) -> anyhow::Result<ferridriver::Browser> {
   Ok(
     browser
-      .launch(LaunchOptions {
+      .launch()
+      .options(LaunchOptions {
         headless: Some(true),
         ..Default::default()
       })
@@ -99,7 +99,7 @@ async fn waits_listen_from_the_call(browser: ferridriver::Browser) -> anyhow::Re
 async fn event_waits(page: &Arc<Page>, origin: &str) -> anyhow::Result<Vec<String>> {
   let mut missed = Vec::new();
 
-  let console = page.wait_for_event("console", Some(WAIT));
+  let console = page.wait_for_event("console").timeout(WAIT);
   run(page, "console.log('logged')").await?;
   check(
     &mut missed,
@@ -111,8 +111,8 @@ async fn event_waits(page: &Arc<Page>, origin: &str) -> anyhow::Result<Vec<Strin
     .await,
   );
 
-  let request = page.wait_for_request(UrlMatcher::glob("**/echo?request")?, Some(WAIT));
-  let response = page.wait_for_response(UrlMatcher::glob("**/echo?response")?, Some(WAIT));
+  let request = page.wait_for_request("**/echo?request").timeout(WAIT);
+  let response = page.wait_for_response("**/echo?response").timeout(WAIT);
   run(
     page,
     "Promise.all([fetch('/echo?request'), fetch('/echo?response')]).then(() => null)",
@@ -199,7 +199,7 @@ async fn claims_and_contexts(browser: &ferridriver::Browser, page: &Arc<Page>) -
   );
 
   let context = page.context().context("a page with a context")?.clone();
-  let opened = context.wait_for_event("page", WAIT);
+  let opened = context.wait_for_event("page").timeout(WAIT);
   run(page, "void window.open('/?popup')").await?;
   tokio::time::sleep(Duration::from_millis(500)).await;
   check(
@@ -212,7 +212,7 @@ async fn claims_and_contexts(browser: &ferridriver::Browser, page: &Arc<Page>) -
     .await,
   );
 
-  let created = browser.wait_for_event("context", WAIT);
+  let created = browser.wait_for_event("context").timeout(WAIT);
   let other = browser.new_context().await?;
   check(
     &mut missed,

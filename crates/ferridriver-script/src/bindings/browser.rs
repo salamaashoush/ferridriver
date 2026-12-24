@@ -197,7 +197,7 @@ crate::bindings::macros::qjs_impl! {
     // Listening from the call, before the promise is first awaited.
     let next = crate::bindings::convert::arm_now(&ctx, || {
       let timeout = crate::bindings::convert::parse_timeout_number_or_bag(&ctx, options)?.unwrap_or(30000);
-      Ok(self.inner.wait_for_event(&event, timeout))
+      Ok(self.inner.wait_for_event(&event).timeout(timeout))
     });
     rquickjs::promise::Promised::from(async move {
       let next = next.map_err(|deferred| deferred.raise(&ctx))?;
@@ -828,7 +828,7 @@ impl BrowserJs {
     let tx = ensure_browser_event_pump(ctx);
     let id_slot = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let id_slot_cb = Arc::clone(&id_slot);
-    let callback: ferridriver::events::BrowserEventCallback = Arc::new(move |ev: ferridriver::events::BrowserEvent| {
+    let callback = move |ev: ferridriver::events::BrowserEvent| {
       let id = id_slot_cb.load(std::sync::atomic::Ordering::Relaxed);
       let msg = BrowserEventMsg::Event {
         id,
@@ -842,7 +842,7 @@ impl BrowserJs {
           "browser event pump full (VM idle between scripts?); dropping event"
         );
       }
-    });
+    };
     let id = match (once, front) {
       (false, false) => self.inner.on(event, callback),
       (true, false) => self.inner.once(event, callback),

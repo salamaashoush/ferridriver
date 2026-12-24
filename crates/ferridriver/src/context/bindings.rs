@@ -59,6 +59,34 @@ impl ContextRef {
     }))
   }
 
+  /// Playwright: `browserContext.exposeFunction(name, callback)`. The page calls
+  /// `window[name]` with the arguments `function` takes, as a tuple, and
+  /// gets a promise of what it answers.
+  ///
+  /// ```ignore
+  /// context
+  ///   .expose_function("add", |(a, b): (f64, f64)| async move { Ok::<_, std::convert::Infallible>(a + b) })
+  ///   .await?;
+  /// // in the page: await window.add(20, 22)
+  /// ```
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the function cannot be exposed to the page.
+  pub async fn expose_function<A, R, E, Fut>(
+    &self,
+    name: &str,
+    function: impl Fn(A) -> Fut + Send + Sync + 'static,
+  ) -> Result<crate::disposable::Disposable>
+  where
+    A: serde::de::DeserializeOwned,
+    R: serde::Serialize,
+    E: std::fmt::Display,
+    Fut: std::future::Future<Output = std::result::Result<R, E>> + Send + 'static,
+  {
+    self.expose_callback(name, crate::events::exposed(function)).await
+  }
+
   /// Playwright: `browserContext.exposeFunction(name, callback)` from
   /// `/tmp/playwright/packages/playwright-core/src/client/browserContext.ts:370`.
   ///
@@ -71,7 +99,7 @@ impl ContextRef {
   ///
   /// Returns an error if the context does not exist or injection fails
   /// on any page.
-  pub async fn expose_function(
+  pub async fn expose_callback(
     &self,
     name: &str,
     callback: crate::events::ExposedFn,

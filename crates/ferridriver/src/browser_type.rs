@@ -9,10 +9,9 @@
 //!
 //! ```ignore
 //! use ferridriver::{chromium, firefox, webkit};
-//! use ferridriver::options::LaunchOptions;
 //!
-//! let browser = chromium().launch(LaunchOptions::default()).await?;
-//! let firefox_browser = firefox().launch(LaunchOptions::default()).await?;
+//! let browser = chromium().launch().await?;
+//! let firefox_browser = firefox().launch().await?;
 //! ```
 //!
 //! The Chromium factory accepts an optional
@@ -24,6 +23,7 @@
 
 use std::path::Path;
 
+use crate::action::Action;
 use crate::backend::BackendKind;
 use crate::browser::Browser;
 use crate::context::ContextRef;
@@ -40,7 +40,7 @@ use crate::state::{BrowserState, ConnectMode};
 /// override.
 ///
 /// `Copy` because the type is just two enum tags — keeping it copy
-/// lets callers write `chromium().launch(opts)` without having to
+/// lets callers write `chromium().launch()` without having to
 /// bind the factory to a `let` first when reusing it across multiple
 /// launches.
 #[derive(Debug, Clone, Copy)]
@@ -198,11 +198,16 @@ impl BrowserType {
 
   /// Playwright: `browserType.launch(options?) -> Browser`.
   ///
+  /// ```ignore
+  /// let browser = chromium().launch().headless(false).slow_mo(50).await?;
+  /// ```
+  ///
   /// # Errors
   ///
   /// Returns an error if the browser process fails to start.
-  pub async fn launch(self, options: LaunchOptions) -> Result<Browser> {
-    self.launch_with_resources(options, None).await
+  #[track_caller]
+  pub fn launch(self) -> Action<'static, LaunchOptions, Browser> {
+    Action::new(move |options| Box::pin(self.launch_with_resources(options, None)))
   }
 
   pub(crate) async fn launch_with_resources(
@@ -230,8 +235,10 @@ impl BrowserType {
   /// # Errors
   ///
   /// Returns an error if the WebSocket handshake fails.
-  pub async fn connect(self, ws_endpoint: &str, options: ConnectOptions) -> Result<Browser> {
-    self.connect_with_resources(ws_endpoint, options, None).await
+  #[track_caller]
+  pub fn connect(self, ws_endpoint: impl Into<String>) -> Action<'static, ConnectOptions, Browser> {
+    let endpoint = ws_endpoint.into();
+    Action::new(move |options| Box::pin(async move { self.connect_with_resources(&endpoint, options, None).await }))
   }
 
   pub(crate) async fn connect_with_resources(
@@ -322,8 +329,12 @@ impl BrowserType {
   ///
   /// Returns an error if the WebSocket handshake fails or the product
   /// is not Chromium.
-  pub async fn connect_over_cdp(self, endpoint_url: &str, options: ConnectOverCdpOptions) -> Result<Browser> {
-    self.connect_over_cdp_with_resources(endpoint_url, options, None).await
+  #[track_caller]
+  pub fn connect_over_cdp(self, endpoint_url: impl Into<String>) -> Action<'static, ConnectOverCdpOptions, Browser> {
+    let endpoint = endpoint_url.into();
+    Action::new(move |options| {
+      Box::pin(async move { self.connect_over_cdp_with_resources(&endpoint, options, None).await })
+    })
   }
 
   pub(crate) async fn connect_over_cdp_with_resources(
@@ -408,14 +419,15 @@ impl BrowserType {
   /// # Errors
   ///
   /// Returns an error if the browser process fails to start.
-  pub async fn launch_persistent_context(
-    &self,
-    user_data_dir: &Path,
-    options: LaunchPersistentContextOptions,
-  ) -> Result<ContextRef> {
-    self
-      .launch_persistent_context_with_resources(user_data_dir, options, None)
-      .await
+  #[track_caller]
+  pub fn launch_persistent_context(
+    self,
+    user_data_dir: impl Into<std::path::PathBuf>,
+  ) -> Action<'static, LaunchPersistentContextOptions, ContextRef> {
+    let dir = user_data_dir.into();
+    Action::new(move |options| {
+      Box::pin(async move { self.launch_persistent_context_with_resources(&dir, options, None).await })
+    })
   }
 
   pub(crate) async fn launch_persistent_context_with_resources(

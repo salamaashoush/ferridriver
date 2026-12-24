@@ -226,9 +226,7 @@ impl ServerHandler for McpServer {
     _request: Option<PaginatedRequestParams>,
     _context: RequestContext<RoleServer>,
   ) -> Result<ListResourcesResult, ErrorData> {
-    let state = self.state.read().await;
-    let contexts = state.list_contexts().await;
-    drop(state);
+    let contexts = self.state.list_contexts().await;
 
     // Static progressive-discovery documentation resources come first so
     // callers (and conformance smoke checks) can read them with zero browser

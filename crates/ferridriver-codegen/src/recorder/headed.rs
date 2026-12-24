@@ -34,7 +34,8 @@ impl HeadedRecorder {
 
   async fn open_page(&self) -> Result<(ferridriver::Browser, Arc<Page>)> {
     let browser = chromium()
-      .launch(LaunchOptions {
+      .launch()
+      .options(LaunchOptions {
         headless: Some(false),
         ..Default::default()
       })
@@ -49,7 +50,7 @@ impl HeadedRecorder {
       ..Default::default()
     });
     let ctx = browser.new_context().maybe_options(ctx_opts).await?;
-    let page = Box::pin(ctx.new_page()).await?;
+    let page = ctx.new_page().await?;
     page.goto(&self.options.url).await?;
     Ok((browser, page))
   }
@@ -159,7 +160,7 @@ async fn wait_for_stop(page: &Arc<Page>) -> Result<bool> {
     let mut term =
       signal(SignalKind::terminate()).map_err(|e| ferridriver::error::FerriError::backend(format!("signal: {e}")))?;
     tokio::select! {
-      _ = page.wait_for_event("close", Some(86_400_000)) => Ok(true),
+      _ = page.wait_for_event("close").timeout(86_400_000) => Ok(true),
       _ = tokio::signal::ctrl_c() => { eprintln!("\nRecording stopped."); Ok(false) }
       _ = term.recv() => { eprintln!("\nRecording stopped."); Ok(false) }
     }
@@ -167,7 +168,7 @@ async fn wait_for_stop(page: &Arc<Page>) -> Result<bool> {
   #[cfg(not(unix))]
   {
     tokio::select! {
-      _ = page.wait_for_event("close", Some(86_400_000)) => Ok(true),
+      _ = page.wait_for_event("close").timeout(86_400_000) => Ok(true),
       _ = tokio::signal::ctrl_c() => { eprintln!("\nRecording stopped."); Ok(false) }
     }
   }

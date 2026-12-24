@@ -122,7 +122,8 @@ pub fn trace_param(trace: &std::path::Path) -> String {
 #[cfg(feature = "server")]
 pub async fn open_app_window(url: &str) -> Result<(), String> {
   let browser = ferridriver::chromium()
-    .launch(ferridriver::options::LaunchOptions {
+    .launch()
+    .options(ferridriver::options::LaunchOptions {
       headless: Some(false),
       args: vec![format!("--app={url}"), "--window-size=1280,800".to_string()],
       ..ferridriver::options::LaunchOptions::default()
@@ -133,7 +134,7 @@ pub async fn open_app_window(url: &str) -> Result<(), String> {
   // `--app` opened the window already; `page()` adopts it.
   let page = Box::pin(browser.page()).await.map_err(|e| e.to_string())?;
   tokio::select! {
-    _ = page.wait_for_event("close", Some(86_400_000)) => {},
+    _ = page.wait_for_event("close").timeout(86_400_000) => {},
     _ = tokio::signal::ctrl_c() => {},
   }
   let _ = browser.close().await;

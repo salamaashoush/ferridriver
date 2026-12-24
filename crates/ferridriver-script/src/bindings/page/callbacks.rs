@@ -381,7 +381,7 @@ pub(crate) struct EventListenerEntry {
 pub(crate) struct PageCallbacksUd(std::cell::RefCell<PageCallbacks>);
 
 /// One `(listener_id, remove_after_dispatch, event)` message from a core
-/// `EventCallback` (backend task) to the context's event pump.
+/// listener (backend task) to the context's event pump.
 pub(crate) enum PageEventMsg {
   /// One event for one listener id; `remove_after` is a `once`
   /// registration retiring itself.

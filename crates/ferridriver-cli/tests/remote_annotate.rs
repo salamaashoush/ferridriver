@@ -372,7 +372,7 @@ async fn a_viewer_names_a_tab_before_the_agent_does_anything() -> anyhow::Result
     ferridriver::options::BrowserKind::Chromium,
     ferridriver::backend::BackendKind::CdpWs,
   )
-  .connect_over_cdp(&endpoint, ferridriver::options::ConnectOverCdpOptions::default())
+  .connect_over_cdp(&endpoint)
   .await?;
   let tab = app.page().await?;
   tab.goto(PAGE).await?;
@@ -633,7 +633,7 @@ impl Person {
       ferridriver::options::BrowserKind::Chromium,
       ferridriver::backend::BackendKind::CdpWs,
     )
-    .connect_over_cdp(endpoint, ferridriver::options::ConnectOverCdpOptions::default())
+    .connect_over_cdp(endpoint)
     .await?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {

@@ -93,6 +93,8 @@ regex = { workspace = true }
 rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+# The session tests drive a WebDriver contract server.
+ferridriver = { workspace = true, features = ["webdriver"] }
 tempfile = "3"
 tracing-subscriber = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }

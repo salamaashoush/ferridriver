@@ -424,7 +424,7 @@ async fn htmx_adds_and_deletes_item(
 
     // Fill the form and trigger hx-post="/todos" hx-target="#todo-list" hx-swap="beforeend".
     page.locator("input[name=title]").fill("Zero-JS full-stack").await?;
-    let waiter = page.wait_for_response(UrlMatcher::glob("**/todos")?, None);
+    let waiter = page.wait_for_response("**/todos");
     page.get_by_role("button").name("Add").click().await?;
     let resp = waiter.await?;
     assert_eq!(resp.status(), 200);

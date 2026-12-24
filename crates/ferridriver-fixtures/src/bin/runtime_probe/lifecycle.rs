@@ -93,7 +93,7 @@ impl Lifecycle {
       Action::ExposeFunction { name, callback } => {
         self
           .page()?
-          .expose_function(
+          .expose_callback(
             &name,
             Arc::new(move |args| Box::pin(async move { Ok(callback.call(&args).into()) })),
           )
@@ -234,7 +234,8 @@ pub(crate) async fn run(backend: Backend, actions: Vec<Action>) -> Result<Value>
     Backend::Webkit => (BrowserKind::WebKit, BackendKind::WebKit),
   };
   let browser = BrowserType::with_backend(kind, backend)
-    .launch(LaunchOptions {
+    .launch()
+    .options(LaunchOptions {
       headless: Some(true),
       ..Default::default()
     })

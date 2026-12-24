@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use ferridriver::BrowserType;
 use ferridriver::options::{
-  self as core_opts, BrowserTypeOptions, ChromiumTransport, ConnectOptions, ConnectOverCdpOptions, IgnoreDefaultArgs,
-  LaunchOptions, LaunchPersistentContextOptions,
+  self as core_opts, BrowserKind, BrowserTypeOptions, ChromiumTransport, ConnectOptions, ConnectOverCdpOptions,
+  IgnoreDefaultArgs, LaunchOptions, LaunchPersistentContextOptions,
 };
 use rquickjs::function::Opt;
 use rquickjs::{Ctx, JsLifetime, Value, class::Class, class::Trace};
@@ -446,23 +446,23 @@ fn chromium_factory<'js>(ctx: Ctx<'js>, opts: Opt<Value<'js>>) -> rquickjs::Resu
 }
 
 fn firefox_factory(ctx: Ctx<'_>) -> rquickjs::Result<Class<'_, BrowserTypeJs>> {
-  Class::instance(ctx, BrowserTypeJs::new(BrowserType::firefox()))
+  Class::instance(ctx, BrowserTypeJs::new(BrowserType::of(BrowserKind::Firefox)))
 }
 
 fn safari_factory(ctx: Ctx<'_>) -> rquickjs::Result<Class<'_, BrowserTypeJs>> {
-  Class::instance(ctx, BrowserTypeJs::new(BrowserType::safari()))
+  Class::instance(ctx, BrowserTypeJs::new(BrowserType::of(BrowserKind::Safari)))
 }
 
 fn ladybird_factory(ctx: Ctx<'_>) -> rquickjs::Result<Class<'_, BrowserTypeJs>> {
-  Class::instance(ctx, BrowserTypeJs::new(BrowserType::ladybird()))
+  Class::instance(ctx, BrowserTypeJs::new(BrowserType::of(BrowserKind::Ladybird)))
 }
 
 fn lightpanda_factory(ctx: Ctx<'_>) -> rquickjs::Result<Class<'_, BrowserTypeJs>> {
-  Class::instance(ctx, BrowserTypeJs::new(BrowserType::lightpanda()))
+  Class::instance(ctx, BrowserTypeJs::new(BrowserType::of(BrowserKind::Lightpanda)))
 }
 
 fn webkit_factory(ctx: Ctx<'_>) -> rquickjs::Result<Class<'_, BrowserTypeJs>> {
-  Class::instance(ctx, BrowserTypeJs::new(BrowserType::webkit()))
+  Class::instance(ctx, BrowserTypeJs::new(BrowserType::of(BrowserKind::WebKit)))
 }
 
 /// Give each factory the methods of the browser type it makes, so

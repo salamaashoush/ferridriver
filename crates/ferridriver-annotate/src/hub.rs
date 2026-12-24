@@ -16,7 +16,6 @@ use std::sync::{Arc, OnceLock, RwLock, Weak};
 use rustc_hash::FxHashMap;
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 
-use ferridriver::backend::AnyPage;
 use ferridriver::cdp_session::CdpSession;
 use ferridriver::error::{FerriError, Result};
 use ferridriver::page::Page;
@@ -103,7 +102,7 @@ impl ResolverPool {
     resolve_sources: bool,
   ) -> Option<ResolvedElementProvenance> {
     let world = PrivateWorld::of(main_page).await.ok()?;
-    let AnyPage::Cdp(cdp) = main_page.inner() else {
+    let Some(cdp) = main_page.inner().as_cdp() else {
       let maps = self.page_maps.get_or_insert_with(PageSourceMaps::default);
       maps.set_policy(main_page.navigation_policy().await);
       return maps

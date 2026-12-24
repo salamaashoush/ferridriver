@@ -154,23 +154,19 @@ await browser.close();
 
 ```rust title="login.rs"
 use ferridriver::browser_type::chromium;
-use ferridriver::options::LaunchOptions;
-use ferridriver::url_matcher::UrlMatcher;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let browser = chromium()
-        .launch(LaunchOptions {
-            channel: Some("chromium".into()),
-            ..Default::default()
-        })
+        .launch()
+        .channel("chromium")
         .await?;
     let page = browser.page().await?;
 
     page.goto("https://app.example.com/login").await?;
     page.get_by_label("Email").fill("user@example.com").await?;
     page.get_by_role("button").name("Sign in").click().await?;
-    page.wait_for_url(UrlMatcher::glob("**/dashboard")?).await?;
+    page.wait_for_url("**/dashboard").await?;
 
     browser.close().await?;
     Ok(())
