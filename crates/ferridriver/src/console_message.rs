@@ -35,7 +35,7 @@
 
 use std::sync::Arc;
 
-use crate::js_handle::JSHandle;
+use crate::js_handle::{JSHandle, WeakJSHandle};
 use crate::page::Page;
 
 /// `{ url, lineNumber, columnNumber }` source location of the
@@ -68,7 +68,7 @@ pub struct ConsoleStackFrame {
 }
 
 /// Live console-message handle. Cheaply cloneable — every clone
-/// shares the same arg handles. Mirrors Playwright's `ConsoleMessage`
+/// shares the same arguments. Mirrors Playwright's `ConsoleMessage`
 /// client class.
 #[derive(Clone)]
 pub struct ConsoleMessage {
@@ -86,7 +86,7 @@ struct ConsoleMessageState {
   /// from args" — `text()` lazily joins `args.map(jsonValue)`.
   text_override: std::sync::OnceLock<String>,
   explicit_text: Option<String>,
-  args: Vec<JSHandle>,
+  args: Vec<WeakJSHandle>,
   location: ConsoleMessageLocation,
   stack_trace: Vec<ConsoleStackFrame>,
   timestamp: u64,
@@ -148,7 +148,7 @@ impl ConsoleMessage {
         type_str: type_str.into(),
         text_override: std::sync::OnceLock::new(),
         explicit_text: text,
-        args,
+        args: args.into_iter().map(|arg| arg.downgrade()).collect(),
         location,
         stack_trace,
         timestamp,
@@ -220,7 +220,7 @@ impl ConsoleMessage {
       type_str,
       text_override: std::sync::OnceLock::new(),
       explicit_text,
-      args,
+      args: args.into_iter().map(|arg| arg.downgrade()).collect(),
       location,
       stack_trace,
       timestamp,
@@ -259,7 +259,7 @@ impl ConsoleMessage {
         type_str: type_str.into(),
         text_override: std::sync::OnceLock::new(),
         explicit_text: text,
-        args,
+        args: args.into_iter().map(|arg| arg.downgrade()).collect(),
         location,
         stack_trace,
         timestamp,
@@ -301,14 +301,20 @@ impl ConsoleMessage {
   fn preview(&self, index: usize) -> String {
     let described = self.inner.previews.get(index).and_then(Clone::clone);
     described
-      .or_else(|| self.inner.args.get(index).map(preview_arg))
+      .or_else(|| self.inner.args.get(index).map(|arg| preview_arg(arg.backing())))
       .unwrap_or_default()
   }
 
   /// Live `JSHandle` args. Playwright: `ConsoleMessage.args(): JSHandle[]`.
+  /// A message does not hold its page, so those of a page whose every
+  /// handle was dropped are gone.
   #[must_use]
-  pub fn args(&self) -> &[JSHandle] {
-    &self.inner.args
+  pub fn args(&self) -> Vec<JSHandle> {
+    self.inner.args.iter().filter_map(WeakJSHandle::upgrade).collect()
+  }
+
+  pub(crate) fn args_count(&self) -> usize {
+    self.inner.args.len()
   }
 
   /// Source location of the `console.*` call site. Playwright:
@@ -406,8 +412,8 @@ impl std::fmt::Debug for ConsoleMessage {
 /// matches Playwright's `server/console.ts::text()` which calls
 /// `JSHandle.preview()` (stringified `Object.prototype.toString` on
 /// remote objects).
-fn preview_arg(h: &JSHandle) -> String {
-  match h.backing() {
+fn preview_arg(backing: &crate::js_handle::JSHandleBacking) -> String {
+  match backing {
     crate::js_handle::JSHandleBacking::Value(v) => match v.to_json_like() {
       Some(serde_json::Value::Null) => "null".to_string(),
       Some(serde_json::Value::Bool(b)) => b.to_string(),

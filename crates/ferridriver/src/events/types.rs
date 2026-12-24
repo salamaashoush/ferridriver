@@ -114,7 +114,7 @@ impl PageEvent {
             "columnNumber": loc.column_number,
           },
           "timestamp": msg.timestamp(),
-          "argsCount": msg.args().len(),
+          "argsCount": msg.args_count(),
         })
       },
       PageEvent::Response(r) => serde_json::json!({

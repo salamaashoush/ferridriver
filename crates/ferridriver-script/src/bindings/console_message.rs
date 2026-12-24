@@ -56,9 +56,10 @@ impl ConsoleMessageJs {
     )]
     ctx: rquickjs::Ctx<'js>,
   ) -> rquickjs::Result<Vec<rquickjs::Value<'js>>> {
-    let mut out = Vec::with_capacity(self.inner.args().len());
-    for h in self.inner.args() {
-      let instance = Class::instance(ctx.clone(), JSHandleJs::new(h.clone()))?;
+    let args = self.inner.args();
+    let mut out = Vec::with_capacity(args.len());
+    for h in args {
+      let instance = Class::instance(ctx.clone(), JSHandleJs::new(h))?;
       out.push(rquickjs::IntoJs::into_js(instance, &ctx)?);
     }
     Ok(out)

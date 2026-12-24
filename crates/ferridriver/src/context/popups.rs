@@ -19,13 +19,14 @@ use crate::state::BrowserState;
 /// / `bidiBrowser._onBrowsingContextCreated` /
 /// `wkBrowser._onPageProxyCreated` handling.
 pub(crate) fn spawn_popup_pump(
-  state: Arc<RwLock<BrowserState>>,
+  state: std::sync::Weak<RwLock<BrowserState>>,
   instance: Arc<str>,
   browser: &crate::backend::AnyBrowser,
 ) {
   let mut rx = browser.tap_popups();
   tokio::spawn(async move {
     while let Some(opened) = rx.recv().await {
+      let Some(state) = state.upgrade() else { return };
       let popup = match opened {
         crate::backend::Opened::Popup(popup) => popup,
         crate::backend::Opened::ServiceWorker {
@@ -36,7 +37,6 @@ pub(crate) fn spawn_popup_pump(
           continue;
         },
       };
-      let state = Arc::clone(&state);
       let instance = Arc::clone(&instance);
       // Per-popup task: registration is a multi-await sequence and the
       // pump must keep consuming (two rapid popups must not serialize

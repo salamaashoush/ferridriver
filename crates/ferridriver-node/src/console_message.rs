@@ -51,8 +51,7 @@ impl ConsoleMessage {
     self
       .inner
       .args()
-      .iter()
-      .cloned()
+      .into_iter()
       .map(crate::js_handle::JSHandle::wrap)
       .collect()
   }

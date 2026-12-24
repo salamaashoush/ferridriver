@@ -137,6 +137,12 @@ fn resolve_browser_trace_categories(options: &BrowserTracingOptions) -> Vec<Stri
 ///
 /// `Clone` is cheap — all clones share the same underlying browser process
 /// and state via `Arc`. This enables exposing `browser` as a test fixture.
+///
+/// A browser that was launched closes once the last `Browser`,
+/// `BrowserContext` and `Page` of it are dropped, in the background;
+/// [`Self::close`] waits for it and says how it went. One that was only
+/// connected to stays open. An event listener that captures one of these
+/// handles keeps the browser running.
 #[derive(Clone)]
 pub struct Browser {
   inner: Arc<BrowserInner>,
@@ -396,11 +402,24 @@ impl Browser {
 
   /// Follow the browser connection: when it ends, by `close()` or
   /// because the browser went away, report it once as `disconnected`.
+  /// A handle kept here would keep the browser running for ever.
   fn watch_connection(self, closed: Option<futures::future::BoxFuture<'static, ()>>) -> Self {
     if let (Some(closed), Ok(runtime)) = (closed, tokio::runtime::Handle::try_current()) {
-      let browser = self.clone();
+      let inner = Arc::downgrade(&self.inner);
+      let events = self.events.clone();
+      let disconnected = Arc::clone(&self.disconnected);
+      let inherited_context_options = self.inherited_context_options.clone();
+      let context_owner = self.context_owner;
       runtime.spawn(async move {
         closed.await;
+        let Some(inner) = inner.upgrade() else { return };
+        let browser = Self {
+          inner,
+          events,
+          disconnected,
+          inherited_context_options,
+          context_owner,
+        };
         browser.did_disconnect().await;
       });
     }

@@ -762,6 +762,33 @@ pub(crate) type TestIdAttributeSlot = Arc<std::sync::RwLock<Option<String>>>;
 
 type TimeoutsByContext = Arc<std::sync::Mutex<HashMap<String, Arc<crate::timeout_settings::TimeoutSettings>>>>;
 
+/// Every handle a browser can be reached by holds its state. Once the last
+/// is dropped nobody could close it any more, so the ones launched here are
+/// closed; one only connected to is somebody else's.
+impl Drop for BrowserState {
+  fn drop(&mut self) {
+    let abandoned: Vec<AnyBrowser> = std::mem::take(&mut self.instances)
+      .into_values()
+      .filter(|instance| instance.launched)
+      .map(|instance| instance.browser)
+      .collect();
+    if abandoned.is_empty() {
+      return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+      tracing::warn!("a browser was dropped outside of a runtime, and ends with the process");
+      return;
+    };
+    runtime.spawn(async move {
+      for mut browser in abandoned {
+        if let Err(error) = browser.close().await {
+          tracing::warn!(%error, "closing a browser nobody holds any more failed");
+        }
+      }
+    });
+  }
+}
+
 impl BrowserState {
   /// Construct a `BrowserState` from an internal
   /// [`LaunchPlan`](crate::options::LaunchPlan). This is the single
@@ -887,11 +914,11 @@ impl BrowserState {
   /// registered, configured and announced as `'page'` events. A state
   /// nobody shares has nowhere to register them, and starts none.
   fn start_popup_pump(&mut self, instance: &str) {
-    let Some(state) = self.shared.upgrade() else {
+    if self.shared.strong_count() == 0 {
       return;
-    };
+    }
     if let Some(browser) = self.claim_popup_pump(instance) {
-      crate::context::spawn_popup_pump(state, Arc::from(instance), &browser);
+      crate::context::spawn_popup_pump(std::sync::Weak::clone(&self.shared), Arc::from(instance), &browser);
     }
   }
 

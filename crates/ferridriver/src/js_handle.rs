@@ -224,7 +224,54 @@ pub struct JSHandle {
   is_node: bool,
 }
 
+/// A [`JSHandle`] as the browser's own records keep it, which must not hold
+/// the page they are of.
+pub(crate) struct WeakJSHandle {
+  owner: WeakOwner,
+  backing: JSHandleBacking,
+  disposed: Arc<AtomicBool>,
+  is_node: bool,
+}
+
+enum WeakOwner {
+  Page(crate::page::WeakPage),
+  Worker(crate::worker::Worker),
+}
+
+impl WeakJSHandle {
+  pub(crate) fn backing(&self) -> &JSHandleBacking {
+    &self.backing
+  }
+
+  /// `None` once every handle of the page was dropped.
+  pub(crate) fn upgrade(&self) -> Option<JSHandle> {
+    let owner = match &self.owner {
+      WeakOwner::Page(page) => JSHandleOwner::Page(page.upgrade()?),
+      WeakOwner::Worker(worker) => JSHandleOwner::Worker(worker.clone()),
+    };
+    Some(JSHandle {
+      owner,
+      backing: self.backing.clone(),
+      disposed: Arc::clone(&self.disposed),
+      is_node: self.is_node,
+    })
+  }
+}
+
 impl JSHandle {
+  pub(crate) fn downgrade(&self) -> WeakJSHandle {
+    let owner = match &self.owner {
+      JSHandleOwner::Page(page) => WeakOwner::Page(page.downgrade()),
+      JSHandleOwner::Worker(worker) => WeakOwner::Worker(worker.clone()),
+    };
+    WeakJSHandle {
+      owner,
+      backing: self.backing.clone(),
+      disposed: Arc::clone(&self.disposed),
+      is_node: self.is_node,
+    }
+  }
+
   /// Construct a remote-backed handle. Internal — callers go through
   /// page factories like `Page::query_selector` (`ElementHandle`) or
   /// `Page::evaluate_handle` (`JSHandle`). Element factories always
