@@ -8,13 +8,13 @@ use ferridriver_webkit_proto::network::{
   self as proto, LoadingFailedEvent, LoadingFinishedEvent, RequestWillBeSentEvent, ResponseReceivedEvent,
   WebSocketCreatedEvent, WebSocketFrame, WebSocketFrameErrorEvent,
 };
-use ferridriver_webkit_proto::page::ResourceType;
+use ferridriver_webkit_proto::page::ResourceType as ToldType;
 use serde_json::Value;
 
 use super::{Requests, TargetListenerCtx};
 use crate::network::{
-  BodyFn, Headers, RemoteAddr, Request as NetworkRequest, RequestInit, Response, ResponseInit, SecurityDetails,
-  WebSocket, WebSocketPayload,
+  BodyFn, Headers, RemoteAddr, Request as NetworkRequest, RequestInit, ResourceType, Response, ResponseInit,
+  SecurityDetails, WebSocket, WebSocketPayload,
 };
 
 /// Push a fresh [`NetworkRequest`] into the per-page table and the
@@ -48,16 +48,13 @@ pub(super) async fn handle_request_will_be_sent(ctx: &TargetListenerCtx, event: 
   if let Some(store) = ctx.scoped_secrets.load_full() {
     store.scrub_headers(&mut headers);
   }
-  let kind = event.r#type.unwrap_or(ResourceType::Other);
+  let kind = event.r#type.map_or_default(resource_type);
   let is_navigation_request = kind == ResourceType::Document;
   let req = NetworkRequest::new(RequestInit {
     id: event.request_id.clone(),
     url: event.request.url,
     method: event.request.method,
-    resource_type: match serde_json::to_value(kind) {
-      Ok(Value::String(name)) => name,
-      _ => "Other".to_string(),
-    },
+    resource_type: kind,
     is_navigation_request,
     post_data: event.request.post_data.and_then(|data| BASE64.decode(data).ok()),
     headers,
@@ -81,6 +78,33 @@ pub(super) async fn handle_request_will_be_sent(ctx: &TargetListenerCtx, event: 
     ctx.nav_slot.set_for_loader(req.clone(), event.loader_id);
   }
   ctx.emitter.emit(crate::events::PageEvent::Request(req));
+}
+
+/// Playwright's names for what asked for a resource
+/// (`wkInterceptableRequest.ts::toResourceType`).
+pub(super) fn resource_type(told: ToldType) -> ResourceType {
+  match told {
+    ToldType::Document => ResourceType::Document,
+    ToldType::StyleSheet => ResourceType::Stylesheet,
+    ToldType::Image => ResourceType::Image,
+    ToldType::Font => ResourceType::Font,
+    ToldType::Script => ResourceType::Script,
+    ToldType::Xhr => ResourceType::Xhr,
+    ToldType::Fetch => ResourceType::Fetch,
+    ToldType::Ping => ResourceType::Ping,
+    ToldType::Beacon => ResourceType::Beacon,
+    ToldType::WebSocket => ResourceType::WebSocket,
+    ToldType::EventSource => ResourceType::EventSource,
+    ToldType::Other | ToldType::Unknown => ResourceType::Other,
+  }
+}
+
+pub(super) fn requested(requests: &Requests, id: &str) -> Option<NetworkRequest> {
+  requests
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .get(id)
+    .cloned()
 }
 
 fn take(requests: &Requests, id: &str) -> Option<NetworkRequest> {
@@ -173,13 +197,9 @@ fn build_response(request: NetworkRequest, response: proto::Response, body_fn: O
 }
 
 pub(super) async fn handle_response_received(ctx: &TargetListenerCtx, event: ResponseReceivedEvent) {
-  let known = ctx
-    .requests
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .get(&event.request_id)
-    .cloned();
-  let Some(req) = known else { return };
+  let Some(req) = requested(&ctx.requests, &event.request_id) else {
+    return;
+  };
   let body_fn = build_body_fn(ctx.target(), event.request_id);
   tell_sent_headers(ctx, &req, &event.response).await;
   let response = build_response(req.clone(), event.response, Some(body_fn));

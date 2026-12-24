@@ -325,7 +325,7 @@ fn requests_since_navigation<'a>(
 #[cfg(test)]
 mod tests {
   use super::*;
-  use ferridriver::network::{Headers, Request, RequestInit, Response, ResponseInit};
+  use ferridriver::network::{Headers, Request, RequestInit, ResourceType, Response, ResponseInit};
 
   async fn make_request(
     id: &str,
@@ -339,7 +339,11 @@ mod tests {
       id: id.into(),
       url: url.into(),
       method: "GET".into(),
-      resource_type: if is_nav { "Document" } else { "Script" }.into(),
+      resource_type: if is_nav {
+        ResourceType::Document
+      } else {
+        ResourceType::Script
+      },
       is_navigation_request: is_nav,
       post_data: None,
       headers: Headers::default(),

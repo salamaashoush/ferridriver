@@ -10,6 +10,8 @@ use super::super::{
   Arc, BodyFn, EventEmitter, FxHashMap, NetworkRequest, NetworkSettings, PageEvent, RequestInit, Response,
   ResponseInit, RwLock, network,
 };
+use crate::network::ResourceType;
+
 use super::route_actions::{auth_attempt_key, forget_auth_attempts};
 
 /// Per-page bookkeeping for live `Request` / `Response` lifecycle objects
@@ -79,7 +81,7 @@ impl BidiNetworkTracker {
     }
     let headers = crate::network::headers_array_to_map(&header_entries);
     let raw_headers_fn = crate::network::known_raw_headers(header_entries);
-    let resource_type = resource_type(req, params.initiator.as_ref()).to_string();
+    let resource_type = resource_type(req, params.initiator.as_ref());
     let body_size = req.body_size.unwrap_or(0);
     let post_data = if body_size > 0 {
       self.session.get_request_body(&id).await
@@ -400,27 +402,26 @@ pub(in crate::backend::bidi::page) fn permissions_origin(url: &str) -> Option<St
 pub(in crate::backend::bidi::page) fn resource_type(
   request: &RequestData,
   initiator: Option<&Initiator>,
-) -> &'static str {
+) -> ResourceType {
   match request.destination.as_str() {
-    "audio" | "video" => "media",
-    "audioworklet" | "paintworklet" | "script" | "serviceworker" | "sharedworker" | "worker" => "script",
-    "document" | "frame" | "iframe" => "document",
-    "font" => "font",
-    "image" => "image",
-    "style" => "stylesheet",
-    "track" => "texttrack",
+    "audio" | "video" => ResourceType::Media,
+    "audioworklet" | "paintworklet" | "script" | "serviceworker" | "sharedworker" | "worker" => ResourceType::Script,
+    "document" | "frame" | "iframe" => ResourceType::Document,
+    "font" => ResourceType::Font,
+    "image" => ResourceType::Image,
+    "style" => ResourceType::Stylesheet,
+    "track" => ResourceType::TextTrack,
     "" => match request.initiator_type.as_deref() {
-      Some("fetch") => "fetch",
-      Some("font") => "font",
-      Some("xmlhttprequest") => "xhr",
+      Some("fetch") => ResourceType::Fetch,
+      Some("font") => ResourceType::Font,
+      Some("xmlhttprequest") => ResourceType::Xhr,
       None => match initiator.and_then(|initiator| initiator.r#type) {
-        Some(InitiatorType::Script) => "xhr",
-        Some(InitiatorType::Preflight) => "preflight",
-        _ => "document",
+        Some(InitiatorType::Script) => ResourceType::Xhr,
+        _ => ResourceType::Document,
       },
-      Some(_) => "other",
+      Some(_) => ResourceType::Other,
     },
-    _ => "other",
+    _ => ResourceType::Other,
   }
 }
 

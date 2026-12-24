@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use crate::events::PageEvent;
-use crate::network::Request;
+use crate::network::{Request, ResourceType};
 
 const QUIET: Duration = Duration::from_millis(500);
 
@@ -99,7 +99,7 @@ impl NetworkIdle {
   }
 
   fn request_started(self: &Arc<Self>, request: &Request) {
-    if is_favicon(request) || request.resource_type().eq_ignore_ascii_case("eventsource") {
+    if is_favicon(request) || request.kind() == ResourceType::EventSource {
       return;
     }
     let Some(frame_id) = request.frame_id() else {
@@ -253,13 +253,13 @@ mod tests {
   use super::*;
   use crate::backend::FrameInfo;
 
-  fn request(id: &str, frame: &str, url: &str, resource_type: &str) -> Request {
+  fn request(id: &str, frame: &str, url: &str, resource_type: ResourceType) -> Request {
     Request::new(crate::network::RequestInit {
       id: id.into(),
       url: url.into(),
       method: "GET".into(),
-      resource_type: resource_type.into(),
-      is_navigation_request: resource_type == "Document",
+      resource_type,
+      is_navigation_request: resource_type == ResourceType::Document,
       post_data: None,
       headers: crate::network::Headers::default(),
       frame_id: Some(frame.into()),
@@ -289,7 +289,7 @@ mod tests {
   async fn fires_after_quiet_and_stays_fired_while_new_requests_run() {
     let idle = Arc::new(NetworkIdle::default());
     idle.observe(&main_frame("main"));
-    let data = request("1", "main", "http://example.com/data", "Fetch");
+    let data = request("1", "main", "http://example.com/data", ResourceType::Fetch);
     idle.observe(&PageEvent::Request(data.clone()));
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(!fired(&idle, "main").await, "busy while a request is in flight");
@@ -304,7 +304,7 @@ mod tests {
       "2",
       "main",
       "http://example.com/more",
-      "Fetch",
+      ResourceType::Fetch,
     )));
     assert!(fired(&idle, "main").await, "fired once per document");
   }
@@ -324,7 +324,7 @@ mod tests {
       name: String::new(),
       url: String::new(),
     }));
-    let image = request("3", "child", "http://example.com/a.png", "Image");
+    let image = request("3", "child", "http://example.com/a.png", ResourceType::Image);
     idle.observe(&PageEvent::Request(image.clone()));
     tokio::time::sleep(QUIET * 2).await;
     assert!(!fired(&idle, "main").await, "the child is still loading");
@@ -342,13 +342,13 @@ mod tests {
       "4",
       "main",
       "http://example.com/favicon.ico",
-      "Image",
+      ResourceType::Image,
     )));
     idle.observe(&PageEvent::Request(request(
       "5",
       "main",
       "http://example.com/events",
-      "EventSource",
+      ResourceType::EventSource,
     )));
     tokio::time::sleep(QUIET * 2).await;
     assert!(fired(&idle, "main").await);

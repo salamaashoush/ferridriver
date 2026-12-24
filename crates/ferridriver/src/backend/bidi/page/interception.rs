@@ -148,7 +148,7 @@ impl BidiPage {
         method: request.method.clone(),
         headers,
         post_data: None,
-        resource_type: listeners::resource_type(request, sent.initiator.as_ref()).to_string(),
+        resource_type: listeners::resource_type(request, sent.initiator.as_ref()),
       };
 
       // Resolve each blocked request on its own task — running the

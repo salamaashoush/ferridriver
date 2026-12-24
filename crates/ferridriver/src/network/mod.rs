@@ -21,6 +21,7 @@ use tokio::sync::{Notify, RwLock};
 use crate::error::{FerriError, Result};
 
 mod headers;
+mod resource_type;
 mod response;
 #[cfg(test)]
 mod tests;
@@ -31,6 +32,7 @@ pub(crate) use headers::{
   get_header_value, headers_array_to_map, headers_map_to_split_array, headers_to_array, known_raw_headers,
   lowercase_names,
 };
+pub use resource_type::ResourceType;
 pub(crate) use response::ResponseState;
 pub use response::{Response, ResponseInit};
 pub use websocket::{WebSocket, WebSocketEvent, WebSocketPayload};
@@ -231,7 +233,7 @@ pub(crate) struct RequestState {
   id: String,
   url: String,
   method: String,
-  resource_type: String,
+  resource_type: ResourceType,
   is_navigation_request: bool,
   post_data: Option<Vec<u8>>,
   provisional_headers: Headers,
@@ -323,7 +325,11 @@ impl Request {
   }
   #[must_use]
   pub fn resource_type(&self) -> &str {
-    &self.inner.resource_type
+    self.inner.resource_type.as_str()
+  }
+  #[must_use]
+  pub(crate) fn kind(&self) -> ResourceType {
+    self.inner.resource_type
   }
   #[must_use]
   pub fn id(&self) -> &str {
@@ -776,7 +782,7 @@ pub struct RequestInit {
   pub id: String,
   pub url: String,
   pub method: String,
-  pub resource_type: String,
+  pub resource_type: ResourceType,
   pub is_navigation_request: bool,
   pub post_data: Option<Vec<u8>>,
   pub headers: Headers,
@@ -972,7 +978,7 @@ mod diagnostic_tests {
       id: "req-42".into(),
       url: "https://api.example.test/items".into(),
       method: "POST".into(),
-      resource_type: "Fetch".into(),
+      resource_type: ResourceType::Fetch,
       is_navigation_request: false,
       post_data: Some(br#"{"q":"rust"}"#.to_vec()),
       headers: req_headers,
@@ -1038,7 +1044,7 @@ mod diagnostic_tests {
       id: "req-bin".into(),
       url: "https://cdn.example.test/logo.png".into(),
       method: "GET".into(),
-      resource_type: "Image".into(),
+      resource_type: ResourceType::Image,
       is_navigation_request: false,
       post_data: None,
       headers: Headers::default(),

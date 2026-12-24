@@ -7,7 +7,6 @@ use ferridriver_cdp_proto::fetch::{
 use ferridriver_cdp_proto::network::{ErrorReason, SetCacheDisabled};
 use ferridriver_cdp_proto::runtime::{AddBinding, BindingCalledEvent};
 use ferridriver_cdp_proto::{CdpEvent, page, target};
-use ferridriver_types::protocol::name_of;
 
 use super::*;
 
@@ -650,7 +649,7 @@ impl CdpPage {
         method: request.method.clone(),
         headers: request.headers.clone().into_iter().collect(),
         post_data: request.post_data.clone(),
-        resource_type: name_of(event.resource_type),
+        resource_type: super::network_tracker::resource_type(event.resource_type),
       };
 
       // Each paused request is resolved on its own task. Running the

@@ -268,7 +268,7 @@ pub fn classify_http_action(request: &InterceptedRequest) -> ActionKind {
     .as_deref()
     .is_some_and(|ct| ct.starts_with("application/x-www-form-urlencoded") || ct.starts_with("multipart/form-data"));
   let is_doc_post =
-    request.resource_type.eq_ignore_ascii_case("document") && request.method.eq_ignore_ascii_case("post");
+    request.resource_type == crate::network::ResourceType::Document && request.method.eq_ignore_ascii_case("post");
   if is_form_ct || is_doc_post {
     ActionKind::FormSubmit
   } else {
@@ -418,7 +418,7 @@ mod tests {
       method: method.to_owned(),
       headers,
       post_data: body.map(str::to_owned),
-      resource_type: "Fetch".to_owned(),
+      resource_type: crate::network::ResourceType::Fetch,
     }
   }
 

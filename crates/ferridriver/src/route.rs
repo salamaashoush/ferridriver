@@ -400,8 +400,8 @@ pub struct InterceptedRequest {
   pub headers: FxHashMap<String, String>,
   /// POST body (if any).
   pub post_data: Option<String>,
-  /// Resource type (Document, Script, Stylesheet, Image, etc.).
-  pub resource_type: String,
+  /// What the page asked for it as.
+  pub resource_type: crate::network::ResourceType,
 }
 
 /// Playwright: `route.fetch(options?: { headers?, maxRedirects?,
@@ -626,7 +626,7 @@ impl Route {
       id: self.request.request_id.clone(),
       url: self.request.url.clone(),
       method: self.request.method.clone(),
-      resource_type: self.request.resource_type.clone(),
+      resource_type: self.request.resource_type,
       is_navigation_request: false,
       post_data: self.request.post_data.clone().map(String::into_bytes),
       headers: self.request.headers.clone(),
@@ -1366,7 +1366,7 @@ mod tests {
       method: "POST".to_string(),
       headers,
       post_data: Some("hello".to_string()),
-      resource_type: "Fetch".to_string(),
+      resource_type: crate::network::ResourceType::Fetch,
     }
   }
 
@@ -1576,7 +1576,7 @@ mod tests {
     let req = route.network_request();
     assert_eq!(req.url(), "https://example.com/api");
     assert_eq!(req.method(), "POST");
-    assert_eq!(req.resource_type(), "Fetch");
+    assert_eq!(req.resource_type(), "fetch");
     assert_eq!(req.post_data().as_deref(), Some("hello"));
     assert!(!req.is_navigation_request());
   }

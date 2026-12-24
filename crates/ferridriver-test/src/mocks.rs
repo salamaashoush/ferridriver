@@ -95,7 +95,7 @@ mod tests {
       method: method.to_owned(),
       headers: FxHashMap::default(),
       post_data: None,
-      resource_type: "Fetch".to_owned(),
+      resource_type: ferridriver::network::ResourceType::Fetch,
     }
   }
 

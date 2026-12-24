@@ -1563,7 +1563,7 @@ mod tests {
       method: "GET".to_owned(),
       headers: initial_headers,
       post_data: None,
-      resource_type: "Fetch".to_owned(),
+      resource_type: crate::network::ResourceType::Fetch,
     };
     let action = run_route_chain(&routes, allowed_req).await;
     let headers = match action {
@@ -1586,7 +1586,7 @@ mod tests {
       method: "GET".to_owned(),
       headers: stale_headers,
       post_data: None,
-      resource_type: "Fetch".to_owned(),
+      resource_type: crate::network::ResourceType::Fetch,
     };
     let denied_action = run_route_chain(&routes, denied_req).await;
     let denied_headers = match denied_action {

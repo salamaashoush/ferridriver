@@ -1713,7 +1713,7 @@ mod tests {
       method: method.to_owned(),
       headers: FxHashMap::default(),
       post_data: post_data.map(str::to_owned),
-      resource_type: "Fetch".to_owned(),
+      resource_type: crate::network::ResourceType::Fetch,
     }
   }
 
@@ -2217,7 +2217,7 @@ mocks:
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#
           .to_owned(),
       ),
-      resource_type: "Fetch".to_owned(),
+      resource_type: crate::network::ResourceType::Fetch,
     };
     let Some(RouteAction::Fulfill(mcp_resp)) = router.evaluate(&mcp_req).await else {
       panic!("expected MCP initialize response");
@@ -2236,7 +2236,7 @@ mocks:
       post_data: Some(
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lookup","arguments":{}}}"#.to_owned(),
       ),
-      resource_type: "Fetch".to_owned(),
+      resource_type: crate::network::ResourceType::Fetch,
     };
     let Some(RouteAction::Fulfill(tool_resp)) = router.evaluate(&tool_req).await else {
       panic!("expected MCP tool response");

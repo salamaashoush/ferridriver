@@ -528,6 +528,13 @@ async fn handle_control(
   if action == "page" {
     return fx_html(&format!("<h1>Loading</h1><img src=\"/fx/control/hold/{key}\">"));
   }
+  // Goes elsewhere by script, with its own load held up until released.
+  if action == "leaving" {
+    return fx_html(&format!(
+      "<title>Leaving</title><script>location.href = '/fx/inner?from-script'</script>\
+       <script src=\"/fx/control/hold/{key}\"></script>"
+    ));
+  }
   let signal = {
     let mut held = state.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     held
@@ -559,6 +566,49 @@ async fn fx_slow(query: Option<&str>) -> Response<Body> {
     .unwrap_or(1000);
   tokio::time::sleep(std::time::Duration::from_millis(ms.min(120_000))).await;
   fx_text("slow")
+}
+
+/// Headers at once and a body of `bytes` bytes `ms` later, so the end of a
+/// response is well behind its start.
+fn fx_late_body(query: Option<&str>) -> Response<Body> {
+  let number = |key: &str, default: u64| {
+    let told = query_values(query, key).into_iter().next();
+    told.and_then(|told| told.parse().ok()).unwrap_or(default)
+  };
+  let (ms, bytes) = (number("ms", 300).min(10_000), number("bytes", 5000).min(1_000_000));
+  let body = futures::stream::once(async move {
+    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    Ok::<_, std::convert::Infallible>("x".repeat(usize::try_from(bytes).unwrap_or_default()))
+  });
+  Response::builder()
+    .status(200)
+    .header("content-type", "text/plain")
+    .header("content-length", bytes)
+    .body(Body::from_stream(body))
+    .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// One resource of each kind a page commonly asks for.
+fn fx_resources() -> Response<Body> {
+  fx_html(
+    "<!doctype html><link rel=\"stylesheet\" href=\"/fx/resources/style.css\">\
+     <script src=\"/fx/resources/script.js\"></script><img src=\"/fx/resources/image.svg\">\
+     <script>const xhr = new XMLHttpRequest(); xhr.open('GET', '/fx/resources/xhr'); xhr.send();\
+     fetch('/fx/resources/fetch');</script>",
+  )
+}
+
+fn fx_resource(name: &str) -> Response<Body> {
+  let (kind, body) = match name {
+    "style.css" => ("text/css", "body { margin: 0 }"),
+    "script.js" => ("text/javascript", "window.scriptRan = true"),
+    "image.svg" => (
+      "image/svg+xml",
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"/>",
+    ),
+    _ => ("text/plain", "resource"),
+  };
+  fx_build(200, kind, body.as_bytes().to_vec(), &[])
 }
 
 fn fx_http_client(path: &str, headers: &HeaderMap, body: &axum::body::Bytes) -> Response<Body> {
@@ -645,6 +695,10 @@ async fn handle_fx(
        { document.querySelector('h1').textContent = e.data; };</script>",
     ),
     "slow" => fx_slow(query.as_deref()).await,
+    "late-body" => fx_late_body(query.as_deref()),
+    "latin1" => fx_build(200, "text/plain; charset=iso-8859-1", b"caf\xe9".to_vec(), &[]),
+    "resources" => fx_resources(),
+    _ if let Some(name) = path.strip_prefix("resources/") => fx_resource(name),
     "api/users" => fx_json(&serde_json::json!({"users": ["alice", "bob"]})),
     "api/posts" => fx_json(&serde_json::json!({"posts": ["first"]})),
     "echo" => fx_build(200, "text/plain", body.to_vec(), &[]),

@@ -114,7 +114,7 @@ impl Route {
     self.request.method().to_string()
   }
 
-  /// The resource type (Document, Script, Stylesheet, Image, etc.).
+  /// The resource type (document, script, stylesheet, image, etc.).
   #[napi(getter)]
   pub fn resource_type(&self) -> String {
     self.request.resource_type().to_string()

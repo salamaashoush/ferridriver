@@ -20,8 +20,8 @@ use super::protocol::page::{SetCacheDisabled, WebSocketClosedEvent, WebSocketCre
 use crate::error::{FerriError, Result};
 use crate::events::PageEvent;
 use crate::network::{
-  BodyFn, HeaderEntry, Headers, RemoteAddr, Request, RequestInit, RequestSizes, RequestTiming, Response, ResponseInit,
-  SecurityDetails, WebSocket, WebSocketPayload,
+  BodyFn, HeaderEntry, Headers, RemoteAddr, Request, RequestInit, RequestSizes, RequestTiming, ResourceType, Response,
+  ResponseInit, SecurityDetails, WebSocket, WebSocketPayload,
 };
 use crate::route::{ContinueOverrides, FulfillResponse, InterceptedRequest, RegisteredRoute, RouteAction, RouteScope};
 
@@ -60,24 +60,24 @@ impl Network {
 }
 
 /// Playwright's names for what asked for a resource.
-fn resource_type(cause: &str, internal_cause: &str) -> &'static str {
+fn resource_type(cause: &str, internal_cause: &str) -> ResourceType {
   if internal_cause == "TYPE_INTERNAL_EVENTSOURCE" {
-    return "eventsource";
+    return ResourceType::EventSource;
   }
   match cause {
-    "TYPE_SCRIPT" => "script",
-    "TYPE_IMAGE" | "TYPE_IMAGESET" => "image",
-    "TYPE_STYLESHEET" => "stylesheet",
-    "TYPE_DOCUMENT" | "TYPE_SUBDOCUMENT" | "TYPE_REFRESH" => "document",
-    "TYPE_XMLHTTPREQUEST" => "xhr",
-    "TYPE_FONT" => "font",
-    "TYPE_MEDIA" => "media",
-    "TYPE_WEBSOCKET" => "websocket",
-    "TYPE_CSP_REPORT" => "cspreport",
-    "TYPE_BEACON" => "beacon",
-    "TYPE_FETCH" => "fetch",
-    "TYPE_WEB_MANIFEST" => "manifest",
-    _ => "other",
+    "TYPE_SCRIPT" => ResourceType::Script,
+    "TYPE_IMAGE" | "TYPE_IMAGESET" => ResourceType::Image,
+    "TYPE_STYLESHEET" => ResourceType::Stylesheet,
+    "TYPE_DOCUMENT" | "TYPE_SUBDOCUMENT" | "TYPE_REFRESH" => ResourceType::Document,
+    "TYPE_XMLHTTPREQUEST" => ResourceType::Xhr,
+    "TYPE_FONT" => ResourceType::Font,
+    "TYPE_MEDIA" => ResourceType::Media,
+    "TYPE_WEBSOCKET" => ResourceType::WebSocket,
+    "TYPE_CSP_REPORT" => ResourceType::CspReport,
+    "TYPE_BEACON" => ResourceType::Beacon,
+    "TYPE_FETCH" => ResourceType::Fetch,
+    "TYPE_WEB_MANIFEST" => ResourceType::Manifest,
+    _ => ResourceType::Other,
   }
 }
 
@@ -177,14 +177,14 @@ impl JugglerPage {
         post_data: post_data
           .as_deref()
           .map(|body| String::from_utf8_lossy(body).into_owned()),
-        resource_type: kind.to_string(),
+        resource_type: kind,
       });
     }
     let request = Request::new(RequestInit {
       id: event.request_id.clone(),
       url: event.url,
       method: event.method,
-      resource_type: kind.to_string(),
+      resource_type: kind,
       is_navigation_request: event.navigation_id.is_some(),
       post_data,
       headers,
@@ -542,8 +542,11 @@ mod tests {
 
   #[test]
   fn what_asked_is_named_as_playwright_names_it() {
-    assert_eq!(resource_type("TYPE_OTHER", "TYPE_INTERNAL_EVENTSOURCE"), "eventsource");
-    assert_eq!(resource_type("TYPE_SUBDOCUMENT", ""), "document");
-    assert_eq!(resource_type("TYPE_PING", ""), "other");
+    assert_eq!(
+      resource_type("TYPE_OTHER", "TYPE_INTERNAL_EVENTSOURCE"),
+      ResourceType::EventSource
+    );
+    assert_eq!(resource_type("TYPE_SUBDOCUMENT", ""), ResourceType::Document);
+    assert_eq!(resource_type("TYPE_PING", ""), ResourceType::Other);
   }
 }

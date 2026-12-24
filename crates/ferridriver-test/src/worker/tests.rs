@@ -775,7 +775,7 @@ mocks:
     method: "GET".to_owned(),
     headers: FxHashMap::default(),
     post_data: None,
-    resource_type: "Fetch".to_owned(),
+    resource_type: ferridriver::network::ResourceType::Fetch,
   };
 
   let hit = run_route_chain(&chain, req("https://app.test/api/hello")).await;

@@ -6,23 +6,51 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use ferridriver_webkit_proto::network::{
   InterceptContinue, InterceptRequestWithError, InterceptRequestWithResponse, InterceptWithRequest, NetworkStage,
-  RequestInterceptedEvent, ResourceErrorType,
+  RequestInterceptedEvent, RequestWillBeSentEvent, ResourceErrorType,
 };
 use ferridriver_webkit_proto::runtime::{CallFunctionOn, RemoteObject};
+use rustc_hash::FxHashMap;
 use serde_json::Value;
 
 use super::dispatch::Routes;
-use super::network::string_headers;
+use super::network::{resource_type, string_headers};
 use crate::backend::webkit::ConnectionError;
 use crate::backend::webkit::connection::Session;
+use crate::network::ResourceType;
+
+/// What the requests of a target asked for, which an interception does not
+/// say: each is told of just before it is intercepted.
+#[derive(Default)]
+pub(super) struct Asked(FxHashMap<String, ResourceType>);
+
+impl Asked {
+  pub(super) fn sent(&mut self, event: &RequestWillBeSentEvent) {
+    self
+      .0
+      .insert(event.request_id.clone(), event.r#type.map_or_default(resource_type));
+  }
+
+  pub(super) fn ended(&mut self, request_id: &str) {
+    self.0.remove(request_id);
+  }
+
+  pub(super) fn of(&self, request_id: &str) -> ResourceType {
+    self.0.get(request_id).copied().unwrap_or_default()
+  }
+}
 
 /// Translate `Network.requestIntercepted` into a matched
 /// [`crate::route::Route`] dispatch. When no route matches, continue
 /// unmodified.
-pub(super) fn handle_request_intercepted(event: RequestInterceptedEvent, target: &Session, routes: &Routes) {
+pub(super) fn handle_request_intercepted(
+  event: RequestInterceptedEvent,
+  kind: ResourceType,
+  target: &Session,
+  routes: &Routes,
+) {
   let target = target.clone();
   let routes = Arc::clone(routes);
-  tokio::spawn(async move { dispatch_intercepted(target, routes, event).await });
+  tokio::spawn(async move { dispatch_intercepted(target, routes, event, kind).await });
 }
 
 /// An interception that cannot be answered belongs to a page that has gone.
@@ -32,9 +60,9 @@ fn answered<T>(answer: Result<T, ConnectionError>) {
   }
 }
 
-async fn dispatch_intercepted(target: Session, routes: Routes, event: RequestInterceptedEvent) {
+async fn dispatch_intercepted(target: Session, routes: Routes, event: RequestInterceptedEvent, kind: ResourceType) {
   let request_id = event.request_id.clone();
-  let intercepted = intercepted(event);
+  let intercepted = intercepted(event, kind);
   let has_match = {
     let guard = routes.read().await;
     crate::route::any_matching_route(&guard, &intercepted.url)
@@ -76,7 +104,7 @@ async fn dispatch_intercepted(target: Session, routes: Routes, event: RequestInt
   }
 }
 
-fn intercepted(event: RequestInterceptedEvent) -> crate::route::InterceptedRequest {
+fn intercepted(event: RequestInterceptedEvent, resource_type: ResourceType) -> crate::route::InterceptedRequest {
   // Base64 on the wire, as on `Network.requestWillBeSent`
   // (`wkInterceptableRequest.ts`).
   let post_data = event.request.post_data.and_then(|data| {
@@ -89,7 +117,7 @@ fn intercepted(event: RequestInterceptedEvent) -> crate::route::InterceptedReque
     method: event.request.method,
     headers: string_headers(&event.request.headers),
     post_data,
-    resource_type: "Other".to_string(),
+    resource_type,
   }
 }
 

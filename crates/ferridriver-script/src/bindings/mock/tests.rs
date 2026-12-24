@@ -74,7 +74,7 @@ export default { registered: true };
     method: "GET".to_owned(),
     headers: FxHashMap::default(),
     post_data: None,
-    resource_type: "Fetch".to_owned(),
+    resource_type: ferridriver::network::ResourceType::Fetch,
   };
   let action = router.evaluate(&req).await;
   let Some(RouteAction::Fulfill(resp)) = action else {
@@ -101,7 +101,7 @@ async fn assert_mounted_dsl_routes_serve_http_mcp_and_ai(
       method: "GET".to_owned(),
       headers: FxHashMap::default(),
       post_data: None,
-      resource_type: "Fetch".to_owned(),
+      resource_type: ferridriver::network::ResourceType::Fetch,
     },
   )
   .await;
@@ -125,7 +125,7 @@ async fn assert_mounted_dsl_routes_serve_http_mcp_and_ai(
         r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"lookup_order","arguments":{"orderId":"ORD-42"}}}"#
           .to_owned(),
       ),
-      resource_type: "Fetch".to_owned(),
+      resource_type: ferridriver::network::ResourceType::Fetch,
     },
   )
   .await;
@@ -158,7 +158,7 @@ async fn assert_mounted_dsl_routes_serve_http_mcp_and_ai(
       post_data: Some(
         r#"{"model":"gpt-5-mini","stream":true,"messages":[{"role":"user","content":"hello"}]}"#.to_owned(),
       ),
-      resource_type: "Fetch".to_owned(),
+      resource_type: ferridriver::network::ResourceType::Fetch,
     },
   )
   .await;
@@ -373,7 +373,7 @@ fn make_get_request(id: &str, url: &str) -> InterceptedRequest {
     method: "GET".to_owned(),
     headers: FxHashMap::default(),
     post_data: None,
-    resource_type: "Fetch".to_owned(),
+    resource_type: ferridriver::network::ResourceType::Fetch,
   }
 }
 

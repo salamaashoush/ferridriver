@@ -1037,7 +1037,7 @@ mod tests {
       method: "GET".to_owned(),
       headers: FxHashMap::default(),
       post_data: None,
-      resource_type: "Document".to_owned(),
+      resource_type: crate::network::ResourceType::Document,
     };
 
     // Allowed public IP over https passes.

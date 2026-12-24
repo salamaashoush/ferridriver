@@ -1507,7 +1507,7 @@ mod tests {
       method: method.to_owned(),
       headers: FxHashMap::default(),
       post_data: None,
-      resource_type: "Fetch".to_owned(),
+      resource_type: crate::network::ResourceType::Fetch,
     };
 
     // Matching origin + path + method injects header ONLY after user route finishes.
@@ -1551,7 +1551,7 @@ mod tests {
       method: "GET".to_owned(),
       headers: redirect_headers,
       post_data: None,
-      resource_type: "Fetch".to_owned(),
+      resource_type: crate::network::ResourceType::Fetch,
     };
     let redirect_action = run_route_chain(&routes, redirect_req).await;
     match redirect_action {

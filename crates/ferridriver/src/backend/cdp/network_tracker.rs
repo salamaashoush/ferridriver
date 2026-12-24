@@ -6,7 +6,6 @@ use ferridriver_cdp_proto::network::{
   ResponseReceivedEvent, ResponseReceivedExtraInfoEvent, WebSocketCreatedEvent, WebSocketFrame,
   WebSocketFrameErrorEvent,
 };
-use ferridriver_types::protocol::name_of;
 
 use super::*;
 use crate::backend::SameSite;
@@ -297,7 +296,7 @@ impl NetworkTracker {
       id: request_id.clone(),
       url: request.url.clone(),
       method: request.method.clone(),
-      resource_type: event.r#type.map_or_default(name_of),
+      resource_type: event.r#type.map_or_default(resource_type),
       // CDP marks a document's request by naming it after its loader.
       is_navigation_request: event.request_id == event.loader_id,
       post_data: request.post_data.as_ref().map(|body| body.clone().into_bytes()),
@@ -534,6 +533,36 @@ impl NetworkTracker {
         }
       })
     })
+  }
+}
+
+/// Playwright's names for what asked for a resource
+/// (`crNetworkManager.ts::toResourceType`).
+pub(super) fn resource_type(told: ferridriver_cdp_proto::network::ResourceType) -> network::ResourceType {
+  use ferridriver_cdp_proto::network::ResourceType as Told;
+  use network::ResourceType;
+  match told {
+    Told::Document => ResourceType::Document,
+    Told::Stylesheet => ResourceType::Stylesheet,
+    Told::Image => ResourceType::Image,
+    Told::Media => ResourceType::Media,
+    Told::Font => ResourceType::Font,
+    Told::Script => ResourceType::Script,
+    Told::TextTrack => ResourceType::TextTrack,
+    Told::Xhr => ResourceType::Xhr,
+    Told::Fetch => ResourceType::Fetch,
+    Told::EventSource => ResourceType::EventSource,
+    Told::WebSocket => ResourceType::WebSocket,
+    Told::Manifest => ResourceType::Manifest,
+    Told::Ping => ResourceType::Ping,
+    Told::CSPViolationReport => ResourceType::CspReport,
+    Told::Prefetch
+    | Told::SignedExchange
+    | Told::Preflight
+    | Told::FedCM
+    | Told::EmailVerification
+    | Told::Other
+    | Told::Unknown => ResourceType::Other,
   }
 }
 

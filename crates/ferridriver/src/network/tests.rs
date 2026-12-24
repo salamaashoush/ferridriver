@@ -7,7 +7,7 @@ fn sample_request(id: &str, url: &str, redirected_from: Option<Request>) -> Requ
     id: id.into(),
     url: url.into(),
     method: "GET".into(),
-    resource_type: "Document".into(),
+    resource_type: ResourceType::Document,
     is_navigation_request: true,
     post_data: None,
     headers: Headers::default(),
