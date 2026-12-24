@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static REF_COUNTER: AtomicUsize = AtomicUsize::new(1);
 
-pub fn reset_refs() {
+pub(crate) fn reset_refs() {
   REF_COUNTER.store(1, Ordering::SeqCst);
 }
 
@@ -232,14 +232,14 @@ fn node_fingerprint(node: &AxNodeData) -> u64 {
 
 /// Incremental tracker state — stores fingerprints from the previous snapshot.
 #[derive(Debug, Clone, Default)]
-pub struct SnapshotTracker {
+pub(crate) struct SnapshotTracker {
   /// `track_key` -> Vec of (`node_id`, fingerprint) from previous call.
   tracks: HashMap<String, Vec<(String, u64)>>,
 }
 
 impl SnapshotTracker {
   #[must_use]
-  pub fn new() -> Self {
+  pub(crate) fn new() -> Self {
     Self::default()
   }
 
@@ -303,7 +303,7 @@ fn normalize_ws(input: &str) -> String {
 /// Returns `true` when an accessibility node carries explicit hidden/invisible
 /// AX properties (`hidden`, `hiddenRoot`, `invisible`, `aria-hidden`).
 #[must_use]
-pub fn is_hidden_ax_node(node: &AxNodeData) -> bool {
+pub(crate) fn is_hidden_ax_node(node: &AxNodeData) -> bool {
   node.properties.iter().any(|prop| {
     let Some(val) = prop.value.as_ref() else {
       return false;
@@ -752,7 +752,7 @@ async fn probe_hidden_dom_texts(page: &AnyPage) -> Vec<String> {
 /// # Errors
 ///
 /// Returns an error if the accessibility tree cannot be fetched from the page.
-pub async fn build_snapshot_for_ai(
+pub(crate) async fn build_snapshot_for_ai(
   page: &AnyPage,
   opts: &SnapshotOptions,
   tracker: &mut SnapshotTracker,

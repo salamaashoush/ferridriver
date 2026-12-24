@@ -153,7 +153,7 @@ fn current_call_origin() -> CallOrigin {
 /// nothing.
 #[must_use]
 #[track_caller]
-pub fn call_origin_here() -> CallOrigin {
+pub(crate) fn call_origin_here() -> CallOrigin {
   if !call_origins_wanted() || CALL_ORIGIN.try_with(|_| ()).is_ok() {
     return CallOrigin::default();
   }
@@ -557,20 +557,20 @@ impl ActionSpan {
   /// Whether the recorder captures DOM snapshots — callers skip the
   /// capture round-trips entirely when off.
   #[must_use]
-  pub fn snapshots_enabled(&self) -> bool {
+  pub(crate) fn snapshots_enabled(&self) -> bool {
     self.recorder.as_ref().is_some_and(|r| r.snapshots)
   }
 
   /// Snapshot name the `before` event referenced (`None` when the
   /// recorder is not capturing snapshots).
   #[must_use]
-  pub fn before_snapshot_name(&self) -> Option<&str> {
+  pub(crate) fn before_snapshot_name(&self) -> Option<&str> {
     self.before_snapshot.as_deref()
   }
 
   /// Snapshot name the `after` event will reference; marks it so
   /// `finish` includes it.
-  pub fn set_after_snapshot(&mut self, name: String) {
+  pub(crate) fn set_after_snapshot(&mut self, name: String) {
     self.after_snapshot = Some(name);
   }
 
@@ -612,7 +612,7 @@ impl ActionSpan {
 
   /// Emit the `input` marker: input-time snapshot name and/or the
   /// viewport point the input was dispatched at.
-  pub fn mark_input(&self, input_snapshot: Option<String>, point: Option<(f64, f64)>) {
+  pub(crate) fn mark_input(&self, input_snapshot: Option<String>, point: Option<(f64, f64)>) {
     let Some(recorder) = self.recorder.as_ref() else { return };
     recorder.bump_screencast_burst();
     recorder.push_event(&TraceEvent::Input(InputActionEvent {

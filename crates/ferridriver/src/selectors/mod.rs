@@ -25,7 +25,9 @@ pub(crate) use visible::only_visible;
 #[cfg(test)]
 mod tests;
 
-pub use parser::{Engine, Selector, SelectorPart, build_parts_json, is_rich_selector, parse};
+pub use parser::SelectorPart;
+pub(crate) use parser::is_rich_selector;
+pub use parser::{Engine, Selector, build_parts_json, parse};
 
 /// Bootstrap JS script to be evaluated on new document.
 /// Resets the injection promise so we know we need to re-inject after navigation.

@@ -408,7 +408,7 @@ pub(crate) const CHROMIUM_SWITCHES: &[&str] = &[
 /// 1. `CHROMIUM_PATH` env var
 /// 2. Auto-detect regular Chrome (`detect_chromium()`)
 #[must_use]
-pub fn resolve_chromium(headless: bool) -> String {
+pub(crate) fn resolve_chromium(headless: bool) -> String {
   if headless {
     // Explicit headless shell path
     if let Ok(p) = std::env::var("CHROMIUM_HEADLESS_SHELL_PATH")

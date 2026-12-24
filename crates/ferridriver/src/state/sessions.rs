@@ -281,7 +281,7 @@ impl BrowserState {
   /// # Errors
   ///
   /// Returns an error if the browser instance does not exist.
-  pub fn register_backend_context(&mut self, key: &SessionKey, browser_context_id: String) -> Result<()> {
+  pub(crate) fn register_backend_context(&mut self, key: &SessionKey, browser_context_id: String) -> Result<()> {
     self.ensure_not_disposed()?;
     let inst = self.instance_mut(&key.instance)?;
     inst.context_mut(&key.context).cdp_context_id = Some(browser_context_id);
@@ -293,7 +293,7 @@ impl BrowserState {
   /// # Errors
   ///
   /// Returns an error if the browser instance or context does not exist.
-  pub fn register_opened_page(
+  pub(crate) fn register_opened_page(
     &mut self,
     key: &SessionKey,
     page: AnyPage,
@@ -416,7 +416,7 @@ impl BrowserState {
   /// # Errors
   ///
   /// Returns an error if the browser instance or page creation fails.
-  pub async fn open_page_keyed(&mut self, key: &SessionKey, url: &str) -> Result<AnyPage> {
+  pub(crate) async fn open_page_keyed(&mut self, key: &SessionKey, url: &str) -> Result<AnyPage> {
     if !self.instances.contains_key(&*key.instance) {
       Box::pin(self.ensure_instance(&key.instance)).await?;
     }
@@ -502,7 +502,7 @@ impl BrowserState {
   /// # Errors
   ///
   /// Returns an error if the instance or context does not exist.
-  pub fn context_mut_checked(&mut self, context: &str) -> Result<&mut ContextState> {
+  pub(crate) fn context_mut_checked(&mut self, context: &str) -> Result<&mut ContextState> {
     let key = self.session_key(context);
     let inst = self.instance_mut(&key.instance)?;
     inst.context_mut_checked(&key.context)
@@ -686,7 +686,7 @@ impl BrowserState {
   /// `context` exists and has exactly one non-closed page. Allows callers to
   /// avoid acquiring a write lock on `BrowserState` in the common single-tab case.
   #[must_use]
-  pub fn is_single_open_page(&self, context: &str) -> bool {
+  pub(crate) fn is_single_open_page(&self, context: &str) -> bool {
     self
       .context(context)
       .is_ok_and(|ctx| ctx.pages.len() == 1 && !ctx.pages[0].is_closed())
@@ -700,7 +700,7 @@ impl BrowserState {
   /// # Errors
   ///
   /// Returns an error if the context does not exist.
-  pub fn open_pages_if_clean(&self, context: &str) -> Result<Option<(Vec<AnyPage>, Option<usize>)>> {
+  pub(crate) fn open_pages_if_clean(&self, context: &str) -> Result<Option<(Vec<AnyPage>, Option<usize>)>> {
     let ctx = self.context(context)?;
     if ctx.pages.iter().any(AnyPage::is_closed) {
       return Ok(None);
@@ -885,7 +885,7 @@ impl BrowserState {
   /// # Errors
   ///
   /// Returns an error if the instance or context does not exist, or page discovery fails.
-  pub async fn refresh_pages(&mut self, context: &str) -> Result<usize> {
+  pub(crate) async fn refresh_pages(&mut self, context: &str) -> Result<usize> {
     let key = self.session_key(context);
     let viewport = self.default_viewport.clone();
     let context_pages = self.context_pages.clone();

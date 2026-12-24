@@ -30,19 +30,25 @@ mod recorder;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use actions::call_origin_here;
 pub use actions::{
   ActionGate, ActionInfo, ActionObserver, ActionSpan, CallOrigin, CustomAction, OwnerObserverGuard, PendingCall,
-  SessionObserverGuard, begin_custom_action, call_origin_here, call_origins_wanted, clear_action_gate,
-  forget_pending_calls, observe_owner_actions, observe_session_actions, pending_calls, record_error, set_action_gate,
-  set_action_observer, track_pending_calls, with_call_origin, with_call_owner, within_assertion,
+  SessionObserverGuard, begin_custom_action, call_origins_wanted, clear_action_gate, forget_pending_calls,
+  observe_owner_actions, observe_session_actions, pending_calls, record_error, set_action_gate, set_action_observer,
+  track_pending_calls, with_call_origin, with_call_owner, within_assertion,
 };
 pub(crate) use actions::{InputKind, begin_action, input_action_kind, open_action, within_action};
+pub(crate) use events::TraceResource;
 pub use events::{
-  ActionErrorInfo, AfterActionEvent, BeforeActionEvent, ConsoleEvent, InputActionEvent, LogEvent, PageEventEntry,
-  ScreencastFrameEvent, StackFrame, StdioEvent, TraceAttachment, TraceErrorEvent, TraceEvent, TraceLocation,
-  TraceResource, TraceStreaming, TracingChunkOptions, TracingStartOptions, TracingStopOptions,
+  ActionErrorInfo, AfterActionEvent, BeforeActionEvent, InputActionEvent, LogEvent, PageEventEntry, StdioEvent,
+  TraceAttachment, TraceErrorEvent, TraceLocation,
 };
-pub use recorder::{TraceRecorder, TraceRedactor, sweep_stale_spools};
+pub use events::{
+  ConsoleEvent, ScreencastFrameEvent, StackFrame, TraceEvent, TraceStreaming, TracingChunkOptions, TracingStartOptions,
+  TracingStopOptions,
+};
+pub use recorder::sweep_stale_spools;
+pub use recorder::{TraceRecorder, TraceRedactor};
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

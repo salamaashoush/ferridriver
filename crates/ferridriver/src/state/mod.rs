@@ -18,7 +18,7 @@ use rustc_hash::FxHashMap as HashMap;
 pub(crate) mod allocation;
 
 /// Cached per-context `(config, signer)` pairs for RFC 9421 Web Bot Auth.
-pub type WebBotAuthSignerCache = Arc<
+pub(crate) type WebBotAuthSignerCache = Arc<
   std::sync::Mutex<
     HashMap<
       String,
@@ -51,12 +51,12 @@ pub use crate::network::Request;
 /// on a chatty page grows without bound. Sized for the MCP diagnostics
 /// tools' "recent activity" reads, not full-session capture (use
 /// routing / HAR for that).
-pub const CONSOLE_LOG_CAP: usize = 500;
-pub const NETWORK_LOG_CAP: usize = 1000;
-pub const DIALOG_LOG_CAP: usize = 100;
+pub(crate) const CONSOLE_LOG_CAP: usize = 500;
+pub(crate) const NETWORK_LOG_CAP: usize = 1000;
+pub(crate) const DIALOG_LOG_CAP: usize = 100;
 
 /// Append to a diagnostics log, evicting the oldest entries past `cap`.
-pub fn push_capped<T>(log: &mut Vec<T>, entry: T, cap: usize) {
+pub(crate) fn push_capped<T>(log: &mut Vec<T>, entry: T, cap: usize) {
   log.push(entry);
   if log.len() > cap {
     let overflow = log.len() - cap;
@@ -396,7 +396,7 @@ impl BrowserInstance {
 /// lock and runs it on the blocking pool. Implementations shell out
 /// (`instanceArgsCommand`), and calling that while holding the state's
 /// write guard froze every other session for the duration.
-pub type InstanceOverridesFn =
+pub(crate) type InstanceOverridesFn =
   Arc<dyn Fn(&str) -> std::result::Result<crate::options::InstanceOverrides, String> + Send + Sync>;
 
 /// Callback type for resolving how to connect to a browser instance.
@@ -411,17 +411,18 @@ pub type InstanceOverridesFn =
 ///
 /// `Arc` for the same reason as [`InstanceOverridesFn`]: resolution probes
 /// TCP endpoints and may shell out, so it runs off the state lock.
-pub type InstanceResolverFn = Arc<dyn Fn(&str) -> Option<ConnectMode> + Send + Sync>;
+pub(crate) type InstanceResolverFn = Arc<dyn Fn(&str) -> Option<ConnectMode> + Send + Sync>;
 
 /// Per-context WebSocket-route registry map: composite session key →
 /// `context.routeWebSocket` handlers in registration order.
-pub type ContextWsRoutes = HashMap<String, Vec<(crate::url_matcher::UrlMatcher, crate::web_socket_route::WsHandler)>>;
+pub(crate) type ContextWsRoutes =
+  HashMap<String, Vec<(crate::url_matcher::UrlMatcher, crate::web_socket_route::WsHandler)>>;
 
 /// Per-context route registry map: composite session key →
 /// `context.route` / `context.routeFromHAR` registrations in order.
 /// Entries are cloned onto every page of the context (clones share the
 /// `times` budget), so one context-wide counter governs all pages.
-pub type ContextRoutes = HashMap<String, Vec<crate::route::RegisteredRoute>>;
+pub(crate) type ContextRoutes = HashMap<String, Vec<crate::route::RegisteredRoute>>;
 
 /// Per-context init-script registry map: composite session key → the
 /// scripts in registration order. Applied to every page of the context —
@@ -439,7 +440,7 @@ pub struct ContextInitScript {
 
 /// What becomes of a context when it is closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ClosedContexts {
+pub(crate) enum ClosedContexts {
   /// Disposed, with its pages.
   #[default]
   Disposed,
@@ -472,7 +473,7 @@ pub enum WindowMode {
 
 /// Default-context overrides policy (`connectOverCDP({ noDefaults })`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ContextDefaultsPolicy {
+pub(crate) enum ContextDefaultsPolicy {
   #[default]
   Apply,
   Skip,
@@ -561,7 +562,7 @@ pub struct BrowserState {
   pub downloads_path: Option<std::path::PathBuf>,
   /// Skip intrusive default overrides on existing default contexts
   /// (`connectOverCDP({ noDefaults: true })`).
-  pub context_defaults_policy: ContextDefaultsPolicy,
+  pub(crate) context_defaults_policy: ContextDefaultsPolicy,
   /// Explicit host-colocation hint from `connectOverCDP({ isLocal })`.
   pub is_local: Option<bool>,
   /// Per-context override of [`Self::traces_dir`], keyed by composite
@@ -698,8 +699,8 @@ pub struct BrowserState {
   /// of, or were restored a storage state for: Playwright's
   /// `BrowserContext._origins`. `storageState()` reads the ones no live
   /// page is on through a page of its own.
-  pub visited_origins: VisitedOrigins,
-  pub closed_contexts: ClosedContexts,
+  pub(crate) visited_origins: VisitedOrigins,
+  pub(crate) closed_contexts: ClosedContexts,
   /// Contexts that were ever given HTTP credentials, by composite key,
   /// including ones that have since had them taken away. The browser
   /// caches what it authenticated with and offers no way to clear it, so
@@ -707,7 +708,7 @@ pub struct BrowserState {
   pub http_authenticated: Arc<std::sync::Mutex<rustc_hash::FxHashSet<String>>>,
   /// Each context's open pages, readable without this state's lock:
   /// what makes `context.pages()` synchronous, as in Playwright.
-  pub context_pages: ContextPages,
+  pub(crate) context_pages: ContextPages,
   /// Contexts whose `recordHar` recorder has been installed. Same
   /// once-per-context reason as `storage_state_hydrated`: the option
   /// bag is applied on every page, and the archive covers the context.
@@ -758,7 +759,7 @@ pub enum ConnectMode {
 
 /// One context's `testIdAttribute` override, shared by every handle to
 /// that context. `None` = whatever the process default is.
-pub type TestIdAttributeSlot = Arc<std::sync::RwLock<Option<String>>>;
+pub(crate) type TestIdAttributeSlot = Arc<std::sync::RwLock<Option<String>>>;
 
 type TimeoutsByContext = Arc<std::sync::Mutex<HashMap<String, Arc<crate::timeout_settings::TimeoutSettings>>>>;
 
@@ -1011,7 +1012,7 @@ impl BrowserState {
   /// whole context, so only the first page may install it; a second
   /// would write the same archive twice.
   #[must_use]
-  pub fn claim_record_har(&self, composite_key: &str) -> bool {
+  pub(crate) fn claim_record_har(&self, composite_key: &str) -> bool {
     let mut set = match self.record_har_installed.lock() {
       Ok(g) => g,
       Err(p) => p.into_inner(),
@@ -1023,7 +1024,7 @@ impl BrowserState {
   /// hydrated. Returns `true` if this is the first call (hydration
   /// should run); `false` if already hydrated.
   #[must_use]
-  pub fn claim_storage_state_hydration(&self, composite_key: &str) -> bool {
+  pub(crate) fn claim_storage_state_hydration(&self, composite_key: &str) -> bool {
     let mut set = match self.storage_state_hydrated.lock() {
       Ok(g) => g,
       Err(p) => p.into_inner(),
@@ -1063,7 +1064,7 @@ impl BrowserState {
   /// # Errors
   ///
   /// Returns an error if `cfg` cannot be loaded or validated into a signer.
-  pub fn get_or_build_web_bot_auth_signer(
+  pub(crate) fn get_or_build_web_bot_auth_signer(
     &self,
     composite_key: &str,
     cfg: &crate::web_bot_auth::WebBotAuthConfig,
@@ -1178,14 +1179,14 @@ impl BrowserState {
   /// any. Returns a clone — the stored options are rarely
   /// mutated after the initial set.
   #[must_use]
-  pub fn get_record_video(&self, composite_key: &str) -> Option<crate::options::RecordVideoOptions> {
+  pub(crate) fn get_record_video(&self, composite_key: &str) -> Option<crate::options::RecordVideoOptions> {
     let map = self.record_video.lock().ok()?;
     map.get(composite_key).cloned()
   }
 
   /// Send `composite_key`'s recordings to `dir` instead of the browser's
   /// `tracesDir`. See [`Self::context_traces_dir`].
-  pub fn set_context_traces_dir(&self, composite_key: &str, dir: std::path::PathBuf) {
+  pub(crate) fn set_context_traces_dir(&self, composite_key: &str, dir: std::path::PathBuf) {
     let mut map = match self.context_traces_dir.lock() {
       Ok(guard) => guard,
       Err(poisoned) => poisoned.into_inner(),
@@ -1197,7 +1198,7 @@ impl BrowserState {
   /// browser's `tracesDir`, else nowhere in particular (a temporary
   /// directory the recorder owns).
   #[must_use]
-  pub fn traces_dir_for(&self, composite_key: &str) -> Option<std::path::PathBuf> {
+  pub(crate) fn traces_dir_for(&self, composite_key: &str) -> Option<std::path::PathBuf> {
     let scoped = self
       .context_traces_dir
       .lock()
@@ -1210,7 +1211,7 @@ impl BrowserState {
   /// `BrowserContext::expose_binding` to register and by
   /// `BrowserContext::new_page` to re-apply bindings onto a fresh page.
   #[must_use]
-  pub fn context_bindings_handle(
+  pub(crate) fn context_bindings_handle(
     &self,
   ) -> Arc<tokio::sync::RwLock<HashMap<String, HashMap<String, crate::events::ExposedBinding>>>> {
     Arc::clone(&self.context_bindings)
@@ -1221,7 +1222,7 @@ impl BrowserState {
   /// `BrowserContext::new_page` to apply context-level routes onto a fresh
   /// page.
   #[must_use]
-  pub fn context_ws_routes_handle(&self) -> Arc<tokio::sync::RwLock<ContextWsRoutes>> {
+  pub(crate) fn context_ws_routes_handle(&self) -> Arc<tokio::sync::RwLock<ContextWsRoutes>> {
     Arc::clone(&self.context_ws_routes)
   }
 
@@ -1240,7 +1241,7 @@ impl BrowserState {
   /// observers and the per-page page-error bridge dispatch through
   /// the same broadcast channel.
   #[must_use]
-  pub fn get_or_create_context_events(&self, key: &str) -> crate::events::ContextEventEmitter {
+  pub(crate) fn get_or_create_context_events(&self, key: &str) -> crate::events::ContextEventEmitter {
     let mut map = match self.context_events.lock() {
       Ok(g) => g,
       Err(poisoned) => poisoned.into_inner(),
@@ -1249,36 +1250,6 @@ impl BrowserState {
       .entry(key.to_string())
       .or_insert_with(crate::events::ContextEventEmitter::new)
       .clone()
-  }
-
-  /// The shared `testIdAttribute` slot for a composite session key.
-  /// See [`Self::context_test_id_attribute`].
-  #[must_use]
-  pub fn get_or_create_context_test_id_attribute(&self, key: &str) -> TestIdAttributeSlot {
-    let mut map = match self.context_test_id_attribute.lock() {
-      Ok(g) => g,
-      Err(poisoned) => poisoned.into_inner(),
-    };
-    Arc::clone(
-      map
-        .entry(key.to_string())
-        .or_insert_with(|| Arc::new(std::sync::RwLock::new(None))),
-    )
-  }
-
-  /// Look up (or lazily create) the shared closed-flag for a context's
-  /// composite key. See [`Self::context_closed`].
-  #[must_use]
-  pub fn get_or_create_context_closed(&self, key: &str) -> Arc<std::sync::atomic::AtomicBool> {
-    let mut map = match self.context_closed.lock() {
-      Ok(g) => g,
-      Err(poisoned) => poisoned.into_inner(),
-    };
-    Arc::clone(
-      map
-        .entry(key.to_string())
-        .or_insert_with(|| Arc::new(std::sync::atomic::AtomicBool::new(false))),
-    )
   }
 
   /// Look up (or lazily create) the shared programmatic debugger for a
@@ -1298,14 +1269,8 @@ impl BrowserState {
 
   /// Record the reason given to `Browser::close({ reason })` so downstream
   /// `TargetClosed` errors can carry it through to consumers.
-  pub fn set_close_reason(&mut self, reason: String) {
+  pub(crate) fn set_close_reason(&mut self, reason: String) {
     self.close_reason = Some(reason);
-  }
-
-  /// Current close reason, if any.
-  #[must_use]
-  pub fn close_reason(&self) -> Option<&str> {
-    self.close_reason.as_deref()
   }
 
   /// Set a callback for per-instance launch settings (args, profile
@@ -1488,7 +1453,7 @@ impl ContextRegistries {
 /// here too; a page the browser closed on its own stays listed until the
 /// next such write, so a reader drops the closed ones.
 #[derive(Clone, Default)]
-pub struct ContextPages {
+pub(crate) struct ContextPages {
   by_context: Arc<std::sync::Mutex<HashMap<String, Vec<AnyPage>>>>,
   pub(crate) service_workers: ContextServiceWorkers,
   pub(crate) greeters: crate::extension::PageGreeters,
@@ -1509,7 +1474,7 @@ impl ContextPages {
   /// The pages of `composite` that are still open, in the order they
   /// were opened.
   #[must_use]
-  pub fn open(&self, composite: &str) -> Vec<AnyPage> {
+  pub(crate) fn open(&self, composite: &str) -> Vec<AnyPage> {
     self
       .lock()
       .get(composite)
@@ -1563,7 +1528,7 @@ impl ContextServiceWorkers {
 /// Per-context visited origins, by composite session key. Shared with the
 /// tasks that watch each page, so it sits outside the state lock.
 #[derive(Clone, Default)]
-pub struct VisitedOrigins {
+pub(crate) struct VisitedOrigins {
   by_context: Arc<std::sync::Mutex<HashMap<String, std::collections::BTreeSet<String>>>>,
 }
 
@@ -1578,7 +1543,7 @@ impl VisitedOrigins {
   /// Record the origin of a document a frame of `composite` committed.
   /// Only http(s) documents have storage to speak of, as in Playwright's
   /// `Frame.origin()`.
-  pub fn visit(&self, composite: &str, url: &str) {
+  pub(crate) fn visit(&self, composite: &str, url: &str) {
     if let Some(origin) = http_origin(url) {
       self.lock().entry(composite.to_string()).or_default().insert(origin);
     }
@@ -1586,7 +1551,7 @@ impl VisitedOrigins {
 
   /// The origins of `composite`, in a stable order.
   #[must_use]
-  pub fn of(&self, composite: &str) -> Vec<String> {
+  pub(crate) fn of(&self, composite: &str) -> Vec<String> {
     self
       .lock()
       .get(composite)
@@ -1595,7 +1560,7 @@ impl VisitedOrigins {
 
   /// Replace the origins of `composite`, as restoring a storage state
   /// does: what it wrote is all the context has.
-  pub fn replace(&self, composite: &str, origins: impl IntoIterator<Item = String>) {
+  pub(crate) fn replace(&self, composite: &str, origins: impl IntoIterator<Item = String>) {
     self.lock().insert(composite.to_string(), origins.into_iter().collect());
   }
 
@@ -1625,10 +1590,10 @@ mod webdriver;
 #[cfg(test)]
 mod adoption_tests;
 
+pub(crate) use discover::resolve_chromium;
 pub(crate) use discover::{CHROMIUM_SWITCHES, merge_feature_switches};
-pub use discover::{
-  chrome_flags, chrome_flags_with, detect_chromium, detect_chromium_headless_shell, detect_firefox, detect_ladybird,
-  detect_lightpanda, resolve_chromium,
-};
+pub use discover::{chrome_flags, detect_chromium, detect_firefox, detect_ladybird, detect_lightpanda};
+pub use discover::{chrome_flags_with, detect_chromium_headless_shell};
 use launch::{LaunchSpec, LaunchedProxies, browser_executable, connect_browser};
-pub use sessions::{ContextInfo, PageInfo};
+pub use sessions::ContextInfo;
+pub use sessions::PageInfo;

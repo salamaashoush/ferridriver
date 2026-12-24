@@ -27,19 +27,19 @@ pub struct TraceRedactor {
 impl TraceRedactor {
   /// Build a redactor from optional live scoped and static secret stores.
   #[must_use]
-  pub fn new(scoped: Option<Arc<ScopedSecretStore>>, secrets: Option<Secrets>) -> Self {
+  pub(crate) fn new(scoped: Option<Arc<ScopedSecretStore>>, secrets: Option<Secrets>) -> Self {
     Self { scoped, secrets }
   }
 
   /// Whether either secret source is attached.
   #[must_use]
-  pub fn is_configured(&self) -> bool {
+  pub(crate) fn is_configured(&self) -> bool {
     self.scoped.is_some() || self.secrets.as_ref().is_some_and(|s| !s.is_empty())
   }
 
   /// Redact all active static and ephemeral secrets from `text`.
   #[must_use]
-  pub fn redact_str<'a>(&self, text: &'a str) -> Cow<'a, str> {
+  pub(crate) fn redact_str<'a>(&self, text: &'a str) -> Cow<'a, str> {
     let first = match self.scoped.as_deref() {
       Some(store) => store.redact(text),
       None => Cow::Borrowed(text),
@@ -59,7 +59,7 @@ impl TraceRedactor {
   /// Redact text-based trace resources (`.json`, `.txt`, `.html`, `.js`, etc.)
   /// before flushing them to disk, leaving binary media/archives untouched.
   #[must_use]
-  pub fn redact_resource_bytes<'a>(&self, name: &str, bytes: &'a [u8]) -> Cow<'a, [u8]> {
+  pub(crate) fn redact_resource_bytes<'a>(&self, name: &str, bytes: &'a [u8]) -> Cow<'a, [u8]> {
     if !self.is_configured() || bytes.is_empty() || resource_is_binary(name) {
       return Cow::Borrowed(bytes);
     }
@@ -244,7 +244,7 @@ impl TraceRecorder {
   /// # Errors
   ///
   /// Errors if the on-disk spool cannot be created.
-  pub fn new(
+  pub(crate) fn new(
     options: &TracingStartOptions,
     browser_name: String,
     context_options: serde_json::Value,
@@ -311,7 +311,7 @@ impl TraceRecorder {
 
   /// Title of the current chunk, as the viewer shows it.
   #[must_use]
-  pub fn title(&self) -> Option<String> {
+  pub(crate) fn title(&self) -> Option<String> {
     self
       .title
       .lock()
@@ -322,7 +322,7 @@ impl TraceRecorder {
   /// Where this recording is being written, and under what name — what a
   /// runner hands a viewer so it can follow the trace as it grows.
   #[must_use]
-  pub fn location(&self) -> TraceLocation {
+  pub(crate) fn location(&self) -> TraceLocation {
     self
       .spool
       .lock()
@@ -339,7 +339,7 @@ impl TraceRecorder {
 
   /// Swap the live enclosing-span id, returning the previous one so the
   /// caller can restore it when its span closes (stack discipline).
-  pub fn swap_current_parent(&self, parent: Option<String>) -> Option<String> {
+  pub(crate) fn swap_current_parent(&self, parent: Option<String>) -> Option<String> {
     let mut guard = self
       .current_parent
       .lock()
@@ -369,7 +369,7 @@ impl TraceRecorder {
 
   /// Open a `tracing.group()`: a titled action everything recorded until
   /// [`Self::end_group`] nests under (`tracing.ts::group`).
-  pub fn begin_group(&self, name: String, stack: Vec<StackFrame>) {
+  pub(crate) fn begin_group(&self, name: String, stack: Vec<StackFrame>) {
     for frame in &stack {
       self.embed_source(&frame.file);
     }
@@ -397,7 +397,7 @@ impl TraceRecorder {
 
   /// Close the innermost open group. A no-op when none is open, matching
   /// `tracing.ts::_groupEnd`.
-  pub fn end_group(&self) {
+  pub(crate) fn end_group(&self) {
     let call_id = self
       .group_stack
       .lock()
@@ -415,26 +415,26 @@ impl TraceRecorder {
 
   /// Milliseconds since the recorder's monotonic origin.
   #[must_use]
-  pub fn monotonic_ms(&self) -> f64 {
+  pub(crate) fn monotonic_ms(&self) -> f64 {
     self.origin.elapsed().as_secs_f64() * 1000.0
   }
 
   /// Epoch milliseconds (for `frameSwapWallTime` etc).
   #[must_use]
-  pub fn wall_ms(&self) -> f64 {
+  pub(crate) fn wall_ms(&self) -> f64 {
     self.wall_origin + self.monotonic_ms()
   }
 
   /// Map a wall-clock epoch-ms sample onto this recorder's monotonic
   /// timeline (`context-options` anchors `wallTime` at monotonic 0).
   #[must_use]
-  pub fn monotonic_of_wall_ms(&self, wall_ms: f64) -> f64 {
+  pub(crate) fn monotonic_of_wall_ms(&self, wall_ms: f64) -> f64 {
     wall_ms - self.wall_origin
   }
 
   /// Allocate the next `call@N` action id.
   #[must_use]
-  pub fn next_call_id(&self) -> String {
+  pub(crate) fn next_call_id(&self) -> String {
     format!("call@{}", self.next_call_id.fetch_add(1, Ordering::Relaxed))
   }
 
@@ -460,7 +460,7 @@ impl TraceRecorder {
   /// recording was started with `sources: true`; each file is read
   /// once per recorder; unreadable files are skipped (best effort,
   /// like Playwright's zip-time collection).
-  pub fn embed_source(&self, file: &str) {
+  pub(crate) fn embed_source(&self, file: &str) {
     if !self.sources {
       return;
     }
@@ -480,7 +480,7 @@ impl TraceRecorder {
     self.push_resource(&TraceResource { name, bytes });
   }
 
-  pub fn push_event(&self, event: &TraceEvent) {
+  pub(crate) fn push_event(&self, event: &TraceEvent) {
     let line = serialize_event(event);
     let redactor = self.current_redactor();
     let redacted = redactor.redact_str(&line);
@@ -492,7 +492,7 @@ impl TraceRecorder {
     self.spool_version.fetch_add(1, Ordering::Relaxed);
   }
 
-  pub fn push_resource(&self, resource: &TraceResource) {
+  pub(crate) fn push_resource(&self, resource: &TraceResource) {
     let redactor = self.current_redactor();
     let redacted_bytes = redactor.redact_resource_bytes(&resource.name, &resource.bytes);
     let mut spool = self.spool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -514,7 +514,7 @@ impl TraceRecorder {
   /// exporters skip re-zipping when nothing changed since their last
   /// snapshot.
   #[must_use]
-  pub fn spool_version(&self) -> u64 {
+  pub(crate) fn spool_version(&self) -> u64 {
     self.spool_version.load(Ordering::Relaxed)
   }
 
@@ -538,7 +538,7 @@ impl TraceRecorder {
   /// `name` renames the stream for the new chunk (Playwright's
   /// `startChunk({ name })`), keeping the same directory; `title`
   /// relabels it in the viewer.
-  pub fn start_chunk(&self, network_len: usize, name: Option<String>, title: Option<String>) {
+  pub(crate) fn start_chunk(&self, network_len: usize, name: Option<String>, title: Option<String>) {
     if let Some(title) = title {
       *self.title.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(title);
     }
@@ -576,7 +576,7 @@ impl TraceRecorder {
   }
 
   /// Stop screencast pumps (idempotent).
-  pub async fn stop_screencasts(&self) {
+  pub(crate) async fn stop_screencasts(&self) {
     let subscriptions: Vec<_> = std::mem::take(
       &mut *self
         .screencasts
@@ -620,7 +620,7 @@ impl TraceRecorder {
   /// # Errors
   ///
   /// Errors if serialization or the zip write fails.
-  pub fn export(&self, path: &std::path::Path, network_entries: &[serde_json::Value]) -> Result<()> {
+  pub(crate) fn export(&self, path: &std::path::Path, network_entries: &[serde_json::Value]) -> Result<()> {
     // Written beside the trace first: a recording left on disk (a live
     // directory, a run that is inspected before its zip is opened) is
     // then a complete trace on its own, network tab included.
@@ -653,7 +653,7 @@ impl TraceRecorder {
   /// # Errors
   ///
   /// Errors if serialization or the zip write fails.
-  pub fn export_to_vec(&self, network_entries: &[serde_json::Value]) -> Result<Vec<u8>> {
+  pub(crate) fn export_to_vec(&self, network_entries: &[serde_json::Value]) -> Result<Vec<u8>> {
     let redactor = self.current_redactor();
     let snapshot = self.snapshot_spool()?;
     let mut cursor = std::io::Cursor::new(Vec::new());

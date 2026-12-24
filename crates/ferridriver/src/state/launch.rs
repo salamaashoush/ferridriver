@@ -139,7 +139,7 @@ impl BrowserState {
 
   /// Whether `instance` exists and its browser is still reachable.
   #[must_use]
-  pub fn instance_is_live(&self, instance: &str) -> bool {
+  pub(crate) fn instance_is_live(&self, instance: &str) -> bool {
     self.instances.get(instance).is_some_and(|i| i.browser.is_alive())
   }
 
@@ -155,7 +155,7 @@ impl BrowserState {
   ///
   /// Returns an error if the browser process fails to start or the
   /// connection fails.
-  pub async fn ensure_instance_shared(state: &Arc<tokio::sync::RwLock<Self>>, instance: &str) -> Result<()> {
+  pub(crate) async fn ensure_instance_shared(state: &Arc<tokio::sync::RwLock<Self>>, instance: &str) -> Result<()> {
     let permit = {
       let guard = state.read().await;
       guard.ensure_not_disposed()?;

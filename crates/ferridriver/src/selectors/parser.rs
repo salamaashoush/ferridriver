@@ -94,7 +94,7 @@ pub enum Engine {
 
 /// Check if a selector string uses the rich engine format (not plain CSS).
 #[must_use]
-pub fn is_rich_selector(s: &str) -> bool {
+pub(crate) fn is_rich_selector(s: &str) -> bool {
   let trimmed = s.trim();
   // Chaining operator (Playwright splits on `>>` regardless of spacing)
   if trimmed.contains(">>") {

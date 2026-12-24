@@ -79,7 +79,7 @@ impl TraceStreaming {
   }
 
   #[must_use]
-  pub fn is_live(self) -> bool {
+  pub(crate) fn is_live(self) -> bool {
     self == Self::Live
   }
 }
@@ -304,7 +304,7 @@ pub struct ScreencastFrameEvent {
 
 /// A body payload captured for the trace (screencast frame or network
 /// body), written under `resources/` at export.
-pub struct TraceResource {
+pub(crate) struct TraceResource {
   pub name: String,
   pub bytes: Vec<u8>,
 }
@@ -329,7 +329,7 @@ impl TraceLocation {
   /// A private directory under the system temp dir, removed when the
   /// recording ends.
   #[must_use]
-  pub fn temporary() -> Self {
+  pub(crate) fn temporary() -> Self {
     static NEXT_SPOOL_ID: AtomicU64 = AtomicU64::new(1);
     Self {
       dir: std::env::temp_dir().join(format!(
@@ -344,7 +344,7 @@ impl TraceLocation {
 
   /// Files under a caller-supplied `tracesDir`, left in place afterwards.
   #[must_use]
-  pub fn in_dir(dir: std::path::PathBuf, name: String) -> Self {
+  pub(crate) fn in_dir(dir: std::path::PathBuf, name: String) -> Self {
     Self {
       dir,
       name,
