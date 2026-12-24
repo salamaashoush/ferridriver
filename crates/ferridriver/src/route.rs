@@ -489,6 +489,9 @@ impl InterceptedRequest {
   }
 }
 
+/// What a second answer to one route is refused with, in Playwright's words.
+pub const ALREADY_HANDLED: &str = "Route is already handled!";
+
 /// A paused network request. The handler must call exactly one of
 /// `fulfill()`, `continue_route()`, or `abort()` to resume the request.
 ///

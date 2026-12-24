@@ -595,7 +595,7 @@ crate::bindings::macros::qjs_impl! {
       &ctx,
       vm,
       self.route_owner(),
-      "context.route",
+      None,
       &url,
       handler,
       &options,
@@ -750,18 +750,14 @@ crate::bindings::macros::qjs_impl! {
   ) -> rquickjs::Result<()> {
     call_site
       .scope(async move {
-        match crate::bindings::page::routing::prepare_unroute(&ctx, &self.route_owner(), &url, &handler)? {
-          crate::bindings::page::routing::UnroutePlan::Noop => Ok(()),
-          crate::bindings::page::routing::UnroutePlan::Predicates { matchers, handler_id } => {
-            for m in matchers {
-              self.inner.remove_route(&m, handler_id).await.into_js_with(&ctx)?;
-            }
-            Ok(())
-          },
-          crate::bindings::page::routing::UnroutePlan::Single { matcher, handler_id } => {
-            self.inner.remove_route(&matcher, handler_id).await.into_js_with(&ctx)
-          },
+        for (matcher, handler_id) in crate::bindings::page::routing::prepare_unroute(&ctx, &self.route_owner(), &url, &handler)? {
+          self
+            .inner
+            .remove_route(&matcher, handler_id)
+            .await
+            .into_js_with(&ctx)?;
         }
+        Ok(())
       })
       .await
   }
@@ -1081,11 +1077,7 @@ crate::bindings::macros::qjs_impl! {
   ) -> rquickjs::Result<
     rquickjs::promise::Promised<impl std::future::Future<Output = rquickjs::Result<Value<'js>>> + 'js>,
   > {
-    // Both the callback save (inside `make_binding`) and the disposable
-    // build happen synchronously here, on the registrar's stack, so the
-    // callback captures the tool's grant (see `SavedCallback::save`).
-    let binding = Self::make_binding(&ctx, &name, callback, true)?;
-    let disposable = self.make_disposable(&ctx, name.clone())?;
+    let (binding, disposable) = self.make_binding(&ctx, name.clone(), callback, true)?;
     let inner = Arc::clone(&self.inner);
     Ok(rquickjs::promise::Promised::from(call_site.scope(async move {
       inner.add_binding(&name, binding).await.into_js_with(&ctx)?;
@@ -1113,8 +1105,7 @@ crate::bindings::macros::qjs_impl! {
   ) -> rquickjs::Result<
     rquickjs::promise::Promised<impl std::future::Future<Output = rquickjs::Result<Value<'js>>> + 'js>,
   > {
-    let binding = Self::make_binding(&ctx, &name, callback, false)?;
-    let disposable = self.make_disposable(&ctx, name.clone())?;
+    let (binding, disposable) = self.make_binding(&ctx, name.clone(), callback, false)?;
     let inner = Arc::clone(&self.inner);
     Ok(rquickjs::promise::Promised::from(call_site.scope(async move {
       inner.add_binding(&name, binding).await.into_js_with(&ctx)?;

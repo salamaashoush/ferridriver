@@ -2523,13 +2523,6 @@ export interface Route {
     postData?: string | Uint8Array | Buffer;
   }): Promise<void>;
   abort(errorCode?: string): Promise<void>;
-  fetch(options?: {
-    url?: string;
-    method?: string;
-    headers?: Record<string, string>;
-    postData?: string | Uint8Array | Buffer;
-    maxRedirects?: number;
-  }): Promise<APIResponse>;
 }
 
 export interface Request {

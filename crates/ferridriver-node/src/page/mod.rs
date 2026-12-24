@@ -6,7 +6,7 @@ mod network;
 mod screencast;
 
 pub(crate) use events::JsUrl;
-pub(crate) use events::{MatcherSpec, PredReturn, PredRoute, UrlArg, resolve_pred, url_condition};
+pub(crate) use events::{MatcherSpec, PredReturn, UrlArg, resolve_pred, url_condition};
 pub(crate) use input::{Keyboard, Mouse, ScreencastFrame, SnapshotForAiResult, Touchscreen};
 pub(crate) use network::{RouteFromHarOptionsJs, UnrouteAllOptions};
 pub(crate) use network::{parse_har_options, parse_unroute_behavior};

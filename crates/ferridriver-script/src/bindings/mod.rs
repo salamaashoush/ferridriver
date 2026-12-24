@@ -63,6 +63,7 @@ pub mod sidecars;
 pub mod test;
 pub mod test_debug;
 pub mod tracing;
+pub(crate) mod uncaught;
 pub mod video;
 pub mod web_error;
 pub mod web_mcp;

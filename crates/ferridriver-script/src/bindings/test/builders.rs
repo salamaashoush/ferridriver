@@ -227,14 +227,7 @@ pub(super) fn make_abort_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'j
         let Some(current) = r.current.as_ref() else {
           return false;
         };
-        current.abort_tx.send_if_modified(|slot| {
-          if slot.is_none() {
-            *slot = Some(msg.clone());
-            true
-          } else {
-            false
-          }
-        });
+        crate::bindings::uncaught::interrupt(&current.interrupt, ScriptError::internal(msg.clone()));
         true
       })
       .map_err(|e| throw_script_error(&ctx, &e))?;

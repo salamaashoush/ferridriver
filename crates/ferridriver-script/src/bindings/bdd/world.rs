@@ -249,8 +249,7 @@ pub async fn begin_scenario(
 /// teardown fails.
 pub async fn end_scenario(vm: &ferrijs::VmHandle) -> Result<Vec<ScriptAttachment>, ScriptError> {
   crate::vm_with!(vm => |ctx| {
-    let teardown = crate::bindings::test::teardown_test_fixtures(&ctx).await;
-    crate::bindings::test::clear_current_test(&ctx)?;
+    let teardown = crate::bindings::test::finish_test(&ctx).await;
     let attachments = with_registry(&ctx, |reg| {
       reg.current_world = None;
       std::mem::take(&mut reg.attachments)

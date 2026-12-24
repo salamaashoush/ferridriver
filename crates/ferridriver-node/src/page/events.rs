@@ -80,14 +80,6 @@ pub struct AddLocatorHandlerOptions {
   pub no_wait_after: Option<bool>,
 }
 
-/// A `page.route(predicateFn, handler)` registration. The core matcher
-/// is always-true (unique `Arc` identity); `pred_ref` keeps the JS
-/// function so `unroute(fn)` can match it by `===`.
-pub(crate) struct PredRoute {
-  pub(crate) matcher: ferridriver::url_matcher::UrlMatcher,
-  pub(crate) pred_ref: napi::bindgen_prelude::FunctionRef<JsUrl, PredReturn>,
-}
-
 /// Carries a URL string into JS as a real `URL` instance — the
 /// `route(predicate)` predicate receives `(url: URL)`. The conversion
 /// runs on the JS thread (same `ToNapiValue`-builds-an-object trick as
@@ -121,7 +113,6 @@ impl napi::bindgen_prelude::ToNapiValue for JsUrl {
 pub(crate) enum MatcherSpec {
   Glob(String),
   Regex { source: String, flags: Option<String> },
-  Ready(ferridriver::url_matcher::UrlMatcher),
 }
 
 impl MatcherSpec {
@@ -132,7 +123,6 @@ impl MatcherSpec {
         ferridriver::url_matcher::UrlMatcher::regex_from_source(&source, flags.as_deref().unwrap_or(""))
           .map_err(crate::error::to_napi)
       },
-      Self::Ready(m) => Ok(m),
     }
   }
 }

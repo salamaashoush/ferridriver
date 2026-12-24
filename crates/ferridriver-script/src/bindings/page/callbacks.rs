@@ -59,8 +59,7 @@ impl SavedCallback {
 /// Native registry for every page JS callback dispatched cross-task
 /// (outside the `QuickJS` context, from a backend tokio task): `page.route`
 /// handlers + URL predicates (keyed by registration id), `page.exposeFunction`
-/// callbacks (keyed by binding name), and the single `page.startScreencast`
-/// frame callback. All kept as `Persistent<Function>` in context
+/// callbacks (keyed by registration id). All kept as `Persistent<Function>` in context
 /// userdata — no `globalThis.__fd*`, exactly the `Persistent`/userdata
 /// pattern the extension registry uses.
 ///
@@ -75,8 +74,8 @@ pub(crate) struct PageCallbacks {
   /// restart at 0 and silently overwrite another page's entry here.
   routes: rustc_hash::FxHashMap<u64, RouteEntry>,
   route_id_counter: u64,
-  pub(crate) exposed: rustc_hash::FxHashMap<String, SavedCallback>,
-  pub(crate) screencast: Option<SavedCallback>,
+  /// By registration, not by name: two pages may expose one name each.
+  exposed: rustc_hash::FxHashMap<u64, SavedCallback>,
   /// `addLocatorHandler` JS callbacks, keyed by core-registry uid so the
   /// cross-task dispatch bridge can restore the persisted function.
   locator_handlers: rustc_hash::FxHashMap<u64, SavedCallback>,
@@ -97,10 +96,9 @@ pub(crate) struct PageCallbacks {
   /// Owner of each `ws_callbacks` entry, so a closing page/context can
   /// release its persisted WS handlers — the session VM outlives both.
   ws_owners: rustc_hash::FxHashMap<u64, RouteOwner>,
-  /// Names registered via `page.exposeFunction`, per backend page id.
-  /// `page.exposeFunction` has no dispose in Playwright, so page close
-  /// is the only hook that can release the persisted callbacks.
-  exposed_by_page: rustc_hash::FxHashMap<usize, Vec<String>>,
+  /// Ids registered via `page.exposeFunction`, per backend page id: page
+  /// close is what releases the persisted callbacks.
+  exposed_by_page: rustc_hash::FxHashMap<usize, Vec<u64>>,
   /// `cdpSession.on/once` JS listeners, keyed by a registry-global id
   /// and carrying the event name so `off(event, fn)` can match by JS
   /// function identity. Restored by the CDP event pump.
@@ -135,11 +133,18 @@ pub(crate) struct RouteEntry {
   /// JS URL predicate, when the route was registered with a function
   /// instead of a string/RegExp matcher.
   pred: Option<SavedCallback>,
-  /// The always-true core matcher registered for a predicate route. Its
-  /// `Arc` identity is what core `unroute` compares, so it must be kept
-  /// here (shared across wrappers) for `unroute(fn)` to work from any
-  /// wrapper of the owner. `None` for plain matcher routes.
-  matcher: Option<ferridriver::url_matcher::UrlMatcher>,
+  /// The matcher the core knows the route by. For a predicate route it is an
+  /// always-true one, told apart by identity.
+  matcher: ferridriver::url_matcher::UrlMatcher,
+}
+
+/// One registration, for `unroute` to compare with what it was given.
+pub(crate) struct RegisteredHandler {
+  pub(crate) id: u64,
+  pub(crate) handler: SavedCallback,
+  pub(crate) handler_id: usize,
+  pub(crate) pred: Option<SavedCallback>,
+  pub(crate) matcher: ferridriver::url_matcher::UrlMatcher,
 }
 
 impl PageCallbacks {
@@ -157,7 +162,7 @@ impl PageCallbacks {
     handler: SavedCallback,
     handler_id: usize,
     pred: Option<SavedCallback>,
-    matcher: Option<ferridriver::url_matcher::UrlMatcher>,
+    matcher: ferridriver::url_matcher::UrlMatcher,
   ) {
     self.routes.insert(
       id,
@@ -197,17 +202,10 @@ impl PageCallbacks {
     }
   }
 
-  /// Record that `page_key` registered `name` via `page.exposeFunction`.
-  pub(crate) fn track_exposed_owner(&mut self, page_key: usize, name: String) {
-    self.exposed_by_page.entry(page_key).or_default().push(name);
-  }
-
   /// Release every `page.exposeFunction` callback `page_key` registered.
   pub(crate) fn remove_exposed_for_page(&mut self, page_key: usize) {
-    if let Some(names) = self.exposed_by_page.remove(&page_key) {
-      for name in names {
-        self.exposed.remove(&name);
-      }
+    for id in self.exposed_by_page.remove(&page_key).unwrap_or_default() {
+      self.exposed.remove(&id);
     }
   }
 
@@ -257,32 +255,23 @@ impl PageCallbacks {
     self.routes.get(&id).and_then(|e| e.pred.clone())
   }
 
-  /// `(id, predicate)` pairs registered through `owner`, for
-  /// `unroute(fn)` identity matching.
-  /// Every registration this owner made, with the JS handler it was
-  /// registered with and the core handler identity behind it.
-  pub(crate) fn routes_for_owner(&self, owner: &RouteOwner) -> Vec<(u64, SavedCallback, usize)> {
+  pub(crate) fn routes_for_owner(&self, owner: &RouteOwner) -> Vec<RegisteredHandler> {
     self
       .routes
       .iter()
       .filter(|(_, e)| &e.owner == owner)
-      .map(|(id, e)| (*id, e.handler.clone(), e.handler_id))
+      .map(|(id, e)| RegisteredHandler {
+        id: *id,
+        handler: e.handler.clone(),
+        handler_id: e.handler_id,
+        pred: e.pred.clone(),
+        matcher: e.matcher.clone(),
+      })
       .collect()
   }
 
-  pub(crate) fn predicate_routes_for_owner(&self, owner: &RouteOwner) -> Vec<(u64, SavedCallback)> {
-    self
-      .routes
-      .iter()
-      .filter(|(_, e)| &e.owner == owner)
-      .filter_map(|(id, e)| e.pred.clone().map(|p| (*id, p)))
-      .collect()
-  }
-
-  /// Remove one registration, returning the predicate route's core
-  /// matcher (if any) so the caller can `unroute` it core-side.
-  pub(crate) fn remove_route(&mut self, id: u64) -> Option<ferridriver::url_matcher::UrlMatcher> {
-    self.routes.remove(&id).and_then(|e| e.matcher)
+  pub(crate) fn remove_route(&mut self, id: u64) {
+    self.routes.remove(&id);
   }
 
   /// Drop every registration owned by `owner` (page `unrouteAll`, or a
@@ -530,7 +519,7 @@ pub(crate) fn with_page_callbacks<R>(
 /// live `{ context, page, frame }` the call came from, each the object
 /// that already stands for it. A source with no page behind it (the
 /// page went away as its call was dispatched) has none of the three.
-pub(crate) fn binding_source_object<'js>(
+fn binding_source_object<'js>(
   ctx: &rquickjs::Ctx<'js>,
   source: &ferridriver::events::BindingSource,
 ) -> rquickjs::Result<rquickjs::Object<'js>> {
@@ -549,7 +538,7 @@ pub(crate) fn binding_source_object<'js>(
 
 /// Call an exposed callback and settle it the way the page-side caller
 /// sees it: the awaited return value, or the message it threw.
-pub(crate) async fn settle_exposed_call<'js>(
+async fn settle_exposed_call<'js>(
   ctx: &rquickjs::Ctx<'js>,
   callback: &rquickjs::Function<'js>,
   args: rquickjs::function::Args<'js>,
@@ -592,40 +581,63 @@ pub(crate) fn argument_function<'js>(
 ) -> rquickjs::Result<ferridriver::protocol::ArgFunction> {
   let vm = ferrijs::vm_handle(ctx)
     .ok_or_else(|| throw_named(ctx, "Error", "exposeFunctions requires the script engine's VM handle"))?;
-  let name = ferridriver::protocol::ArgFunction::fresh_name();
+  let id = keep_exposed(ctx, callback, page_key)?;
+  Ok(ferridriver::protocol::ArgFunction {
+    name: ferridriver::protocol::ArgFunction::fresh_name(),
+    binding: Arc::new(move |_source, args| Box::pin(call_exposed(vm.clone(), id, None, args))),
+  })
+}
+
+/// Keep `callback` for a page to call, until `page_key` closes if it belongs
+/// to one page. Answers with what [`call_exposed`] calls it by.
+pub(crate) fn keep_exposed<'js>(
+  ctx: &rquickjs::Ctx<'js>,
+  callback: rquickjs::Function<'js>,
+  page_key: Option<usize>,
+) -> rquickjs::Result<u64> {
   let saved = SavedCallback::save(ctx, callback);
   with_page_callbacks(ctx, |r| {
-    r.exposed.insert(name.clone(), saved);
+    let id = r.next_route_id();
+    r.exposed.insert(id, saved);
     if let Some(page_key) = page_key {
-      r.track_exposed_owner(page_key, name.clone());
+      r.exposed_by_page.entry(page_key).or_default().push(id);
     }
-  })?;
-  let key = name.clone();
-  let binding: ferridriver::ExposedBinding = Arc::new(move |_source, args| {
-    let vm = vm.clone();
-    let name = key.clone();
-    Box::pin(async move {
-      let out: Result<rquickjs::Result<Result<ferridriver::BindingReturn, String>>, crate::error::ScriptError> =
-        crate::vm_with!(vm => |ctx| {
-          let saved = with_page_callbacks(&ctx, |r| r.exposed.get(&name).cloned())?
-            .ok_or_else(|| throw_named(&ctx, "Error", "exposed callback gone"))?;
-          let f = saved.restore(&ctx)?;
-          let mut call_args = rquickjs::function::Args::new_unsized(ctx.clone());
-          for v in &args {
-            call_args.push_arg(crate::bindings::convert::json_to_js(&ctx, v)?)?;
-          }
-          settle_exposed_call(&ctx, &f, call_args).await
-        })
-        .await;
-      exposed_outcome(out)
+    id
+  })
+}
+
+/// Run an exposed callback for a page: with where the call came from first, for
+/// a binding, and then the arguments spread.
+pub(crate) async fn call_exposed(
+  vm: ferrijs::VmHandle,
+  id: u64,
+  source: Option<ferridriver::events::BindingSource>,
+  args: Vec<serde_json::Value>,
+) -> Result<ferridriver::BindingReturn, String> {
+  let out: Result<rquickjs::Result<Result<ferridriver::BindingReturn, String>>, crate::error::ScriptError> =
+    crate::vm_with!(vm => |ctx| {
+      let saved = with_page_callbacks(&ctx, |r| r.exposed.get(&id).cloned())?
+        .ok_or_else(|| throw_named(&ctx, "Error", "the exposed function is gone"))?;
+      let f = saved.restore(&ctx)?;
+      let mut call_args = rquickjs::function::Args::new_unsized(ctx.clone());
+      if let Some(source) = &source {
+        call_args.push_arg(binding_source_object(&ctx, source)?)?;
+      }
+      for v in &args {
+        // `json_to_js` (NOT serde): a transitive dep force-enables
+        // `serde_json/arbitrary_precision`, under which the serde path
+        // turns numbers into wrapper objects.
+        call_args.push_arg(crate::bindings::convert::json_to_js(&ctx, v)?)?;
+      }
+      settle_exposed_call(&ctx, &f, call_args).await
     })
-  });
-  Ok(ferridriver::protocol::ArgFunction { name, binding })
+    .await;
+  exposed_outcome(out)
 }
 
 /// Flatten a VM round-trip of [`settle_exposed_call`] into the outcome an
 /// exposed binding hands back to the page.
-pub(crate) fn exposed_outcome<E: std::fmt::Display, F: std::fmt::Display>(
+fn exposed_outcome<E: std::fmt::Display, F: std::fmt::Display>(
   out: Result<Result<Result<ferridriver::BindingReturn, String>, F>, E>,
 ) -> Result<ferridriver::BindingReturn, String> {
   match out {
@@ -636,6 +648,6 @@ pub(crate) fn exposed_outcome<E: std::fmt::Display, F: std::fmt::Display>(
 }
 
 /// Drop a stashed exposed-binding callback (binding disposed).
-pub(crate) fn remove_exposed_callback(ctx: &rquickjs::Ctx<'_>, name: &str) {
-  let _ = with_page_callbacks(ctx, |r| r.exposed.remove(name));
+pub(crate) fn remove_exposed_callback(ctx: &rquickjs::Ctx<'_>, id: u64) {
+  let _ = with_page_callbacks(ctx, |r| r.exposed.remove(&id));
 }

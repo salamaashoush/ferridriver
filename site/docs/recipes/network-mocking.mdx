@@ -185,6 +185,10 @@ ferridriver serves `ferrimock` itself. Install the package from npm as well if y
 - `stats()`, `coverage()` and `verify(id, times)` on the handle tell what was used. `dispose()` takes the mocks away.
 - `context.activeMocks()` lists what is in place in the context, and `context.clearMocks()` takes all of it away.
 
+## When a handler fails
+
+A handler that throws, or whose promise rejects, fails the running test with its error, so an `expect()` inside a handler counts. A request it had not answered yet is aborted rather than let through. In Node, with `@ferridriver/node`, the error is an unhandled rejection.
+
 ## Context-wide routing
 
 Register routes on `BrowserContext` when traffic spans multiple tabs, popups, or service workers.

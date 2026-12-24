@@ -186,10 +186,10 @@ pub(crate) struct CurrentTest {
   /// Lazily initialized on first `testInfo.annotations` access so tests that
   /// never touch `annotations` skip two JS array allocations and teardown fold.
   pub(crate) annotations: Option<AnnotationsMirror>,
-  /// Abort signal fired by `test.abort(message?)`, waking any awaiting test,
-  /// fixture, or hook future immediately even when invoked from a route
-  /// handler, event listener, or timer callback.
-  pub(crate) abort_tx: tokio::sync::watch::Sender<Option<String>>,
+  /// Fired by `test.abort(message?)` and by a failure nothing caught, waking
+  /// any awaiting test, fixture, or hook future immediately even when that
+  /// comes from a route handler, event listener, or timer callback.
+  pub(crate) interrupt: crate::bindings::uncaught::Interrupt,
 }
 
 /// `testInfo.annotations` as Playwright has it: one array the test may

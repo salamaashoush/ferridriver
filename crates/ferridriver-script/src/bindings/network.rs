@@ -12,7 +12,7 @@ use ferridriver::route::{ContinueOverrides, FulfillOptions, Route as CoreRoute};
 use rquickjs::{Ctx, JsLifetime, Value, class::Trace};
 use std::sync::Mutex as StdMutex;
 
-use crate::bindings::convert::{FerriResultCtxExt, Null, serde_from_js, serde_to_js};
+use crate::bindings::convert::{FerriResultCtxExt, Null, serde_from_js, serde_to_js, settled_promise};
 use crate::bindings::convert::{throw_named, type_error};
 use crate::bindings::identity::{RequestObject, ResponseObject};
 
@@ -808,242 +808,130 @@ impl WebSocketJs {
 // — `RouteJs` itself is the per-invocation wrapper passed into the
 // handler.
 
+/// The paused route, until it is answered. Shared with the dispatch that runs
+/// the handler, which answers for a handler that fails.
+pub(crate) type SharedRoute = std::sync::Arc<StdMutex<Option<CoreRoute>>>;
+
+pub(crate) fn take_route(route: &SharedRoute) -> Option<CoreRoute> {
+  route.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+}
+
 #[derive(JsLifetime, Trace)]
 #[rquickjs::class(rename = "Route")]
 pub struct RouteJs {
   #[qjs(skip_trace)]
-  inner: StdMutex<Option<CoreRoute>>,
-}
-
-/// `Request` returned by `route.request()` (Playwright parity) — a
-/// read-only snapshot of the intercepted request's url / method /
-/// headers / postData / resourceType so handlers can `route.request()
-/// .headers()['x-foo']` exactly like Playwright code does.
-#[derive(JsLifetime, Trace)]
-#[rquickjs::class(rename = "RouteRequest")]
-pub struct RouteRequestJs {
+  inner: SharedRoute,
   #[qjs(skip_trace)]
-  url: String,
+  request: CoreRequest,
   #[qjs(skip_trace)]
-  method: String,
-  #[qjs(skip_trace)]
-  headers: rustc_hash::FxHashMap<String, String>,
-  #[qjs(skip_trace)]
-  post_data: Option<String>,
-  #[qjs(skip_trace)]
-  resource_type: String,
-}
-
-#[rquickjs::methods]
-impl RouteRequestJs {
-  #[qjs(rename = "url")]
-  #[must_use]
-  pub fn url(&self) -> String {
-    self.url.clone()
-  }
-  #[qjs(rename = "method")]
-  #[must_use]
-  pub fn method(&self) -> String {
-    self.method.clone()
-  }
-  /// Playwright: `request.headers(): Record<string, string>`.
-  ///
-  /// # Errors
-  ///
-  /// Throws a `TypeError` when the headers cannot be converted to a JS object.
-  #[qjs(rename = "headers")]
-  pub fn headers<'js>(
-    &self,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs hands a method its `Ctx` by value"
-    )]
-    ctx: Ctx<'js>,
-  ) -> rquickjs::Result<Value<'js>> {
-    serde_to_js(&ctx, &self.headers)
-  }
-  /// Playwright: `request.headersArray(): { name, value }[]`.
-  ///
-  /// # Errors
-  ///
-  /// Throws when the engine cannot allocate the array.
-  #[qjs(rename = "headersArray")]
-  pub fn headers_array<'js>(
-    &self,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs hands a method its `Ctx` by value"
-    )]
-    ctx: Ctx<'js>,
-  ) -> rquickjs::Result<Value<'js>> {
-    crate::bindings::convert::name_value_array_to_js(&ctx, self.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-  }
-  /// Playwright: `request.headerValue(name): Promise<string | null>`.
-  #[qjs(rename = "headerValue")]
-  #[must_use]
-  pub fn header_value(
-    &self,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs extracts JS arguments by value; a `&T` parameter would mean a borrowed class instance"
-    )]
-    name: String,
-  ) -> Null<String> {
-    let lower = name.to_ascii_lowercase();
-    Null(
-      self
-        .headers
-        .iter()
-        .find(|(k, _)| k.to_ascii_lowercase() == lower)
-        .map(|(_, v)| v.clone()),
-    )
-  }
-  #[qjs(rename = "postData")]
-  #[must_use]
-  pub fn post_data(&self) -> Null<String> {
-    Null(self.post_data.clone())
-  }
-  #[qjs(rename = "resourceType")]
-  #[must_use]
-  pub fn resource_type(&self) -> String {
-    self.resource_type.clone()
-  }
+  page: Option<ferridriver::Page>,
 }
 
 impl RouteJs {
-  /// Construct a wrapper around a paused-route handle. The handle is
-  /// consumed on the first call to `fulfill` / `continue` / `abort`;
-  /// subsequent calls become no-ops. If the JS callback returns
-  /// without invoking any of the three, the inner [`CoreRoute`]'s
-  /// own `Drop` falls open and continues the request.
+  /// Wrap a paused route. It is consumed by the first `fulfill` / `continue` /
+  /// `fallback` / `abort`; a later one is refused. If the JS callback returns
+  /// without any of them, the inner [`CoreRoute`]'s own `Drop` continues the
+  /// request.
   #[must_use]
-  pub fn new(inner: CoreRoute) -> Self {
-    Self {
-      inner: StdMutex::new(Some(inner)),
-    }
+  pub(crate) fn new(inner: SharedRoute, request: CoreRequest, page: Option<ferridriver::Page>) -> Self {
+    Self { inner, request, page }
+  }
+
+  fn answer(&self, ctx: &Ctx<'_>) -> rquickjs::Result<CoreRoute> {
+    take_route(&self.inner).ok_or_else(|| throw_named(ctx, "Error", ferridriver::route::ALREADY_HANDLED))
   }
 }
 
-/// WHATWG/Playwright `Headers` — `{ [name: string]: string }` record.
-/// Deserialised as a map then flattened to pairs at the call site so
-/// the core API (which takes `Vec<(String, String)>`) sees the
-/// expected shape. Accepting the record is REQUIRED for Playwright
-/// parity: `route.fulfill({ headers: { 'x-from': 'route' } })` is
-/// the documented form (see `client/network.ts`).
+/// The `headers` of an option bag. A header set to `undefined` is left out, as
+/// a handler drops one: `{ ...request.headers(), cookie: undefined }`.
 type JsHeadersMap = std::collections::BTreeMap<String, String>;
 
-/// Bytes for `route.fulfill({ body })`: a string is UTF-8, anything
+/// Bytes for a `body` or `postData`: a string is UTF-8, anything
 /// else goes through the one byte extractor the rest of the runtime
 /// uses, so a `Buffer` or typed array reaches the wire intact instead of
 /// being JSON-stringified.
-fn fulfill_body_bytes<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> rquickjs::Result<Vec<u8>> {
+fn body_bytes<'js>(ctx: &Ctx<'js>, field: &str, value: &Value<'js>) -> rquickjs::Result<Vec<u8>> {
   if let Some(text) = value.as_string() {
     return Ok(text.to_string()?.into_bytes());
   }
-  ferrijs::std::node::bytes::buffer_source_bytes(ctx, value).map_err(|e| {
-    type_error(
-      ctx,
-      format!("route.fulfill: `body` must be a string or a byte source: {e}"),
-    )
+  ferrijs::std::node::bytes::buffer_source_bytes(ctx, value)
+    .map_err(|e| type_error(ctx, format!("route: `{field}` must be a string or a byte source: {e}")))
+}
+
+/// Playwright's `FallbackOverrides`, which `continue`, `fallback` and `fetch`
+/// all take.
+fn overrides<'js>(
+  ctx: &Ctx<'js>,
+  options: &rquickjs::function::Opt<Value<'js>>,
+) -> rquickjs::Result<ContinueOverrides> {
+  #[derive(serde::Deserialize)]
+  struct Fields {
+    url: Option<String>,
+    method: Option<String>,
+    headers: Option<JsHeadersMap>,
+  }
+  let Some(bag) = options.0.as_ref().filter(|bag| !bag.is_undefined() && !bag.is_null()) else {
+    return Ok(ContinueOverrides::default());
+  };
+  let fields: Fields = serde_from_js(ctx, bag.clone())?;
+  let post_data: Value<'js> = match bag.as_object() {
+    Some(bag) => bag.get("postData")?,
+    None => Value::new_undefined(ctx.clone()),
+  };
+  Ok(ContinueOverrides {
+    url: fields.url,
+    method: fields.method,
+    headers: fields.headers.map(|headers| headers.into_iter().collect()),
+    post_data: if post_data.is_undefined() || post_data.is_null() {
+      None
+    } else {
+      Some(body_bytes(ctx, "postData", &post_data)?)
+    },
   })
-}
-
-#[derive(serde::Deserialize, Debug, Default)]
-#[serde(rename_all = "camelCase", default)]
-struct JsContinueOptions {
-  url: Option<String>,
-  method: Option<String>,
-  headers: Option<JsHeadersMap>,
-  post_data: Option<String>,
-}
-
-/// Lower the Playwright `Headers` record (`{name: value}`) the bindings
-/// accept down to the `Vec<(String, String)>` core expects.
-fn headers_to_pairs(map: Option<JsHeadersMap>) -> Vec<(String, String)> {
-  map.map_or_default(|m| m.into_iter().collect())
 }
 
 #[rquickjs::methods]
 impl RouteJs {
-  /// Playwright: `route.request(): Request` — the intercepted request,
-  /// inspectable as a real Request class (`.url()`, `.method()`,
-  /// `.headers()`, `.headerValue(name)`, `.headersArray()`,
-  /// `.postData()`, `.resourceType()`). LLM-generated Playwright code
-  /// uses `route.request().headers()['x-foo']` constantly; previously
-  /// `route.request` was undefined and the handler silently threw,
-  /// falling through to the network (`Failed to fetch`).
+  /// Playwright: `route.request(): Request`, the object the handler is given
+  /// beside the route.
   #[qjs(rename = "request")]
-  pub fn request(&self) -> RouteRequestJs {
-    let snap = self
-      .inner
-      .lock()
-      .ok()
-      .and_then(|g| g.as_ref().map(|r| r.request().clone()));
-    if let Some(r) = snap {
-      RouteRequestJs {
-        url: r.url,
-        method: r.method,
-        headers: r.headers,
-        post_data: r.post_data,
-        resource_type: r.resource_type,
-      }
-    } else {
-      RouteRequestJs {
-        url: String::new(),
-        method: String::new(),
-        headers: rustc_hash::FxHashMap::default(),
-        post_data: None,
-        resource_type: String::new(),
-      }
+  #[must_use]
+  pub fn request(&self) -> RequestObject {
+    RequestObject {
+      request: self.request.clone(),
+      page: self.page.clone(),
     }
   }
 
-  /// Mirrors Playwright `route.url(): string`.
+  /// `route.request().url()`.
   #[qjs(rename = "url")]
+  #[must_use]
   pub fn url(&self) -> String {
-    self
-      .inner
-      .lock()
-      .ok()
-      .and_then(|g| g.as_ref().map(|r| r.request().url.clone()))
-      .unwrap_or_default()
+    self.request.url().to_string()
   }
 
-  /// Mirrors Playwright `route.request().method()`.
+  /// `route.request().method()`.
   #[qjs(rename = "method")]
+  #[must_use]
   pub fn method(&self) -> String {
-    self
-      .inner
-      .lock()
-      .ok()
-      .and_then(|g| g.as_ref().map(|r| r.request().method.clone()))
-      .unwrap_or_default()
+    self.request.method().to_string()
   }
 
-  /// Mirrors Playwright `route.request().resourceType()`.
+  /// `route.request().resourceType()`.
   #[qjs(rename = "resourceType")]
+  #[must_use]
   pub fn resource_type(&self) -> String {
-    self
-      .inner
-      .lock()
-      .ok()
-      .and_then(|g| g.as_ref().map(|r| r.request().resource_type.clone()))
-      .unwrap_or_default()
+    self.request.resource_type().to_string()
   }
 
-  /// Mirrors Playwright `route.request().postData(): string | null`.
+  /// `route.request().postData()`.
   #[qjs(rename = "postData")]
+  #[must_use]
   pub fn post_data(&self) -> Null<String> {
-    Null(
-      self
-        .inner
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().and_then(|r| r.request().post_data.clone())),
-    )
+    Null(self.request.post_data())
   }
 
-  /// Headers as a plain JS object (`Record<string, string>`).
+  /// `route.request().headers()`.
   ///
   /// # Errors
   ///
@@ -1057,13 +945,7 @@ impl RouteJs {
     )]
     ctx: Ctx<'js>,
   ) -> rquickjs::Result<Value<'js>> {
-    let map: rustc_hash::FxHashMap<String, String> = self
-      .inner
-      .lock()
-      .ok()
-      .and_then(|g| g.as_ref().map(|r| r.request().headers.clone()))
-      .unwrap_or_default();
-    serde_to_js(&ctx, &map)
+    serde_to_js(&ctx, &self.request.headers())
   }
 
   /// Mirrors Playwright `route.fulfill(options?)`:
@@ -1093,16 +975,18 @@ impl RouteJs {
     if let Some(bag) = value.as_ref().and_then(Value::as_object) {
       opts.status = bag.get("status")?;
       opts.content_type = bag.get("contentType")?;
-      opts.headers = bag
-        .get::<_, Option<JsHeadersMap>>("headers")?
-        .map(|headers| headers_to_pairs(Some(headers)));
+      let headers: Value<'js> = bag.get("headers")?;
+      if !headers.is_undefined() && !headers.is_null() {
+        let headers: JsHeadersMap = serde_from_js(&ctx, headers)?;
+        opts.headers = Some(headers.into_iter().collect());
+      }
       let json: Value<'js> = bag.get("json")?;
       if !json.is_undefined() {
         opts.json = Some(serde_from_js(&ctx, json)?);
       }
       let body: Value<'js> = bag.get("body")?;
       if !body.is_undefined() {
-        opts.body = Some(fulfill_body_bytes(&ctx, &body)?);
+        opts.body = Some(body_bytes(&ctx, "body", &body)?);
       }
       if let Some(path) = bag.get::<_, Option<String>>("path")? {
         if !path.is_empty() {
@@ -1117,13 +1001,7 @@ impl RouteJs {
       }
     }
     let response = opts.resolve().await.into_js_with(&ctx)?;
-    let route = self
-      .inner
-      .lock()
-      .ok()
-      .and_then(|mut route| route.take())
-      .ok_or_else(|| throw_named(&ctx, "Error", "Route already handled"))?;
-    route.fulfill(response);
+    self.answer(&ctx)?.fulfill(response);
     Ok(())
   }
 
@@ -1144,22 +1022,20 @@ impl RouteJs {
     options: rquickjs::function::Opt<Value<'js>>,
   ) -> rquickjs::Result<crate::bindings::http_client::HttpResponseJs> {
     let guard = crate::bindings::net_policy::guard(crate::bindings::net_policy::realm_policy(&ctx));
-    let mut fetch = ferridriver::route::RouteFetchOptions::default();
-    if let Some(bag) = options
-      .0
-      .as_ref()
-      .filter(|v| !v.is_undefined() && !v.is_null())
-      .and_then(Value::as_object)
-    {
-      fetch.url = bag.get("url")?;
-      fetch.method = bag.get("method")?;
-      fetch.headers = bag
-        .get::<_, Option<JsHeadersMap>>("headers")?
-        .map(|headers| headers_to_pairs(Some(headers)));
-      let post_data: Value<'js> = bag.get("postData")?;
-      if !post_data.is_undefined() && !post_data.is_null() {
-        fetch.post_data = Some(fulfill_body_bytes(&ctx, &post_data)?);
-      }
+    let ContinueOverrides {
+      url,
+      method,
+      headers,
+      post_data,
+    } = overrides(&ctx, &options)?;
+    let mut fetch = ferridriver::route::RouteFetchOptions {
+      url,
+      method,
+      headers,
+      post_data,
+      ..Default::default()
+    };
+    if let Some(bag) = options.0.as_ref().and_then(Value::as_object) {
       fetch.max_redirects = bag.get("maxRedirects")?;
       fetch.max_retries = bag.get("maxRetries")?;
       fetch.timeout = bag
@@ -1173,7 +1049,7 @@ impl RouteJs {
         .map_err(|_| throw_named(&ctx, "Error", "route lock poisoned"))?;
       let route = route
         .as_ref()
-        .ok_or_else(|| throw_named(&ctx, "Error", "Route already handled"))?;
+        .ok_or_else(|| throw_named(&ctx, "Error", ferridriver::route::ALREADY_HANDLED))?;
       (route.request().clone(), route.fetch_client().into_js_with(&ctx)?)
     };
     let response = request
@@ -1183,116 +1059,59 @@ impl RouteJs {
     Ok(crate::bindings::http_client::HttpResponseJs::new(response))
   }
 
-  /// Mirrors Playwright `route.continue(options?)`. `postData` takes a
-  /// string or any byte source, like `fulfill`'s `body`.
+  /// Playwright: `route.continue(options?): Promise<void>`.
   ///
   /// # Errors
   ///
-  /// Throws a `TypeError` when `postData` is not a string or byte source, or an
+  /// Rejects with a `TypeError` for an override of the wrong type, or an
   /// `Error` when the route was already handled.
   #[qjs(rename = "continue")]
   pub fn continue_<'js>(
     &self,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs hands a method its `Ctx` by value"
-    )]
     ctx: Ctx<'js>,
     options: rquickjs::function::Opt<Value<'js>>,
-  ) -> rquickjs::Result<()> {
-    let bag = options.0.filter(|v| !v.is_undefined() && !v.is_null());
-    let post_data = bag
-      .as_ref()
-      .and_then(rquickjs::Value::as_object)
-      .and_then(|o| o.get::<_, Option<Value<'js>>>("postData").ok().flatten())
-      .filter(|v| !v.is_undefined() && !v.is_null());
-    let post_data = match post_data {
-      Some(v) => Some(fulfill_body_bytes(&ctx, &v)?),
-      None => None,
-    };
-    let opts: JsContinueOptions = match bag {
-      Some(v) => serde_from_js(&ctx, v).unwrap_or_default(),
-      None => JsContinueOptions::default(),
-    };
-    let route = self
-      .inner
-      .lock()
-      .ok()
-      .and_then(|mut g| g.take())
-      .ok_or_else(|| throw_named(&ctx, "Error", "Route already handled"))?;
-    route.continue_with(ContinueOverrides {
-      url: opts.url,
-      method: opts.method,
-      headers: opts.headers.map(|m| m.into_iter().collect()),
-      post_data,
+  ) -> rquickjs::Result<rquickjs::Promise<'js>> {
+    let answered = overrides(&ctx, &options).and_then(|overrides| {
+      self.answer(&ctx)?.continue_with(overrides);
+      Ok(())
     });
-    Ok(())
+    settled_promise(&ctx, answered)
   }
 
-  /// Mirrors Playwright `route.fallback(options?)`
-  /// (`client/network.ts`): hand the request to the next matching
-  /// handler with the given overrides applied. ferridriver dispatches a
-  /// single handler per matched route, so `fallback` resolves the route
-  /// by continuing the request with the overrides applied (with no
-  /// overrides this is the unmodified request, matching the end state
-  /// Playwright's `fallback` reaches once no further handler claims it).
+  /// Playwright: `route.fallback(options?): Promise<void>`: hand the request to
+  /// the next matching handler with the given overrides applied.
   ///
   /// # Errors
   ///
-  /// Throws a `TypeError` for a malformed `options` bag, or an `Error` when the
-  /// route was already handled.
+  /// As `continue`.
   #[qjs(rename = "fallback")]
   pub fn fallback<'js>(
     &self,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs hands a method its `Ctx` by value"
-    )]
     ctx: Ctx<'js>,
     options: rquickjs::function::Opt<Value<'js>>,
-  ) -> rquickjs::Result<()> {
-    let opts: JsContinueOptions = match options.0 {
-      Some(v) if !v.is_undefined() && !v.is_null() => serde_from_js(&ctx, v)?,
-      _ => JsContinueOptions::default(),
-    };
-    let route = self
-      .inner
-      .lock()
-      .ok()
-      .and_then(|mut g| g.take())
-      .ok_or_else(|| throw_named(&ctx, "Error", "Route already handled"))?;
-    route.fallback_with(ContinueOverrides {
-      url: opts.url,
-      method: opts.method,
-      headers: opts.headers.map(|m| m.into_iter().collect()),
-      post_data: opts.post_data.map(String::into_bytes),
+  ) -> rquickjs::Result<rquickjs::Promise<'js>> {
+    let answered = overrides(&ctx, &options).and_then(|overrides| {
+      self.answer(&ctx)?.fallback_with(overrides);
+      Ok(())
     });
-    Ok(())
+    settled_promise(&ctx, answered)
   }
 
-  /// Mirrors Playwright `route.abort(errorCode?)`.
+  /// Playwright: `route.abort(errorCode?): Promise<void>`.
   ///
   /// # Errors
   ///
-  /// Throws an `Error` when the route was already handled.
+  /// Rejects with an `Error` when the route was already handled.
   #[qjs(rename = "abort")]
-  pub fn abort(
+  pub fn abort<'js>(
     &self,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs hands a method its `Ctx` by value"
-    )]
-    ctx: Ctx<'_>,
+    ctx: Ctx<'js>,
     error_code: rquickjs::function::Opt<String>,
-  ) -> rquickjs::Result<()> {
-    let route = self
-      .inner
-      .lock()
-      .ok()
-      .and_then(|mut g| g.take())
-      .ok_or_else(|| throw_named(&ctx, "Error", "Route already handled"))?;
+  ) -> rquickjs::Result<rquickjs::Promise<'js>> {
     let reason = error_code.0.unwrap_or_else(|| "failed".to_owned());
-    route.answer(ferridriver::route::RouteAction::Abort(reason));
-    Ok(())
+    let answered = self
+      .answer(&ctx)
+      .map(|route| route.answer(ferridriver::route::RouteAction::Abort(reason)));
+    settled_promise(&ctx, answered)
   }
 }

@@ -1267,7 +1267,15 @@ crate::bindings::macros::qjs_impl! {
         "page.route requires the script engine's VM handle (install_page)",
       )
     })?;
-    let prepared = routing::prepare_route(&ctx, vm, self.route_owner(), "page.route", &url, handler, &options)?;
+    let prepared = routing::prepare_route(
+      &ctx,
+      vm,
+      self.route_owner(),
+      Some(&self.inner),
+      &url,
+      handler,
+      &options,
+    )?;
     let inner = self.inner.clone();
     Ok(rquickjs::promise::Promised::from(async move {
       let disposable = inner
@@ -1401,18 +1409,14 @@ crate::bindings::macros::qjs_impl! {
   ) -> rquickjs::Result<()> {
     call_site
       .scope(async move {
-        match routing::prepare_unroute(&ctx, &self.route_owner(), &url, &handler)? {
-          routing::UnroutePlan::Noop => Ok(()),
-          routing::UnroutePlan::Predicates { matchers, handler_id } => {
-            for m in matchers {
-              self.inner.remove_route(&m, handler_id).await.into_js_with(&ctx)?;
-            }
-            Ok(())
-          },
-          routing::UnroutePlan::Single { matcher, handler_id } => {
-            self.inner.remove_route(&matcher, handler_id).await.into_js_with(&ctx)
-          },
+        for (matcher, handler_id) in routing::prepare_unroute(&ctx, &self.route_owner(), &url, &handler)? {
+          self
+            .inner
+            .remove_route(&matcher, handler_id)
+            .await
+            .into_js_with(&ctx)?;
         }
+        Ok(())
       })
       .await
   }
@@ -1947,17 +1951,12 @@ crate::bindings::macros::qjs_impl! {
         "page.exposeFunction requires the script engine's VM handle (install_page)",
       )
     })?;
-    let cb = routing::prepare_exposed_fn(
-      &ctx,
-      vm,
-      self.inner.backend_page_id(),
-      "page.exposeFunction",
-      &name,
-      callback,
-    )?;
+    let id = keep_exposed(&ctx, callback, Some(self.inner.backend_page_id()))?;
+    let callback: ferridriver::events::ExposedFn =
+      Arc::new(move |args| Box::pin(call_exposed(vm.clone(), id, None, args)));
     let inner = self.inner.clone();
     Ok(rquickjs::promise::Promised::from(async move {
-      inner.expose_callback(&name, cb).await.map(drop).into_js_with(&ctx)
+      inner.expose_callback(&name, callback).await.map(drop).into_js_with(&ctx)
     }))
   }
 
@@ -1985,18 +1984,12 @@ crate::bindings::macros::qjs_impl! {
         "page.exposeBinding requires the script engine's VM handle (install_page)",
       )
     })?;
-    let cb = routing::prepare_exposed_binding(
-      &ctx,
-      vm,
-      Some(self.inner.backend_page_id()),
-      "page.exposeBinding",
-      &name,
-      callback,
-      true,
-    )?;
+    let id = keep_exposed(&ctx, callback, Some(self.inner.backend_page_id()))?;
+    let binding: ferridriver::ExposedBinding =
+      Arc::new(move |source, args| Box::pin(call_exposed(vm.clone(), id, Some(source), args)));
     let inner = self.inner.clone();
     Ok(rquickjs::promise::Promised::from(async move {
-      inner.add_binding(&name, cb).await.map(drop).into_js_with(&ctx)
+      inner.add_binding(&name, binding).await.map(drop).into_js_with(&ctx)
     }))
   }
 
@@ -2039,7 +2032,6 @@ crate::bindings::macros::qjs_impl! {
     call_site
       .scope(async move {
         self.inner.stop_screencast().await.into_js_with(&ctx)?;
-        with_page_callbacks(&ctx, |r| r.screencast = None)?;
         Ok(())
       })
       .await

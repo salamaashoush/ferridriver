@@ -56,14 +56,15 @@ pub(crate) fn clear_cookie_options<'js>(
 }
 
 impl BrowserContextJs {
-  /// Stash `callback` in the shared exposed-callback registry and build an
-  /// [`ferridriver::ExposedBinding`] backed by the shared cross-task helper.
+  /// Keep `callback` for this context's pages to call, and build the binding
+  /// they call it through beside the `{ dispose() }` that takes it away.
   pub(super) fn make_binding<'js>(
+    &self,
     ctx: &Ctx<'js>,
-    name: &str,
+    name: String,
     callback: rquickjs::Function<'js>,
     with_source: bool,
-  ) -> rquickjs::Result<ferridriver::ExposedBinding> {
+  ) -> rquickjs::Result<(ferridriver::ExposedBinding, Value<'js>)> {
     let Some(vm) = ferrijs::vm_handle(ctx) else {
       return Err(throw_named(
         ctx,
@@ -71,26 +72,17 @@ impl BrowserContextJs {
         "BrowserContext.exposeBinding requires the script engine's VM handle",
       ));
     };
-    crate::bindings::page::routing::prepare_exposed_binding(
-      ctx,
-      vm,
-      None,
-      "BrowserContext.exposeBinding",
-      name,
-      callback,
-      with_source,
-    )
-  }
-
-  /// Build the `{ dispose() }` Disposable returned from
-  /// `exposeBinding` / `exposeFunction`.
-  pub(super) fn make_disposable<'js>(&self, ctx: &Ctx<'js>, name: String) -> rquickjs::Result<Value<'js>> {
+    let id = crate::bindings::page::keep_exposed(ctx, callback, None)?;
+    let binding: ferridriver::ExposedBinding = Arc::new(move |source, args| {
+      let source = with_source.then_some(source);
+      Box::pin(crate::bindings::page::call_exposed(vm.clone(), id, source, args))
+    });
     let obj = rquickjs::Object::new(ctx.clone())?;
     let inner = Arc::clone(&self.inner);
     let dispose = rquickjs::Function::new(
       ctx.clone(),
       rquickjs::prelude::Async(move |ctx: Ctx<'_>| {
-        crate::bindings::page::remove_exposed_callback(&ctx, &name);
+        crate::bindings::page::remove_exposed_callback(&ctx, id);
         let inner = Arc::clone(&inner);
         let name = name.clone();
         async move {
@@ -99,6 +91,6 @@ impl BrowserContextJs {
       }),
     )?;
     obj.set("dispose", dispose)?;
-    rquickjs::IntoJs::into_js(obj, ctx)
+    Ok((binding, obj.into_value()))
   }
 }

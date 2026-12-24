@@ -743,8 +743,7 @@ pub async fn run_test(
     let result = drive_current_test(&ctx, &spec, &world).await;
 
     fold_pushed_annotations(&ctx);
-    let teardown = teardown_test_fixtures(&ctx).await;
-    let _ = clear_current_test(&ctx);
+    let teardown = finish_test(&ctx).await;
     match (result, teardown) {
       (Err(e), _) | (Ok(()), Err(e)) => Err(e),
       (Ok(()), Ok(())) => Ok(()),
@@ -780,8 +779,7 @@ pub async fn run_script_test(
     let result = drive_script(&ctx, &script, &world).await;
     clear_script_globals(&ctx);
     fold_pushed_annotations(&ctx);
-    let teardown = teardown_test_fixtures(&ctx).await;
-    let _ = clear_current_test(&ctx);
+    let teardown = finish_test(&ctx).await;
     match (result, teardown) {
       (Err(thrown), _) => {
         record_thrown_errors(&bridge, &thrown);
@@ -864,51 +862,85 @@ fn clear_script_globals(ctx: &Ctx<'_>) {
   }
 }
 
-/// Subscribe to the current test's `test.abort()` channel.
-fn current_abort_rx(ctx: &Ctx<'_>) -> Result<tokio::sync::watch::Receiver<Option<String>>, ScriptError> {
+type InterruptRx = tokio::sync::watch::Receiver<Option<ScriptError>>;
+
+/// Subscribe to what may end the current test early.
+fn current_abort_rx(ctx: &Ctx<'_>) -> Result<InterruptRx, ScriptError> {
   with_test_registry(ctx, |r| {
     r.current
       .as_ref()
-      .map(|c| c.abort_tx.subscribe())
+      .map(|c| c.interrupt.subscribe())
       .ok_or_else(|| ScriptError::internal("no current test".to_string()))
   })?
 }
 
-fn abort_message(rx: &tokio::sync::watch::Receiver<Option<String>>) -> Option<String> {
+fn interruption(rx: &InterruptRx) -> Option<ScriptError> {
   rx.borrow().clone()
 }
 
-async fn wait_for_abort(rx: &mut tokio::sync::watch::Receiver<Option<String>>) -> String {
-  if let Some(msg) = abort_message(rx) {
-    return msg;
+async fn wait_for_interruption(rx: &mut InterruptRx) -> ScriptError {
+  if let Some(error) = interruption(rx) {
+    return error;
   }
   while rx.changed().await.is_ok() {
-    if let Some(msg) = abort_message(rx) {
-      return msg;
+    if let Some(error) = interruption(rx) {
+      return error;
     }
   }
-  std::future::pending::<String>().await
+  std::future::pending().await
 }
 
-/// Race an async test phase against `test.abort(message?)`. When `fut` itself
-/// threw (e.g. a direct synchronous `test.abort()`), its `Thrown` error is
-/// preserved with the JS stack trace; when `test.abort()` was triggered from
-/// an unrelated callback (route handler, listener, timer) or swallowed by a
-/// `try/catch`, the abort message still immediately fails the phase.
-async fn race_abort<T>(
-  rx: &mut tokio::sync::watch::Receiver<Option<String>>,
-  fut: impl Future<Output = Result<T, Thrown>>,
-) -> Result<T, Thrown> {
-  if let Some(msg) = abort_message(rx) {
-    return Err(Thrown::from(ScriptError::internal(msg)));
+/// What interrupted the current test, if anything has.
+fn current_interruption(ctx: &Ctx<'_>) -> Option<ScriptError> {
+  with_test_registry(ctx, |r| r.current.as_ref().and_then(|c| c.interrupt.borrow().clone()))
+    .ok()
+    .flatten()
+}
+
+/// Run a scenario's step or hook unless the scenario is interrupted. Whoever is
+/// told of an interruption first reports it, so it is gone afterwards.
+pub(crate) async fn until_interrupted<T>(ctx: &Ctx<'_>, fut: impl Future<Output = T>) -> Result<T, ScriptError> {
+  let current = with_test_registry(ctx, |r| r.current.as_ref().map(|c| c.interrupt.clone()))?;
+  let Some(interrupt) = current else {
+    return Ok(fut.await);
+  };
+  let mut rx = interrupt.subscribe();
+  tokio::select! {
+    biased;
+    error = wait_for_interruption(&mut rx) => {
+      interrupt.send_replace(None);
+      Err(error)
+    },
+    done = fut => Ok(done),
+  }
+}
+
+/// Tear the current test down and close it. A failure nothing caught that came
+/// meanwhile is the teardown's.
+pub(crate) async fn finish_test(ctx: &Ctx<'_>) -> Result<(), ScriptError> {
+  let teardown = teardown_test_fixtures(ctx).await;
+  let late = current_interruption(ctx);
+  let _ = clear_current_test(ctx);
+  teardown.and(late.map_or(Ok(()), Err))
+}
+
+/// Race an async test phase against `test.abort(message?)` and failures
+/// nothing caught. When `fut` itself threw (e.g. a direct synchronous
+/// `test.abort()`), its `Thrown` error is preserved with the JS stack trace;
+/// when an unrelated callback (route handler, listener, timer) aborted or
+/// failed, or the abort was swallowed by a `try/catch`, that still
+/// immediately fails the phase.
+async fn race_abort<T>(rx: &mut InterruptRx, fut: impl Future<Output = Result<T, Thrown>>) -> Result<T, Thrown> {
+  if let Some(error) = interruption(rx) {
+    return Err(Thrown::from(error));
   }
   tokio::select! {
     biased;
-    msg = wait_for_abort(rx) => Err(Thrown::from(ScriptError::internal(msg))),
+    error = wait_for_interruption(rx) => Err(Thrown::from(error)),
     res = fut => match res {
       Err(err) => Err(err),
-      Ok(val) => match abort_message(rx) {
-        Some(msg) => Err(Thrown::from(ScriptError::internal(msg))),
+      Ok(val) => match interruption(rx) {
+        Some(error) => Err(Thrown::from(error)),
         None => Ok(val),
       },
     }
@@ -922,7 +954,7 @@ async fn invoke_test_body<'js>(
   world_obj: &Object<'js>,
   info_obj: &Object<'js>,
   source_label: &str,
-  abort_rx: &mut tokio::sync::watch::Receiver<Option<String>>,
+  abort_rx: &mut InterruptRx,
 ) -> Result<(), Thrown> {
   let func = func.restore(ctx).map_err(se)?;
   let second: Value<'_> = match each_arg {
@@ -951,7 +983,7 @@ struct PreparedTestRun {
   per_function: Vec<(String, Vec<String>)>,
   custom: Vec<String>,
   has_custom_fixtures: bool,
-  abort_rx: tokio::sync::watch::Receiver<Option<String>>,
+  abort_rx: InterruptRx,
 }
 
 fn prepare_current_test(ctx: &Ctx<'_>, spec: &RunTestSpec) -> Result<PreparedTestRun, ScriptError> {
@@ -978,7 +1010,7 @@ fn prepare_current_test(ctx: &Ctx<'_>, spec: &RunTestSpec) -> Result<PreparedTes
       per_function,
       custom,
       has_custom_fixtures,
-      abort_rx: current.abort_tx.subscribe(),
+      abort_rx: current.interrupt.subscribe(),
     })
   })?
 }
@@ -1229,8 +1261,7 @@ pub async fn run_standalone_hook(
     });
 
     fold_pushed_annotations(&ctx);
-    let teardown = teardown_test_fixtures(&ctx).await;
-    let _ = clear_current_test(&ctx);
+    let teardown = finish_test(&ctx).await;
     match (result, teardown) {
       (Err(e), _) | (Ok(()), Err(e)) => Err(e),
       (Ok(()), Ok(())) => Ok(()),

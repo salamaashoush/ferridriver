@@ -208,7 +208,6 @@ impl PageJs {
     callback: Function<'js>,
   ) -> rquickjs::Result<rquickjs::promise::Promised<impl std::future::Future<Output = rquickjs::Result<()>> + 'js>> {
     let saved = SavedCallback::save(&ctx, callback);
-    with_page_callbacks(&ctx, |r| r.screencast = Some(saved))?;
     let inner = self.inner.clone();
     Ok(rquickjs::promise::Promised::from(async move {
       let mut rx = inner
@@ -222,9 +221,6 @@ impl PageJs {
             bytes = b;
             ts = t;
           }
-          let Ok(Some(saved)) = with_page_callbacks(&pump_ctx, |r| r.screencast.clone()) else {
-            break;
-          };
           let Ok(f) = saved.restore(&pump_ctx) else { break };
           let deliver = || -> rquickjs::Result<()> {
             let payload = rquickjs::Object::new(pump_ctx.clone())?;

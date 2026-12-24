@@ -8,24 +8,45 @@ use napi::{Env, Result, ValueType};
 use napi_derive::napi;
 use std::sync::{Arc, Mutex};
 
-/// A paused network request. Call `fulfill()`, `continue_()`, or `abort()` to resume.
+/// The paused route, until it is answered. Shared with the dispatch that runs
+/// the handler.
+pub(crate) type SharedRoute = Arc<Mutex<Option<ferridriver::route::Route>>>;
+
+pub(crate) fn take(route: &SharedRoute) -> Option<ferridriver::route::Route> {
+  route.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+}
+
+/// A paused network request. Call `fulfill()`, `continue()`, `fallback()` or
+/// `abort()` to resume it.
 #[napi]
 pub struct Route {
-  inner: Arc<Mutex<Option<ferridriver::route::Route>>>,
+  inner: SharedRoute,
+  request: ferridriver::network::Request,
+  page: Option<ferridriver::Page>,
 }
 
 impl Route {
-  fn lock(&self) -> Result<std::sync::MutexGuard<'_, Option<ferridriver::route::Route>>> {
-    self
-      .inner
-      .lock()
-      .map_err(|error| napi::Error::from_reason(error.to_string()))
+  pub(crate) fn new(
+    inner: SharedRoute,
+    request: ferridriver::network::Request,
+    page: Option<ferridriver::Page>,
+  ) -> Self {
+    Self { inner, request, page }
   }
 
-  pub(crate) fn wrap(inner: ferridriver::route::Route) -> Self {
-    Self {
-      inner: Arc::new(Mutex::new(Some(inner))),
-    }
+  fn answer(&self) -> Result<ferridriver::route::Route> {
+    take(&self.inner).ok_or_else(already_handled)
+  }
+}
+
+fn already_handled() -> napi::Error {
+  napi::Error::from_reason(ferridriver::route::ALREADY_HANDLED)
+}
+
+fn settled<'env>(env: &'env Env, answered: Result<()>) -> Result<PromiseRaw<'env, ()>> {
+  match answered {
+    Ok(()) => PromiseRaw::resolve(env, ()),
+    Err(error) => PromiseRaw::reject(env, error),
   }
 }
 
@@ -83,54 +104,42 @@ pub struct RouteFetchOptions {
 impl Route {
   /// The URL of the intercepted request.
   #[napi(getter)]
-  pub fn url(&self) -> Result<String> {
-    Ok(self.lock()?.as_ref().map_or_default(|r| r.request().url.clone()))
+  pub fn url(&self) -> String {
+    self.request.url().to_string()
   }
 
   /// The HTTP method of the intercepted request.
   #[napi(getter)]
-  pub fn method(&self) -> Result<String> {
-    Ok(self.lock()?.as_ref().map_or_default(|r| r.request().method.clone()))
+  pub fn method(&self) -> String {
+    self.request.method().to_string()
   }
 
   /// The resource type (Document, Script, Stylesheet, Image, etc.).
   #[napi(getter)]
-  pub fn resource_type(&self) -> Result<String> {
-    Ok(
-      self
-        .lock()?
-        .as_ref()
-        .map_or_default(|r| r.request().resource_type.clone()),
-    )
+  pub fn resource_type(&self) -> String {
+    self.request.resource_type().to_string()
   }
 
   /// The POST body of the intercepted request, if any.
   #[napi(getter)]
-  pub fn post_data(&self) -> Result<Option<String>> {
-    Ok(self.lock()?.as_ref().and_then(|r| r.request().post_data.clone()))
+  pub fn post_data(&self) -> Option<String> {
+    self.request.post_data()
   }
 
-  /// Mirrors Playwright `route.request(): Request` — the full Request
-  /// API view over the intercepted request.
-  #[napi]
-  pub fn request(&self) -> Result<crate::network::Request> {
-    let guard = self.lock()?;
-    let inner = guard
-      .as_ref()
-      .ok_or_else(|| napi::Error::from_reason("Route already handled"))?;
-    Ok(crate::network::Request::from_core(inner.network_request(), None))
+  /// Playwright: `route.request(): Request`, the object the handler is given
+  /// beside the route.
+  #[napi(ts_return_type = "Request")]
+  pub fn request(&self) -> crate::identity::RequestObject {
+    crate::identity::RequestObject {
+      request: self.request.clone(),
+      page: self.page.clone(),
+    }
   }
 
   /// The request headers as a flat key/value object.
   #[napi(getter, ts_return_type = "Record<string, string>")]
-  pub fn headers(&self) -> Result<crate::types::HashMap<String, String>> {
-    Ok(self.lock()?.as_ref().map_or_else(crate::types::HashMap::default, |r| {
-      r.request()
-        .headers
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect()
-    }))
+  pub fn headers(&self) -> crate::types::HashMap<String, String> {
+    self.request.headers()
   }
 
   #[napi(
@@ -164,12 +173,7 @@ impl Route {
         .resolve()
         .await
         .map_err(|error| napi::Error::from_reason(error.to_string()))?;
-      let inner = shared
-        .lock()
-        .map_err(|error| napi::Error::from_reason(error.to_string()))?
-        .take()
-        .ok_or_else(|| napi::Error::from_reason("Route already handled"))?;
-      inner.fulfill(response);
+      take(&shared).ok_or_else(already_handled)?.fulfill(response);
       Ok(())
     })
   }
@@ -188,10 +192,8 @@ impl Route {
       fetch.timeout = options.timeout.map(crate::types::f64_to_u64);
     }
     let (request, client) = {
-      let route = self.lock()?;
-      let route = route
-        .as_ref()
-        .ok_or_else(|| napi::Error::from_reason("Route already handled"))?;
+      let route = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+      let route = route.as_ref().ok_or_else(already_handled)?;
       (
         route.request().clone(),
         route.fetch_client().map_err(crate::error::to_napi)?,
@@ -204,46 +206,30 @@ impl Route {
     Ok(crate::http_client::HttpResponse { inner })
   }
 
-  /// Continue the request, optionally with modifications.
-  #[napi(js_name = "continue")]
-  pub fn continue_route(&self, options: Option<ContinueOptions>) -> Result<()> {
-    let inner = self
-      .lock()?
-      .take()
-      .ok_or_else(|| napi::Error::from_reason("Route already handled"))?;
-
-    inner.continue_with(options.map_or_default(ContinueOptions::into_core));
-    Ok(())
+  /// Playwright: `route.continue(options?): Promise<void>`.
+  #[napi(js_name = "continue", ts_return_type = "Promise<void>")]
+  pub fn continue_route<'env>(&self, env: &'env Env, options: Option<ContinueOptions>) -> Result<PromiseRaw<'env, ()>> {
+    let overrides = options.map_or_default(ContinueOptions::into_core);
+    settled(env, self.answer().map(|route| route.continue_with(overrides)))
   }
 
-  /// Mirrors Playwright `route.fallback(options?)`
-  /// (`client/network.ts`): hand the request to the next matching
-  /// handler, applying the given overrides. ferridriver dispatches one
-  /// handler per matched route, so `fallback` resolves the route by
-  /// continuing the request with the overrides applied (with no
-  /// overrides this is the unmodified request, which is the end state
-  /// Playwright's `fallback` reaches once no further handler claims it).
-  #[napi]
-  pub fn fallback(&self, options: Option<ContinueOptions>) -> Result<()> {
-    let inner = self
-      .lock()?
-      .take()
-      .ok_or_else(|| napi::Error::from_reason("Route already handled"))?;
-
-    inner.fallback_with(options.map_or_default(ContinueOptions::into_core));
-    Ok(())
+  /// Playwright: `route.fallback(options?): Promise<void>`: hand the request to
+  /// the next matching handler with the given overrides applied.
+  #[napi(ts_return_type = "Promise<void>")]
+  pub fn fallback<'env>(&self, env: &'env Env, options: Option<ContinueOptions>) -> Result<PromiseRaw<'env, ()>> {
+    let overrides = options.map_or_default(ContinueOptions::into_core);
+    settled(env, self.answer().map(|route| route.fallback_with(overrides)))
   }
 
-  /// Playwright: `route.abort(errorCode?)`.
-  #[napi]
-  pub fn abort(&self, error_code: Option<String>) -> Result<()> {
-    let inner = self
-      .lock()?
-      .take()
-      .ok_or_else(|| napi::Error::from_reason("Route already handled"))?;
-
+  /// Playwright: `route.abort(errorCode?): Promise<void>`.
+  #[napi(ts_return_type = "Promise<void>")]
+  pub fn abort<'env>(&self, env: &'env Env, error_code: Option<String>) -> Result<PromiseRaw<'env, ()>> {
     let reason = error_code.unwrap_or_else(|| "failed".to_owned());
-    inner.answer(ferridriver::route::RouteAction::Abort(reason));
-    Ok(())
+    settled(
+      env,
+      self
+        .answer()
+        .map(|route| route.answer(ferridriver::route::RouteAction::Abort(reason))),
+    )
   }
 }

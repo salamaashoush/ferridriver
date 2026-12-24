@@ -103,13 +103,13 @@ async fn await_definition_call<'js>(
       return Err(se);
     },
   };
-  let fut = mp.into_future::<Value<'js>>();
+  let fut = crate::bindings::test::until_interrupted(ctx, mp.into_future::<Value<'js>>());
   let awaited = match timeout_ms {
     Some(t) => match ferridriver::pause::run_within(std::time::Duration::from_millis(t), fut).await {
-      Ok(r) => r,
+      Ok(r) => r?,
       Err(_) => return Err(ScriptError::timeout(t, t)),
     },
-    None => fut.await,
+    None => fut.await?,
   };
   let resolved: Value<'js> = match awaited.catch(ctx) {
     Ok(v) => v,

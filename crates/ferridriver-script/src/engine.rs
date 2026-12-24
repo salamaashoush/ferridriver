@@ -592,6 +592,7 @@ struct FerridriverExtension {
   fetch: Arc<crate::bindings::net_policy::SessionFetch>,
   env: Arc<crate::session_host::SessionScriptConfig>,
   published_env: Vec<(String, String)>,
+  running_test: crate::bindings::uncaught::RunningTest,
 }
 
 impl ferrijs::Extension for FerridriverExtension {
@@ -628,6 +629,7 @@ impl ferrijs::Extension for FerridriverExtension {
     let fetch = Arc::clone(&self.fetch);
     let env = Arc::clone(&self.env);
     let published_env = self.published_env.clone();
+    let running_test = self.running_test.clone();
     let browser_resources = Arc::clone(&self.resources.browsers);
     let procs = Arc::clone(&self.resources.procs);
     Box::pin(async move {
@@ -648,6 +650,7 @@ impl ferrijs::Extension for FerridriverExtension {
         settings: caps.extension_settings.clone(),
       });
       let _ = ctx.store_userdata(SessionFetchUd(fetch));
+      let _ = ctx.store_userdata(crate::bindings::uncaught::RunningTestUd(running_test));
       // The scripting environment itself, so `browser.bind()` can publish a
       // session that runs scripts with the SAME sandboxes, caps and
       // extensions this VM has -- a bound browser nobody can script is not a
@@ -794,6 +797,7 @@ impl Session {
           ..config.clone()
         },
       });
+      let running_test = crate::bindings::uncaught::RunningTest::default();
       let extension = FerridriverExtension {
         resources: Arc::clone(&resources),
         vars: Arc::clone(&context.vars),
@@ -816,6 +820,7 @@ impl Session {
         fetch: Arc::clone(&fetch),
         env,
         published_env: config.env.clone(),
+        running_test: running_test.clone(),
       };
       resources.procs.publish_env(&config.env);
       let script_root = context.script_root.clone();
@@ -832,6 +837,7 @@ impl Session {
         .permissions(context.caps.realm_permissions())
         .pause_clock(Arc::new(PauseClock))
         .fs_global(true)
+        .on_uncaught(move |error| running_test.uncaught(error))
         .fetch(Arc::clone(&fetch) as Arc<dyn ferrijs::fetch::FetchBackend>)
         .extension(ferrimock::scripting::FerrimockExtension)
         .extension(extension)

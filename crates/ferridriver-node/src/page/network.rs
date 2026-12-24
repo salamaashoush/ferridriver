@@ -24,7 +24,7 @@ impl Page {
   /// The handler receives a `Route` object with request details and must call
   /// one of `route.fulfill()`, `route.continue()`, or `route.abort()`.
   #[napi(
-    ts_args_type = "urlOrPredicate: string | RegExp | ((url: URL) => boolean), handler: (route: Route) => void, options?: { times?: number }",
+    ts_args_type = "urlOrPredicate: string | RegExp | ((url: URL) => boolean), handler: (route: Route, request: Request) => void | Promise<void>, options?: { times?: number }",
     ts_return_type = "Promise<Disposable>"
   )]
   pub fn route(
@@ -35,13 +35,15 @@ impl Page {
       crate::types::JsRegExpLike,
       napi::bindgen_prelude::Function<'_, JsUrl, PredReturn>,
     >,
-    handler: napi::bindgen_prelude::Function<'_, crate::route::Route, ()>,
+    handler: crate::route_registry::RouteHandlerFn<'_>,
     options: Option<crate::types::RouteOptions>,
   ) -> Result<napi::bindgen_prelude::AsyncBlock<crate::disposable::Disposable>> {
-    let prepared = self.routes.prepare_route(url, &handler, options)?;
+    let prepared = self
+      .routes
+      .prepare_route(env, Some(&self.inner), url, handler, options)?;
     let inner = self.inner.clone();
     napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
-      let matcher = prepared.spec.build()?;
+      let matcher = prepared.matcher?;
       let disposable = inner
         .add_route(matcher, prepared.handler, prepared.times)
         .await
@@ -80,7 +82,7 @@ impl Page {
   /// predicate is matched by `===` against the function passed to
   /// `route`, dropping its always-true core matcher by `Arc` identity.
   #[napi(
-    ts_args_type = "urlOrPredicate: string | RegExp | ((url: URL) => boolean), handler?: (route: Route) => void",
+    ts_args_type = "urlOrPredicate: string | RegExp | ((url: URL) => boolean), handler?: (route: Route, request: Request) => void | Promise<void>",
     ts_return_type = "Promise<void>"
   )]
   pub fn unroute(
@@ -91,17 +93,14 @@ impl Page {
       crate::types::JsRegExpLike,
       napi::bindgen_prelude::Function<'_, JsUrl, PredReturn>,
     >,
-    handler: Option<napi::bindgen_prelude::Function<'_, crate::route::Route, ()>>,
+    handler: Option<crate::route_registry::RouteHandlerFn<'_>>,
   ) -> Result<napi::bindgen_prelude::AsyncBlock<()>> {
-    let Some(unroute) = self.routes.prepare_unroute(env, url, handler)? else {
-      return napi::bindgen_prelude::AsyncBlockBuilder::new(async move { Ok(()) }).build(&env);
-    };
+    let routes = self.routes.prepare_unroute(env, url, handler)?;
     let inner = self.inner.clone();
     napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
-      for spec in unroute.specs {
-        let m = spec.build()?;
+      for (matcher, handler_id) in routes {
         inner
-          .remove_route(&m, unroute.handler_id)
+          .remove_route(&matcher, handler_id)
           .await
           .map_err(crate::error::to_napi)?;
       }

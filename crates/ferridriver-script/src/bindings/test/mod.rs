@@ -38,10 +38,10 @@ pub(crate) use registry::{TestRegistry, current_bridge, destructured_keys, fixtu
 pub use runner::{
   OptionFixtures, close_test, open_test, run_script_test, run_standalone_hook, run_test, teardown_worker_fixtures,
 };
-pub(crate) use runner::{resolve_custom_fixtures, teardown_test_fixtures};
+pub(crate) use runner::{finish_test, resolve_custom_fixtures, until_interrupted};
 pub(crate) use step::{
-  clear_current_test, current_world_object, fixture_set_table, fixture_table, registration_count, registrations_since,
-  registry_marks, set_current_test,
+  current_world_object, fixture_set_table, fixture_table, registration_count, registrations_since, registry_marks,
+  set_current_test,
 };
 
 use builders::{make_describe_object, make_test_object};
