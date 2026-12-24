@@ -117,6 +117,7 @@ impl Navigations {
   }
 
   /// The document shown is as far as `lifecycle`.
+  #[cfg(any(test, feature = "firefox", feature = "webkit"))]
   pub(crate) fn fired(&self, lifecycle: NavLifecycle) {
     self.progress.send_modify(|progress| progress.fired(lifecycle));
   }
@@ -146,6 +147,7 @@ impl Navigations {
   }
 
   /// The request for the next document says nothing of it any more.
+  #[cfg(any(test, feature = "webkit"))]
   pub(crate) fn not_pending(&self) {
     self.progress.send_modify(|progress| progress.pending = None);
   }
@@ -161,6 +163,7 @@ impl Navigations {
   }
 
   /// The document the main frame was waiting for is a download instead.
+  #[cfg(feature = "firefox")]
   pub(crate) fn download_starts(&self) {
     self.progress.send_modify(|progress| {
       let navigation = progress.pending.take().map(|(_, navigation)| navigation);

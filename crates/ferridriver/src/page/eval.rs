@@ -283,7 +283,7 @@ impl Page {
         .track_evaluate_callbacks(functions.iter().map(|f| f.name.clone())),
     };
     for name in retired {
-      self.shared.inner.remove_callback(&name).await;
+      self.shared.inner.remove_callback(&name);
     }
     for function in functions {
       self

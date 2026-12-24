@@ -1,6 +1,6 @@
 //! `BidiPage` frames and navigation.
 
-use crate::backend::refusal::bidi_code;
+use crate::backend::refusal::no_history_entry;
 use ferridriver_bidi_proto::browsing_context::{
   Activate, ContextLocator, ContextLocatorValue, GetTree, LocateNodes, Locator, Navigate, NavigateResult,
   ReadinessState, Reload, TraverseHistory,
@@ -290,7 +290,7 @@ impl BidiPage {
         delta,
       };
       match self.send(&step).await {
-        Err(e) if bidi_code(&e.to_string()) == Some("no such history entry") => return Ok(None),
+        Err(error) if no_history_entry(&error) => return Ok(None),
         answer => answer?,
       };
       // The answer comes before the document does.

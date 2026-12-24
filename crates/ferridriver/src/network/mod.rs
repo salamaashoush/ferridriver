@@ -749,7 +749,7 @@ impl Request {
       let server_addr = if finished { resp.server_addr().await } else { None };
       let security_details = if finished { resp.security_details().await } else { None };
       let (body, encoding, truncated, byte_len) = if finished {
-        match resp.body().await {
+        match resp.bytes().await {
           Ok(bytes) => {
             let total_len = bytes.len();
             let treat_as_binary = is_binary_mime(mime.as_deref());

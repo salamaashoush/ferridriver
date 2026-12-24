@@ -258,7 +258,7 @@ impl BrowserContext {
       };
       for page in &pages {
         for name in &names {
-          page.remove_callback(name).await;
+          page.remove_callback(name);
         }
       }
       script.dispose().await

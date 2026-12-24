@@ -124,7 +124,7 @@ impl JugglerPage {
   /// When the page goes away.
   pub async fn expose_callback(&self, name: &str, binding: PageBinding) -> Result<()> {
     self.install_bindings().await?;
-    self.inherit_binding(name, binding).await;
+    self.inherit_binding(name, binding);
     Ok(())
   }
 
@@ -147,25 +147,25 @@ impl JugglerPage {
   /// When the page goes away.
   pub async fn expose_context_callback(&self, name: &str, binding: PageBinding) -> Result<()> {
     self.context.install_binding(BINDING, BINDING_CONTROLLER_JS).await?;
-    self.inherit_binding(name, binding).await;
+    self.inherit_binding(name, binding);
     Ok(())
   }
 
   /// Answer calls of `name`, which the documents of a popup have from its
   /// context. The page is told nothing: with a dialog open it would not
   /// answer.
-  pub async fn inherit_binding(&self, name: &str, binding: PageBinding) {
+  pub fn inherit_binding(&self, name: &str, binding: PageBinding) {
     self.bindings.insert(name, binding);
   }
 
-  pub async fn remove_callback(&self, name: &str) {
+  pub fn remove_callback(&self, name: &str) {
     self.bindings.remove(name);
   }
 
   /// # Errors
   /// When the context is gone.
   pub async fn remove_exposed_function(&self, name: &str) -> Result<()> {
-    self.remove_callback(name).await;
+    self.remove_callback(name);
     if let Some(script) = self.take_exposed_script(name) {
       self.remove_init_script(&script).await?;
     }

@@ -1743,7 +1743,7 @@ impl AnyPage {
       AnyPage::WebKit(p) => p.expose_binding_pre_doc(name, binding).await,
       #[cfg(feature = "firefox")]
       AnyPage::Juggler(p) => {
-        p.inherit_binding(name, binding).await;
+        p.inherit_binding(name, binding);
         Ok(())
       },
       #[cfg(feature = "webdriver")]
@@ -1825,7 +1825,7 @@ impl AnyPage {
       AnyPage::WebKit(p) => p.expose_callback_pre_doc(name, binding).await,
       #[cfg(feature = "firefox")]
       AnyPage::Juggler(p) => {
-        p.inherit_binding(name, binding).await;
+        p.inherit_binding(name, binding);
         Ok(())
       },
       #[cfg(feature = "webdriver")]
@@ -1835,15 +1835,15 @@ impl AnyPage {
     }
   }
 
-  pub async fn remove_callback(&self, name: &str) {
+  pub fn remove_callback(&self, name: &str) {
     match self {
-      AnyPage::Cdp(p) => p.remove_callback(name).await,
+      AnyPage::Cdp(p) => p.remove_callback(name),
       #[cfg(feature = "webkit")]
-      AnyPage::WebKit(p) => p.remove_callback(name).await,
+      AnyPage::WebKit(p) => p.remove_callback(name),
       #[cfg(feature = "firefox")]
-      AnyPage::Juggler(p) => p.remove_callback(name).await,
+      AnyPage::Juggler(p) => p.remove_callback(name),
       #[cfg(feature = "webdriver")]
-      AnyPage::Bidi(p) => p.remove_callback(name).await,
+      AnyPage::Bidi(p) => p.remove_callback(name),
       #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(_) => {},
     }

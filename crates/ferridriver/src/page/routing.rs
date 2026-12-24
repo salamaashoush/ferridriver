@@ -681,7 +681,7 @@ impl Page {
     let names: Vec<String> = arg.functions.into_iter().map(|f| f.name).collect();
     Ok(crate::disposable::Disposable::new(move || async move {
       for name in &names {
-        inner.remove_callback(name).await;
+        inner.remove_callback(name);
       }
       inner.remove_init_script(&identifier).await
     }))

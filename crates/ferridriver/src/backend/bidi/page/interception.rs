@@ -556,7 +556,7 @@ impl BidiPage {
     }
   }
 
-  pub async fn remove_callback(&self, name: &str) {
+  pub fn remove_callback(&self, name: &str) {
     self.exposed_fns.remove(name);
   }
 

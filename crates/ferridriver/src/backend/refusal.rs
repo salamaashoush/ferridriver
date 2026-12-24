@@ -46,6 +46,18 @@ pub(crate) fn engine_missing(error: &FerriError) -> bool {
   matches!(error, FerriError::Evaluation(thrown) if thrown.contains(ENGINE_MISSING))
 }
 
+/// Whether the browser does not know a permission by the name it was given.
+pub(crate) fn unknown_permission(error: &FerriError) -> bool {
+  error.to_string().contains("Unknown permission")
+}
+
+/// Whether the history has no entry in the direction a page was to go.
+#[cfg(any(feature = "webkit", feature = "webdriver"))]
+pub(crate) fn no_history_entry(error: &FerriError) -> bool {
+  let message = error.to_string();
+  bidi_code(&message) == Some("no such history entry") || message.contains("Failed to go")
+}
+
 /// The code of a `WebDriver BiDi` error, as `BidiError` writes it.
 pub(crate) fn bidi_code(message: &str) -> Option<&str> {
   let (_, rest) = message.split_once("BiDi error '")?;

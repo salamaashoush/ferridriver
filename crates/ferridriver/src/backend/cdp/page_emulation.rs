@@ -693,7 +693,7 @@ impl CdpPage {
         .map(|_| ())
     };
     match send(false).await {
-      Err(error) if !error.to_string().contains("Unknown permission") => send(true).await.map_err(|_| error),
+      Err(error) if !crate::backend::refusal::unknown_permission(&error) => send(true).await.map_err(|_| error),
       result => result,
     }
   }

@@ -57,7 +57,7 @@ pub(crate) struct ResponseState {
 
 struct ResponseMutState {
   raw_headers: Option<Vec<HeaderEntry>>,
-  body_cache: Option<Vec<u8>>,
+  body_cache: Option<bytes::Bytes>,
   remote_addr: Option<RemoteAddr>,
   security_details: Option<SecurityDetails>,
   /// HTTP protocol version reported by the backend (e.g. `http/1.1`).
@@ -240,6 +240,11 @@ impl Response {
   /// Returns an error if the body fetcher fails or the backend doesn't
   /// support body retrieval (typed `FerriError::Unsupported`).
   pub async fn body(&self) -> Result<Vec<u8>> {
+    Ok(self.bytes().await?.to_vec())
+  }
+
+  /// [`Self::body`] without a copy of it.
+  pub(crate) async fn bytes(&self) -> Result<bytes::Bytes> {
     {
       let state = self.inner.state.read().await;
       if let Some(b) = state.body_cache.clone() {
@@ -255,7 +260,7 @@ impl Response {
     // body read as soon as a `commit` goto returns is still arriving, and
     // Chromium has none to give for it yet.
     let _ = self.finished().await;
-    let bytes = f().await?;
+    let bytes = bytes::Bytes::from(f().await?);
     self.inner.state.write().await.body_cache = Some(bytes.clone());
     Ok(bytes)
   }
@@ -267,8 +272,7 @@ impl Response {
   ///
   /// Returns an error if the body fetch fails.
   pub async fn text(&self) -> Result<String> {
-    let bytes = self.body().await?;
-    Ok(String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
+    Ok(String::from_utf8_lossy(&self.bytes().await?).into_owned())
   }
 
   /// Playwright: `response.json()`: the body read as `T`, or as a
@@ -287,8 +291,8 @@ impl Response {
   ///
   /// Returns an error if the body cannot be fetched, or is not JSON of a `T`.
   pub async fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
-    let text = self.text().await?;
-    serde_json::from_str(&text).map_err(FerriError::from)
+    let bytes = self.bytes().await?;
+    serde_json::from_str(&String::from_utf8_lossy(&bytes)).map_err(FerriError::from)
   }
 
   /// Playwright: `response.serverAddr()`. Some backends learn the address

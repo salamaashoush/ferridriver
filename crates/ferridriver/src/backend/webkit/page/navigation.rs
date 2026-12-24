@@ -1,6 +1,7 @@
 //! `WebKitPage` frames and navigation.
 
 use crate::backend::navigation::within;
+use crate::backend::refusal::no_history_entry;
 
 use super::{FerriError, FrameInfo, NavLifecycle, Response, Result, Value, WebKitPage, collect_frames, conn_err};
 
@@ -213,15 +214,10 @@ impl WebKitPage {
     self.reset_realm();
     within(timeout_ms, "moving through the history".into(), async {
       let since = self.navigations.mark();
-      if let Err(e) = self.target_session().send(&step).await {
-        // No history entry in that direction: Playwright maps the
-        // protocol's "Failed to go" to a null response without waiting
-        // (`wkPage.ts::goBack`/`goForward`).
-        if e.to_string().contains("Failed to go") {
-          return Ok(None);
-        }
-        return Err(conn_err(e));
-      }
+      match self.send(&step).await {
+        Err(error) if no_history_entry(&error) => return Ok(None),
+        answer => answer?,
+      };
       let moved = self.navigations.moved(since, lifecycle).await?;
       Ok(self.navigations.response(moved).await)
     })
