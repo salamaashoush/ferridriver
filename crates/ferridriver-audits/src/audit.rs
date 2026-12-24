@@ -437,6 +437,91 @@ impl ResolvedCategories {
   }
 }
 
+/// The thresholds of `budget` on a category that was audited and gave no
+/// value: a check that could not be made is not one that passed.
+fn unmeasured(
+  budget: &AuditBudget,
+  selected: ResolvedCategories,
+  scores: &AuditScores,
+  metrics: &AuditMetrics,
+) -> Vec<BudgetViolation> {
+  let at_least = |min: u8| format!(">= {min}");
+  let within = |max: f64| format!("<= {max:.0}ms");
+  let checks = [
+    (
+      "performance",
+      selected.performance(),
+      scores.performance.is_none(),
+      budget.min_performance.map(at_least),
+    ),
+    (
+      "accessibility",
+      selected.accessibility(),
+      scores.accessibility.is_none(),
+      budget.min_accessibility.map(at_least),
+    ),
+    (
+      "best-practices",
+      selected.best_practices(),
+      scores.best_practices.is_none(),
+      budget.min_best_practices.map(at_least),
+    ),
+    (
+      "seo",
+      selected.seo(),
+      scores.seo.is_none(),
+      budget.min_seo.map(at_least),
+    ),
+    (
+      "security",
+      selected.best_practices(),
+      scores.security.is_none(),
+      budget.min_security.map(at_least),
+    ),
+    (
+      "lcp",
+      selected.performance(),
+      metrics.lcp_ms.is_none(),
+      budget.max_lcp_ms.map(within),
+    ),
+    (
+      "fcp",
+      selected.performance(),
+      metrics.fcp_ms.is_none(),
+      budget.max_fcp_ms.map(within),
+    ),
+    (
+      "tbt",
+      selected.performance(),
+      metrics.tbt_ms.is_none(),
+      budget.max_tbt_ms.map(within),
+    ),
+    (
+      "cls",
+      selected.performance(),
+      metrics.cls.is_none(),
+      budget.max_cls.map(|max| format!("<= {max:.3}")),
+    ),
+    (
+      "a11y-violations",
+      selected.accessibility(),
+      metrics.a11y_violations.is_none(),
+      budget.max_a11y_violations.map(|max| format!("<= {max}")),
+    ),
+  ];
+  checks
+    .into_iter()
+    .filter(|(_, asked, missing, _)| *asked && *missing)
+    .filter_map(|(metric, _, _, threshold)| {
+      Some(BudgetViolation {
+        metric: metric.into(),
+        actual: "not measured".into(),
+        threshold: threshold?,
+      })
+    })
+    .collect()
+}
+
 fn build_unified_report(
   url: String,
   preset: ScoringPreset,
@@ -444,7 +529,7 @@ fn build_unified_report(
   accessibility: Option<AccessibilityReport>,
   accessibility_error: Option<String>,
   page_quality: Option<PageQualityReport>,
-  budget: Option<&AuditBudget>,
+  budget: Option<(&AuditBudget, ResolvedCategories)>,
 ) -> UnifiedAuditReport {
   let mut scores = page_quality.as_ref().map_or_default(|pq| AuditScores::from(pq.scores));
   scores.performance = performance.as_ref().and_then(|p| p.score.as_ref().map(|s| s.overall));
@@ -478,7 +563,11 @@ fn build_unified_report(
     || measured.cls.is_some()
     || measured.a11y_violations.is_some();
 
-  let budget_violations = budget.map_or_default(|b| b.evaluate(&scores, &measured));
+  let budget_violations = budget.map_or_default(|(b, selected)| {
+    let mut violations = b.evaluate(&scores, &measured);
+    violations.extend(unmeasured(b, selected, &scores, &measured));
+    violations
+  });
 
   UnifiedAuditReport {
     url,
@@ -681,7 +770,7 @@ async fn run_audit_body(page: &Page, opts: AuditOptions) -> Result<UnifiedAuditR
     accessibility,
     accessibility_error,
     page_quality,
-    opts.budget.as_ref(),
+    opts.budget.as_ref().map(|budget| (budget, selected)),
   ))
 }
 
@@ -837,7 +926,7 @@ mod tests {
       Some(a11y),
       None,
       Some(quality),
-      Some(&budget),
+      Some((&budget, ResolvedCategories::from_selection(&[]))),
     );
     assert_eq!(report.scores.accessibility, Some(41));
     assert_eq!(report.metrics.as_ref().and_then(|m| m.a11y_violations), Some(1));
@@ -872,6 +961,29 @@ mod tests {
       None,
     );
     assert!(skipped.passed_budget());
+
+    let unmet = |categories: &[AuditCategorySelection]| {
+      let report = build_unified_report(
+        "https://site.example/".into(),
+        ScoringPreset::Mobile,
+        None,
+        None,
+        Some("axe-core is not installed".into()),
+        None,
+        Some((&budget, ResolvedCategories::from_selection(categories))),
+      );
+      let unmet = report.budget_violations.into_iter();
+      unmet.map(|v| (v.metric, v.actual)).collect::<Vec<_>>()
+    };
+    let not_measured = |metric: &str| (metric.to_string(), "not measured".to_string());
+    assert_eq!(
+      unmet(&[]),
+      [not_measured("accessibility"), not_measured("a11y-violations")]
+    );
+    assert!(
+      unmet(&[AuditCategorySelection::Seo]).is_empty(),
+      "a budget may name categories this audit leaves out"
+    );
     assert!(skipped.to_markdown().contains("Skipped: axe-core is not installed"));
     assert!(
       skipped
