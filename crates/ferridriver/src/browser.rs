@@ -881,24 +881,8 @@ impl Browser {
   /// the default one). `browserContext.ts` emits from
   /// `_browser._didCreateContext`; `new_context` is the equivalent choke
   /// point — `default_context()` deliberately does not emit.
-  ///
-  /// Emit on the next runtime tick rather than inline: `new_context` is
-  /// synchronous, so a caller using the Playwright idiom
-  /// `Promise.all([browser.waitForEvent('context'), browser.newContext()])`
-  /// hasn't armed its (lazily-polled) waitForEvent subscription yet when
-  /// this returns. Deferring lets that subscription land first, matching
-  /// Playwright where newContext is async and the event fires after an
-  /// await point. Listeners registered synchronously via `on`/`once`
-  /// (which subscribe eagerly) still receive it.
   fn emit_context_created(&self, ctx: BrowserContext) {
-    let event = crate::events::BrowserEvent::Context(ctx);
-    match tokio::runtime::Handle::try_current() {
-      Ok(handle) => {
-        let emitter = self.events.clone();
-        handle.spawn(async move { emitter.emit(event) });
-      },
-      Err(_) => self.events.emit(event),
-    }
+    self.events.emit(crate::events::BrowserEvent::Context(ctx));
   }
 
   /// Browser-level event emitter (`browser.on('context', ...)`). Cheap
