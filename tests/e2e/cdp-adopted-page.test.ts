@@ -3,14 +3,22 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { runOnceAcrossProjects } from './helpers/projects';
 
+// A persistent context is the browser's default context, the one a connection
+// adopts pages from; a page of a context another client created stays that
+// client's.
+async function persistent(profile: string, args: string[] = []) {
+  const owner = await chromium({ transport: 'ws' }).launchPersistentContext(profile, { headless: true, args });
+  const attach = async () => {
+    const [port] = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n');
+    return chromium().connectOverCDP(`http://127.0.0.1:${port}`);
+  };
+  return { owner, attach };
+}
+
 for (const hostname of ['127.0.0.1', 'localhost']) {
 test(`attaching an existing ${hostname === 'localhost' ? 'cross-process' : 'same-process'} frame retains its document and ownership`, async ({}, info) => {
   runOnceAcrossProjects();
-  // A persistent context is the browser's default context, the one a
-  // connection adopts pages from; a page of a context another client
-  // created stays that client's.
-  const profile = info.outputPath('profile');
-  const owner = await chromium({transport: 'ws'}).launchPersistentContext(profile, {headless: true});
+  const { owner, attach } = await persistent(info.outputPath('profile'));
   try {
     const existing = await owner.newPage();
     await existing.goto('http://127.0.0.1:47831/fx/landed');
@@ -21,8 +29,7 @@ test(`attaching an existing ${hostname === 'localhost' ? 'cross-process' : 'same
       document.body.appendChild(frame);
       return new Promise(resolve => frame.onload = resolve);
     }, hostname);
-    const [port] = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n');
-    const attached = await chromium().connectOverCDP(`http://127.0.0.1:${port}`);
+    const attached = await attach();
     try {
       const pages = await attached.contexts()[0].pages();
       const page = pages.find(page => page.url() === existing.url());
@@ -43,21 +50,15 @@ test(`attaching an existing ${hostname === 'localhost' ? 'cross-process' : 'same
 
 }
 
-test('an attached existing tab has a main frame and completes navigation', async () => {
+test('an attached existing tab has a main frame and completes navigation', async ({}, info) => {
   runOnceAcrossProjects();
-  const owner = await chromium({ transport: 'ws' }).launch({ headless: true });
+  const { owner, attach } = await persistent(info.outputPath('profile'));
   try {
-    await owner.newPage();
-    const protocol = await owner.newBrowserCDPSession();
-    const commandLine = await protocol.send('Browser.getBrowserCommandLine') as { arguments: string[] };
-    const profileArg = commandLine.arguments.find(arg => arg.startsWith('--user-data-dir='));
-    expect(profileArg).toBeTruthy();
-    const profile = profileArg!.slice('--user-data-dir='.length);
-    const [port] = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n');
-    await protocol.detach();
-    const browser = await chromium().connectOverCDP(`http://127.0.0.1:${port}`);
+    const existing = await owner.newPage();
+    await existing.goto('http://127.0.0.1:47831/fx/landed');
+    const browser = await attach();
     try {
-      const [page] = await browser.contexts()[0].pages();
+      const page = (await browser.contexts()[0].pages()).find(page => page.url() === existing.url())!;
       expect(page).toBeTruthy();
       expect(await page.locator('body').count()).toBe(1);
       const html = '<input id="name"><button onclick="document.title=document.querySelector(\'#name\').value">Save</button>';
@@ -65,6 +66,7 @@ test('an attached existing tab has a main frame and completes navigation', async
       await page.locator('#name').fill('sashoush');
       await page.getByRole('button', { name: 'Save' }).click();
       expect(await page.title()).toBe('sashoush');
+      expect(await existing.title()).toBe('sashoush');
     } finally {
       await browser.close();
     }
@@ -73,25 +75,20 @@ test('an attached existing tab has a main frame and completes navigation', async
   }
 });
 
-test('an attached existing tab gets the media emulation a new page would', async () => {
+test('an attached existing tab gets the media emulation a new page would', async ({}, info) => {
   runOnceAcrossProjects();
   // The switch makes Chromium report a host that prefers reduced motion,
   // which the owner's page shows once its own emulation is cleared.
-  const owner = await chromium({ transport: 'ws' }).launch({ headless: true, args: ['--force-prefers-reduced-motion'] });
+  const { owner, attach } = await persistent(info.outputPath('profile'), ['--force-prefers-reduced-motion']);
   try {
     const existing = await owner.newPage();
+    await existing.goto('http://127.0.0.1:47831/fx/landed');
     await existing.emulateMedia({ reducedMotion: null });
-    await existing.setContent('<p>existing</p>');
     const reduced = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
     expect(await existing.evaluate(reduced)).toBe(true);
-    const protocol = await owner.newBrowserCDPSession();
-    const commandLine = await protocol.send('Browser.getBrowserCommandLine') as { arguments: string[] };
-    const profile = commandLine.arguments.find(arg => arg.startsWith('--user-data-dir='))!.slice('--user-data-dir='.length);
-    const [port] = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n');
-    await protocol.detach();
-    const attached = await chromium().connectOverCDP(`http://127.0.0.1:${port}`);
+    const attached = await attach();
     try {
-      const [page] = await attached.contexts()[0].pages();
+      const page = (await attached.contexts()[0].pages()).find(page => page.url() === existing.url())!;
       expect(await page.evaluate(reduced)).toBe(false);
       expect(await page.evaluate(() => matchMedia('(prefers-color-scheme: light)').matches)).toBe(true);
     } finally {
