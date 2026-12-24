@@ -271,7 +271,7 @@ fn record_response(
   } else {
     Vec::new()
   };
-  let status = u16::try_from(response.status()).ok();
+  let status = Some(response.status());
   let entry = pending.entry(req_id).or_insert_with(|| PendingNetwork {
     started_ms: now_millis(),
     status: None,

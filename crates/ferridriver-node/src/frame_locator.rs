@@ -62,7 +62,7 @@ impl FrameLocator {
   pub fn first(&self) -> napi::Result<FrameLocator> {
     self
       .inner
-      .first()
+      .try_nth(0)
       .map(FrameLocator::wrap)
       .map_err(crate::error::to_napi)
   }
@@ -70,7 +70,11 @@ impl FrameLocator {
   /// Playwright: `frameLocator.last(): FrameLocator`.
   #[napi]
   pub fn last(&self) -> napi::Result<FrameLocator> {
-    self.inner.last().map(FrameLocator::wrap).map_err(crate::error::to_napi)
+    self
+      .inner
+      .try_nth(-1)
+      .map(FrameLocator::wrap)
+      .map_err(crate::error::to_napi)
   }
 
   /// Playwright: `frameLocator.nth(index): FrameLocator`.
@@ -78,7 +82,7 @@ impl FrameLocator {
   pub fn nth(&self, index: i32) -> napi::Result<FrameLocator> {
     self
       .inner
-      .nth(index)
+      .try_nth(index)
       .map(FrameLocator::wrap)
       .map_err(crate::error::to_napi)
   }

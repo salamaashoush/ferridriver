@@ -20,7 +20,7 @@ pub(in crate::backend::bidi::page) async fn execute_bidi_route_action(
 ) {
   match action {
     crate::route::RouteAction::Fulfill(resp) => {
-      let status = u16::try_from(resp.status).unwrap_or(200);
+      let status = resp.status;
       provide(session, request_id, status, resp.effective_headers(), &resp.body).await;
     },
     crate::route::RouteAction::Continue(overrides) | crate::route::RouteAction::Fallback(overrides) => {
@@ -108,7 +108,7 @@ async fn provide(session: &BidiSession, request: &str, status: u16, headers: Vec
   let answer = ProvideResponse {
     request,
     status_code: Some(status.into()),
-    reason_phrase: Some(crate::route::status_text(i32::from(status))),
+    reason_phrase: Some(crate::route::status_text(status)),
     headers: Some(&headers),
     cookies: (!cookies.is_empty()).then_some(cookies.as_slice()),
     body: Some(encoded(body)),

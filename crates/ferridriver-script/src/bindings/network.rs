@@ -321,7 +321,7 @@ impl ResponseJs {
   #[qjs(rename = "status")]
   #[must_use]
   pub fn status(&self) -> i32 {
-    i32::try_from(self.inner.status()).unwrap_or(i32::MAX)
+    i32::from(self.inner.status())
   }
 
   #[qjs(rename = "statusText")]

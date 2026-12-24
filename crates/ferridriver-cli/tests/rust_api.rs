@@ -480,6 +480,80 @@ async fn verbs(context: &BrowserContext) -> anyhow::Result<()> {
   Ok(())
 }
 
+/// Values as a program has them: paths and lists in any form, answers by type.
+async fn types(browser: &Browser) -> anyhow::Result<()> {
+  #[derive(Debug, PartialEq, serde::Deserialize)]
+  struct User {
+    name: String,
+  }
+
+  let context = browser.new_context().await?;
+  context
+    .route(format!("{ORIGIN}/**"), |route| {
+      let answer = if route.request().url.ends_with("/user") {
+        FulfillResponse::text(r#"{ "name": "Ada" }"#).with_status(201)
+      } else {
+        FulfillResponse::html("<iframe srcdoc='<p>first</p>'></iframe><iframe srcdoc='<p>second</p>'></iframe>")
+      };
+      route.fulfill(answer);
+    })
+    .await?;
+  let page = context.new_page().await?;
+  page.goto(&format!("{ORIGIN}/")).await?;
+
+  let response = page.wait_for_response("**/user").timeout(WAIT);
+  page.evaluate::<()>("() => { fetch('/user') }").await?;
+  let response = response.await?;
+  let status: u16 = response.status();
+  ensure!(status == 201, "{status}");
+  let user: User = response.json().await?;
+  ensure!(user == User { name: "Ada".into() }, "{user:?}");
+
+  let frames = page.frame_locator("iframe");
+  for (frame, expected) in [
+    (frames.first(), "first"),
+    (frames.last(), "second"),
+    (frames.nth(1), "second"),
+  ] {
+    let text = frame.locator("p").text_content().timeout(WAIT).await?;
+    ensure!(text.as_deref() == Some(expected), "{text:?}");
+  }
+  let unnamed = page.frame_locator(None).first().locator("p");
+  let error = unnamed.click().timeout(2_000).await.err();
+  ensure!(
+    error
+      .as_ref()
+      .is_some_and(|error| error.to_string().contains("nth frame is not allowed")),
+    "{error:?}"
+  );
+
+  context
+    .add_cookies([CookieData::new("kept", "yes").url(ORIGIN)])
+    .await?;
+  page
+    .evaluate::<()>("() => localStorage.setItem('theme', 'dark')")
+    .await?;
+  ensure!(context.cookies_for([ORIGIN]).await?.len() == 1);
+  ensure!(context.cookies_for(["http://elsewhere.test"]).await?.is_empty());
+  let whole = context.storage_state().await?;
+  let own = page.storage_state().await?;
+  ensure!(own.origins == whole.origins && own.cookies.len() == 1, "{own:?}");
+
+  let other = browser.new_context().storage_state(&own).await?;
+  other
+    .route(format!("{ORIGIN}/**"), |route| route.fulfill(FulfillResponse::html("")))
+    .await?;
+  let copy = other.new_page().await?;
+  copy.goto(&format!("{ORIGIN}/")).await?;
+  let kept: (Option<String>, String) = copy
+    .evaluate("() => [localStorage.getItem('theme'), document.cookie]")
+    .await?;
+  ensure!(kept == (Some("dark".into()), "kept=yes".into()), "{kept:?}");
+  other.close().await?;
+  context.close().await?;
+  Ok(())
+}
+
 /// What brings an event about and the event, from a page, its context and the
 /// browser. A dialog waited for is left to the caller, and only that one.
 async fn expectations(browser: &Browser, context: &BrowserContext) -> anyhow::Result<()> {
@@ -812,6 +886,7 @@ async fn drives(browser: BrowserType) -> anyhow::Result<()> {
   registrations(&context).await.context("registrations")?;
   expectations(&browser, &context).await.context("expectations")?;
   Box::pin(options(&browser)).await.context("options")?;
+  Box::pin(types(&browser)).await.context("types")?;
   Box::pin(builders(&context)).await.context("builders")?;
   Box::pin(verbs(&context)).await.context("verbs")?;
   browser.close().await?;

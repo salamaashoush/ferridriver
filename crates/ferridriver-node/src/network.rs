@@ -363,7 +363,7 @@ impl Response {
   /// Mirrors Playwright `response.status(): number`.
   #[napi]
   pub fn status(&self) -> i32 {
-    i32::try_from(self.inner.status()).unwrap_or(i32::MAX)
+    i32::from(self.inner.status())
   }
 
   /// Mirrors Playwright `response.statusText(): string`.

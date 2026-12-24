@@ -848,6 +848,13 @@ impl From<&std::path::Path> for StorageStateInput {
   }
 }
 
+/// The state's own JSON.
+impl From<serde_json::Value> for StorageStateInput {
+  fn from(state: serde_json::Value) -> Self {
+    Self::Inline(state)
+  }
+}
+
 impl From<StorageState> for StorageStateInput {
   fn from(state: StorageState) -> Self {
     Self::from(&state)

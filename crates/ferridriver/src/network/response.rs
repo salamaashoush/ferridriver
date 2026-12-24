@@ -34,7 +34,7 @@ impl std::fmt::Debug for Response {
 
 pub(crate) struct ResponseState {
   pub(super) url: String,
-  pub(super) status: i64,
+  pub(super) status: u16,
   pub(super) status_text: String,
   pub(super) from_service_worker: bool,
   pub(super) provisional_headers: Headers,
@@ -68,7 +68,7 @@ impl Response {
   pub fn new(init: ResponseInit) -> Self {
     let inner = Arc::new(ResponseState {
       url: without_fragment(init.url),
-      status: init.status,
+      status: u16::try_from(init.status).unwrap_or(0),
       status_text: init.status_text,
       from_service_worker: init.from_service_worker,
       provisional_headers: init.headers,
@@ -95,7 +95,7 @@ impl Response {
     &self.inner.url
   }
   #[must_use]
-  pub fn status(&self) -> i64 {
+  pub fn status(&self) -> u16 {
     self.inner.status
   }
   #[must_use]
@@ -261,12 +261,17 @@ impl Response {
     String::from_utf8(bytes).map_err(|e| FerriError::Backend(format!("response body is not UTF-8: {e}")))
   }
 
-  /// Body parsed as JSON.
+  /// Playwright: `response.json()`: the body read as `T`, or as a
+  /// `serde_json::Value` when its shape is not known.
+  ///
+  /// ```ignore
+  /// let user: User = response.json().await?;
+  /// ```
   ///
   /// # Errors
   ///
-  /// Returns an error if the body fetch fails or JSON parse fails.
-  pub async fn json(&self) -> Result<serde_json::Value> {
+  /// Returns an error if the body cannot be fetched, or is not JSON of a `T`.
+  pub async fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
     let text = self.text().await?;
     serde_json::from_str(&text).map_err(FerriError::from)
   }

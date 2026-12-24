@@ -648,6 +648,16 @@ impl HttpClient {
     crate::tracing::Tracing::for_http_client(self.tracing.clone())
   }
 
+  /// The cookies this client sends: the browser context's for a bound client,
+  /// this client's own jar otherwise.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the context's cookies cannot be read.
+  pub async fn cookies(&self) -> crate::error::Result<Vec<crate::backend::CookieData>> {
+    self.cookies_for(std::iter::empty::<String>()).await
+  }
+
   /// Playwright: `apiRequestContext.cookies(urls?)`. The cookies a
   /// request to any of `urls` would carry, or every cookie without one:
   /// the browser context's for a bound client, this client's own jar
@@ -657,7 +667,11 @@ impl HttpClient {
   ///
   /// Returns an error for a URL that does not parse, or if the context's
   /// cookies cannot be read.
-  pub async fn cookies(&self, urls: &[String]) -> crate::error::Result<Vec<crate::backend::CookieData>> {
+  pub async fn cookies_for(
+    &self,
+    urls: impl IntoIterator<Item = impl Into<String>>,
+  ) -> crate::error::Result<Vec<crate::backend::CookieData>> {
+    let urls: Vec<String> = urls.into_iter().map(Into::into).collect();
     let all = match &self.mode {
       ClientMode::ContextBound(bound) => match &bound.context {
         Some(context) => match context.cookies().await {
@@ -670,7 +684,7 @@ impl HttpClient {
       },
       ClientMode::Standalone(standalone) => standalone.jar.all(),
     };
-    cookies_for_urls(all, urls)
+    cookies_for_urls(all, &urls)
   }
 
   /// Playwright: `apiRequestContext.addCookies(cookies)`.

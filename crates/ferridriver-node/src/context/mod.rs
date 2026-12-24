@@ -179,7 +179,7 @@ impl BrowserContext {
   /// URLs, only the cookies a request to one of them would carry.
   #[napi(ts_args_type = "urls?: string | string[]")]
   pub async fn cookies(&self, urls: Option<napi::Either<String, Vec<String>>>) -> Result<Vec<CookieData>> {
-    let cookies = self.inner.cookies_for(&cookie_urls(urls)).await.into_napi()?;
+    let cookies = self.inner.cookies_for(cookie_urls(urls)).await.into_napi()?;
     Ok(cookies.iter().map(CookieData::from).collect())
   }
 
@@ -239,7 +239,7 @@ impl BrowserContext {
   #[napi(ts_args_type = "storageState: string | { cookies?: any[]; origins?: any[] }")]
   pub async fn set_storage_state(&self, storage_state: serde_json::Value) -> Result<()> {
     let state = resolve_storage_state_input(storage_state).map_err(napi::Error::from_reason)?;
-    self.inner.set_storage_state(&state).await.into_napi()
+    self.inner.set_storage_state(state).await.into_napi()
   }
 
   // ── Timeouts ──

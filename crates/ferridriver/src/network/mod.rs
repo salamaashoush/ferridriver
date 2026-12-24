@@ -719,7 +719,7 @@ impl Request {
         (None, None, false, None)
       };
       (
-        Some(resp.status()),
+        Some(i64::from(resp.status())),
         Some(resp.status_text().to_string()),
         Some(headers),
         mime,

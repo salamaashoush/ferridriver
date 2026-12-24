@@ -716,83 +716,43 @@ impl Page {
 
   // ── Storage State ──────────────────────────────────────────────────────
 
-  /// Serialize the current page's storage state (cookies + localStorage) to JSON.
-  ///
-  /// Returns Playwright-compatible format:
-  /// ```json
-  /// {
-  ///   "cookies": [{ "name": "...", "value": "...", "domain": "...", ... }],
-  ///   "origins": [{ "origin": "https://...", "localStorage": [{ "name": "...", "value": "..." }] }]
-  /// }
-  /// ```
-  ///
-  /// Can be saved to a file and loaded later with `set_storage_state` or via
-  /// test config `storage_state: "auth.json"`.
+  /// What this page's origin and its cookies have stored, as
+  /// [`crate::BrowserContext::storage_state`] gives it for every origin of the
+  /// context.
   ///
   /// # Errors
   ///
-  /// Returns an error if cookies or localStorage cannot be retrieved.
-  pub async fn storage_state(&self) -> Result<serde_json::Value> {
+  /// Returns an error if cookies cannot be retrieved.
+  pub async fn storage_state(&self) -> Result<crate::options::StorageState> {
+    const STORED: &str = "JSON.stringify({
+      origin: location.origin,
+      localStorage: Object.keys(localStorage).map(name => ({ name, value: localStorage.getItem(name) })),
+    })";
     let cookies = self.shared.inner.get_cookies().await?;
-    let cookies_json: Vec<serde_json::Value> = cookies
-      .iter()
-      .map(|c| {
-        let mut obj = serde_json::json!({
-          "name": c.name, "value": c.value, "domain": c.domain, "path": c.path,
-          "secure": c.secure, "httpOnly": c.http_only
-        });
-        if let Some(expires) = c.expires {
-          obj["expires"] = serde_json::json!(expires);
-        }
-        if let Some(same_site) = c.same_site {
-          obj["sameSite"] = serde_json::json!(same_site.as_str());
-        }
-        obj
-      })
-      .collect();
-
-    // Get the current origin for localStorage grouping.
-    let origin = self
-      .shared
-      .inner
-      .evaluate("location.origin")
-      .await
-      .ok()
-      .flatten()
-      .and_then(|v| v.as_str().map(str::to_string))
-      .unwrap_or_default();
-
-    // Dump localStorage as array of { name, value } pairs (Playwright format).
-    let storage_js = r"JSON.stringify(
-      Object.keys(localStorage).map(k => ({ name: k, value: localStorage.getItem(k) }))
-    )";
-    let storage_r = self.shared.inner.evaluate(storage_js).await.ok().flatten();
-    let local_storage: Vec<serde_json::Value> = storage_r
-      .and_then(|v| v.as_str().and_then(|s| serde_json::from_str(s).ok()))
-      .unwrap_or_default();
-
-    let mut origins = Vec::new();
-    if !local_storage.is_empty() && !origin.is_empty() {
-      origins.push(serde_json::json!({
-        "origin": origin,
-        "localStorage": local_storage,
-      }));
-    }
-
-    Ok(serde_json::json!({
-      "cookies": cookies_json,
-      "origins": origins,
-    }))
+    // A page of an opaque origin has no storage to ask for.
+    let stored = self.shared.inner.evaluate(STORED).await.ok().flatten();
+    let origin = stored
+      .as_ref()
+      .and_then(serde_json::Value::as_str)
+      .and_then(|stored| serde_json::from_str::<crate::options::OriginState>(stored).ok())
+      .filter(crate::options::OriginState::has_storage);
+    Ok(crate::options::StorageState {
+      cookies,
+      origins: origin.into_iter().collect(),
+      credentials: None,
+    })
   }
 
   /// Restore a previously saved storage state (cookies + localStorage).
   ///
-  /// Accepts Playwright-compatible format with `origins[].localStorage[]` (name/value pairs).
+  /// `state` is what a `storage_state` gave, or the path it was written to.
   ///
   /// # Errors
   ///
-  /// Returns an error if cookies or localStorage cannot be restored.
-  pub async fn set_storage_state(&self, state: &serde_json::Value) -> Result<()> {
+  /// Returns an error if the state cannot be read, or cookies or localStorage
+  /// cannot be restored.
+  pub async fn set_storage_state(&self, state: impl Into<crate::options::StorageStateInput>) -> Result<()> {
+    let state = &state.into().value()?;
     self.restore_cookies(state).await?;
     if let Some(origins) = state.get("origins").and_then(|v| v.as_array()) {
       for origin_entry in origins {

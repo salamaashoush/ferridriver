@@ -576,7 +576,7 @@ impl HttpClientJs {
   #[qjs(rename = "cookies")]
   pub async fn cookies<'js>(&self, ctx: Ctx<'js>, urls: Opt<Value<'js>>) -> rquickjs::Result<Value<'js>> {
     let urls = crate::bindings::context::cookie_urls(&ctx, urls.0)?;
-    let cookies = self.inner.cookies(&urls).await.into_js_with(&ctx)?;
+    let cookies = self.inner.cookies_for(&urls).await.into_js_with(&ctx)?;
     crate::bindings::convert::serde_to_js(&ctx, &cookies)
   }
 

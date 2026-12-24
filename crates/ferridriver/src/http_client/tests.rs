@@ -1188,7 +1188,7 @@ mod rfc6265_and_request_parity_tests {
     client.get(&format!("{base}/set")).await.unwrap();
 
     // Verify stored nameless cookie in jar.
-    let stored = client.cookies(&[]).await.unwrap();
+    let stored = client.cookies().await.unwrap();
     let nameless = stored
       .iter()
       .find(|c| c.name.is_empty())
@@ -1352,7 +1352,7 @@ mod rfc6265_and_request_parity_tests {
     let c3 = mk_cookie("chip", "unpartitioned", "embed.example.com", "/", true);
 
     client.add_cookies(vec![c1, c2, c3]).await.unwrap();
-    let stored = client.cookies(&[]).await.unwrap();
+    let stored = client.cookies().await.unwrap();
     assert_eq!(stored.len(), 3);
     assert_eq!(stored[0].partition_key.as_deref(), Some("https://a.example.com"));
     assert_eq!(stored[1].partition_key.as_deref(), Some("https://b.example.com"));
@@ -1363,7 +1363,7 @@ mod rfc6265_and_request_parity_tests {
     c1_updated.partition_key = Some("https://a.example.com".into());
     client.add_cookies(vec![c1_updated]).await.unwrap();
 
-    let after = client.cookies(&[]).await.unwrap();
+    let after = client.cookies().await.unwrap();
     assert_eq!(after.len(), 3);
     assert!(
       after

@@ -8,6 +8,11 @@ use crate::selectors;
 #[doc(hidden)]
 pub const ANY_FRAME: &str = "internal:control=any-frame";
 
+/// [`ANY_FRAME`] with one of the frames picked, which is not to be had.
+pub(super) const ANY_FRAME_NTH: &str = "internal:control=any-frame-nth";
+
+pub(super) const NO_NTH_FRAME: &str = "Selecting the nth frame is not allowed on frameLocator().";
+
 /// What an any-frame locator runs when no frame matches yet: a selector
 /// that cannot match, so actions keep waiting and counts read zero.
 const MATCHES_NOTHING: &str = ":not(*)";
@@ -15,6 +20,12 @@ const MATCHES_NOTHING: &str = ":not(*)";
 /// The selector after `frameLocator()`'s token, or `None` when the
 /// selector does not start in any frame.
 pub(super) fn any_frame_rest(selector: &str) -> Result<Option<&str>> {
+  if selector.trim_start().starts_with(ANY_FRAME_NTH) {
+    return Err(crate::error::FerriError::InvalidSelector {
+      selector: selector.to_string(),
+      reason: NO_NTH_FRAME.into(),
+    });
+  }
   let Some(rest) = selector.trim().strip_prefix(ANY_FRAME) else {
     return Ok(None);
   };

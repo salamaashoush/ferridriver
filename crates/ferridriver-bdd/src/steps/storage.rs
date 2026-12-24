@@ -159,7 +159,7 @@ async fn load_storage_state(world: &mut BrowserWorld, file_path: String) {
 
   world
     .page()?
-    .set_storage_state(&state)
+    .set_storage_state(state)
     .await
     .map_err(|e| StepError::wrap("load storage state", &e))?;
 }

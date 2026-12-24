@@ -478,7 +478,7 @@ pub async fn capture_from_requests(requests: &[crate::network::Request], options
         .find(|h| h.name.eq_ignore_ascii_case("content-type"))
         .map(|h| h.value.clone());
       let headers: Vec<(String, String)> = raw_resp_headers.into_iter().map(|h| (h.name, h.value)).collect();
-      let status = u16::try_from(resp.status()).ok();
+      let status = Some(resp.status());
       (status, headers, ct)
     } else {
       (None, Vec::new(), None)

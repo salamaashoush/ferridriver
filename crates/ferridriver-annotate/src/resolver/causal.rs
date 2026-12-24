@@ -87,10 +87,7 @@ pub async fn collect_causal_context(page: &Page, window_ms: u64) -> CausalContex
     }
 
     let failure_text = req.failure();
-    let response_status = req
-      .existing_response()
-      .await
-      .and_then(|resp| u16::try_from(resp.status()).ok());
+    let response_status = req.existing_response().await.map(|resp| resp.status());
 
     let is_failed = failure_text.is_some() || response_status.is_some_and(|s| s >= 400);
     if !is_failed {

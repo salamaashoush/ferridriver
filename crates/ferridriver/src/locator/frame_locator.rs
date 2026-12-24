@@ -7,6 +7,7 @@ use crate::error::Result;
 use crate::options::{RoleOptions, StringOrRegex, TextOptions};
 use crate::selectors;
 
+use super::frame_resolve::{ANY_FRAME_NTH, NO_NTH_FRAME};
 use super::{ANY_FRAME, Locator};
 
 // ── FrameLocator ──────────────────────────────────────────────────────────────
@@ -56,18 +57,6 @@ impl FrameLocator {
       return format!("{ANY_FRAME} >> {selector}");
     }
     format!("{} >> internal:control=enter-frame >> {selector}", self.frame_selector)
-  }
-
-  /// Playwright's `_nthSelector`: picking one of the frames needs the
-  /// frames to be named by a selector.
-  fn nth_selector(&self, nth: &str) -> Result<String> {
-    if self.frame_selector == ANY_FRAME {
-      return Err(crate::error::FerriError::InvalidArgument {
-        name: "frameLocator".into(),
-        reason: "Selecting the nth frame is not allowed on frameLocator().".into(),
-      });
-    }
-    Ok(format!("{} >> nth={nth}", self.frame_selector))
   }
 
   /// Playwright: `frameLocator.locator(selectorOrLocator: string | Locator,
@@ -187,39 +176,44 @@ impl FrameLocator {
     }
   }
 
-  /// First matching iframe (`nth=0`).
+  /// First matching iframe (`nth=0`). A `frameLocator()` that names no iframe
+  /// has none to pick from: what is located in it fails when used.
+  #[must_use]
+  pub fn first(&self) -> FrameLocator {
+    self.nth(0)
+  }
+
+  /// Last matching iframe (`nth=-1`), as [`Self::first`].
+  #[must_use]
+  pub fn last(&self) -> FrameLocator {
+    self.nth(-1)
+  }
+
+  /// Nth matching iframe, as [`Self::first`].
+  #[must_use]
+  pub fn nth(&self, index: i32) -> FrameLocator {
+    FrameLocator {
+      frame: self.frame.clone(),
+      frame_selector: if self.frame_selector == ANY_FRAME {
+        format!("{ANY_FRAME_NTH}={index}")
+      } else {
+        format!("{} >> nth={index}", self.frame_selector)
+      },
+    }
+  }
+
+  /// [`Self::nth`], failing here rather than when used, as Playwright's
+  /// throws.
   ///
   /// # Errors
   ///
   /// [`crate::error::FerriError::InvalidArgument`] on `frameLocator()`,
   /// which names no iframe to pick from.
-  pub fn first(&self) -> Result<FrameLocator> {
-    self.nth_frame("0")
-  }
-
-  /// Last matching iframe (`nth=-1`).
-  ///
-  /// # Errors
-  ///
-  /// As [`Self::first`].
-  pub fn last(&self) -> Result<FrameLocator> {
-    self.nth_frame("-1")
-  }
-
-  /// Nth matching iframe.
-  ///
-  /// # Errors
-  ///
-  /// As [`Self::first`].
-  pub fn nth(&self, index: i32) -> Result<FrameLocator> {
-    self.nth_frame(&index.to_string())
-  }
-
-  fn nth_frame(&self, nth: &str) -> Result<FrameLocator> {
-    Ok(FrameLocator {
-      frame: self.frame.clone(),
-      frame_selector: self.nth_selector(nth)?,
-    })
+  pub fn try_nth(&self, index: i32) -> Result<FrameLocator> {
+    if self.frame_selector == ANY_FRAME {
+      return Err(crate::error::FerriError::invalid_argument("frameLocator", NO_NTH_FRAME));
+    }
+    Ok(self.nth(index))
   }
 }
 

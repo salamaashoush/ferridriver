@@ -242,7 +242,8 @@ impl MockRouter {
   ///
   /// Returns an error if the file cannot be read, exceeds
   /// [`MAX_HAR_FILE_BYTES`], or contains an invalid HAR archive.
-  pub async fn from_har_file(path: &Path) -> Result<Self> {
+  pub async fn from_har_file(path: impl AsRef<Path>) -> Result<Self> {
+    let path = path.as_ref();
     Self::from_har_file_with_options(path, default_browser_har_options()).await
   }
 
@@ -253,7 +254,8 @@ impl MockRouter {
   ///
   /// Returns an error if the file cannot be read, exceeds
   /// [`MAX_HAR_FILE_BYTES`], or contains an invalid HAR archive.
-  pub async fn from_har_file_with_options(path: &Path, options: HarLoadOptions) -> Result<Self> {
+  pub async fn from_har_file_with_options(path: impl AsRef<Path>, options: HarLoadOptions) -> Result<Self> {
+    let path = path.as_ref();
     let router = Self::new();
     router.load_har_file_with_options(path, options).await?;
     Ok(router)
@@ -270,7 +272,8 @@ impl MockRouter {
   /// # Errors
   ///
   /// Returns an error if the file cannot be read or parsed.
-  pub async fn from_file(path: &Path) -> Result<Self> {
+  pub async fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+    let path = path.as_ref();
     let router = Self::new();
     router.load_file(path).await?;
     Ok(router)
@@ -285,7 +288,8 @@ impl MockRouter {
   /// # Errors
   ///
   /// Returns an error if the path cannot be accessed or any file fails to load.
-  pub async fn from_path(path: &Path) -> Result<Self> {
+  pub async fn from_path(path: impl AsRef<Path>) -> Result<Self> {
+    let path = path.as_ref();
     let router = Self::new();
     router.load_path(path).await?;
     Ok(router)
@@ -304,7 +308,8 @@ impl MockRouter {
   /// # Errors
   ///
   /// Returns an error if loading any mock file fails.
-  pub async fn from_directory(dir: &Path) -> Result<Self> {
+  pub async fn from_directory(dir: impl AsRef<Path>) -> Result<Self> {
+    let dir = dir.as_ref();
     let router = Self::new();
     router.load_directory(dir).await?;
     Ok(router)
@@ -315,7 +320,8 @@ impl MockRouter {
   /// # Errors
   ///
   /// Returns an error if loading any mock file fails.
-  pub async fn load_directory(&self, dir: &Path) -> Result<usize> {
+  pub async fn load_directory(&self, dir: impl AsRef<Path>) -> Result<usize> {
+    let dir = dir.as_ref();
     self.load_directory_with_options(dir, DirLoadOptions::default()).await
   }
 
@@ -326,7 +332,8 @@ impl MockRouter {
   /// # Errors
   ///
   /// Returns an error if loading any mock file fails.
-  pub async fn load_directory_with_options(&self, dir: &Path, options: DirLoadOptions) -> Result<usize> {
+  pub async fn load_directory_with_options(&self, dir: impl AsRef<Path>, options: DirLoadOptions) -> Result<usize> {
+    let dir = dir.as_ref();
     Box::pin(self.registry.load_from_directory_with(dir, options))
       .await
       .map_err(|e| FerriError::backend(format!("ferrimock load_from_directory {}: {e}", dir.display())))
@@ -338,7 +345,8 @@ impl MockRouter {
   /// # Errors
   ///
   /// Returns an error if the file cannot be read or parsed.
-  pub async fn load_file(&self, path: &Path) -> Result<usize> {
+  pub async fn load_file(&self, path: impl AsRef<Path>) -> Result<usize> {
+    let path = path.as_ref();
     self
       .load_file_with_har_options(path, default_browser_har_options())
       .await
@@ -350,7 +358,8 @@ impl MockRouter {
   /// # Errors
   ///
   /// Returns an error if the file cannot be read or parsed.
-  pub async fn load_file_with_har_options(&self, path: &Path, har_options: HarLoadOptions) -> Result<usize> {
+  pub async fn load_file_with_har_options(&self, path: impl AsRef<Path>, har_options: HarLoadOptions) -> Result<usize> {
+    let path = path.as_ref();
     if is_har_archive_path(path) {
       return self.load_har_file_with_options(path, har_options).await;
     }
@@ -364,7 +373,8 @@ impl MockRouter {
   /// # Errors
   ///
   /// Returns an error if the path cannot be accessed or fails to load.
-  pub async fn load_path(&self, path: &Path) -> Result<usize> {
+  pub async fn load_path(&self, path: impl AsRef<Path>) -> Result<usize> {
+    let path = path.as_ref();
     self
       .load_path_with_har_options(path, default_browser_har_options())
       .await
@@ -376,7 +386,8 @@ impl MockRouter {
   /// # Errors
   ///
   /// Returns an error if the path cannot be accessed or fails to load.
-  pub async fn load_path_with_har_options(&self, path: &Path, har_options: HarLoadOptions) -> Result<usize> {
+  pub async fn load_path_with_har_options(&self, path: impl AsRef<Path>, har_options: HarLoadOptions) -> Result<usize> {
+    let path = path.as_ref();
     self
       .load_path_with_options(path, har_options, DirLoadOptions::default())
       .await
@@ -390,10 +401,11 @@ impl MockRouter {
   /// Returns an error if the path cannot be accessed or fails to load.
   pub async fn load_path_with_options(
     &self,
-    path: &Path,
+    path: impl AsRef<Path>,
     har_options: HarLoadOptions,
     dir_options: DirLoadOptions,
   ) -> Result<usize> {
+    let path = path.as_ref();
     let meta = tokio::fs::metadata(path)
       .await
       .map_err(|e| FerriError::io(format!("stat mock path {}", path.display()), e))?;
@@ -455,7 +467,8 @@ impl MockRouter {
   ///
   /// Returns an error if the file cannot be read, exceeds
   /// [`MAX_HAR_FILE_BYTES`], or contains an invalid HAR archive.
-  pub async fn load_har_file(&self, path: &Path) -> Result<usize> {
+  pub async fn load_har_file(&self, path: impl AsRef<Path>) -> Result<usize> {
+    let path = path.as_ref();
     self
       .load_har_file_with_options(path, default_browser_har_options())
       .await
@@ -468,7 +481,8 @@ impl MockRouter {
   ///
   /// Returns an error if the file cannot be read, exceeds
   /// [`MAX_HAR_FILE_BYTES`], or contains an invalid HAR archive.
-  pub async fn load_har_file_with_options(&self, path: &Path, options: HarLoadOptions) -> Result<usize> {
+  pub async fn load_har_file_with_options(&self, path: impl AsRef<Path>, options: HarLoadOptions) -> Result<usize> {
+    let path = path.as_ref();
     let meta = tokio::fs::metadata(path)
       .await
       .map_err(|e| FerriError::io(format!("stat HAR {}", path.display()), e))?;
@@ -791,7 +805,11 @@ impl MockRouter {
         reason.clone().unwrap_or_else(|| "failed".to_owned()),
       )),
       MockNotFound::Status { status, body } => {
-        let mut resp = FulfillResponse::status(*status);
+        let Ok(status) = u16::try_from(*status) else {
+          tracing::warn!(status, "notFound names no HTTP status; failing the request");
+          return Some(RouteAction::Abort("failed".to_owned()));
+        };
+        let mut resp = FulfillResponse::status(status);
         if let Some(text) = body {
           resp.body = text.as_bytes().to_vec();
           resp.content_type = Some("text/plain; charset=utf-8".to_owned());
@@ -1163,7 +1181,7 @@ fn build_header_map(headers: &rustc_hash::FxHashMap<String, String>) -> HeaderMa
 }
 
 fn http_response_to_fulfill(resp: Response<Bytes>) -> FulfillResponse {
-  let status = i32::from(resp.status().as_u16());
+  let status = resp.status().as_u16();
   let mut headers = Vec::with_capacity(resp.headers().len());
   let mut content_type = None;
   for (k, v) in resp.headers() {

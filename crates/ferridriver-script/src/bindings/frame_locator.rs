@@ -71,7 +71,7 @@ crate::bindings::macros::qjs_impl! {
     /// Throws a `FerriError` on `frameLocator()`, which names no iframe to pick from.
     #[qjs(rename = "first")]
     pub fn first(&self, ctx: Ctx<'_>) -> rquickjs::Result<FrameLocatorJs> {
-      self.inner.first().map(FrameLocatorJs::new).into_js_with(&ctx)
+      self.inner.try_nth(0).map(FrameLocatorJs::new).into_js_with(&ctx)
     }
 
     /// Playwright's `frameLocator.last()`.
@@ -81,7 +81,7 @@ crate::bindings::macros::qjs_impl! {
     /// Throws a `FerriError` on `frameLocator()`, which names no iframe to pick from.
     #[qjs(rename = "last")]
     pub fn last(&self, ctx: Ctx<'_>) -> rquickjs::Result<FrameLocatorJs> {
-      self.inner.last().map(FrameLocatorJs::new).into_js_with(&ctx)
+      self.inner.try_nth(-1).map(FrameLocatorJs::new).into_js_with(&ctx)
     }
 
     /// Playwright's `frameLocator.nth(index)`.
@@ -91,7 +91,7 @@ crate::bindings::macros::qjs_impl! {
     /// Throws a `FerriError` on `frameLocator()`, which names no iframe to pick from.
     #[qjs(rename = "nth")]
     pub fn nth(&self, ctx: Ctx<'_>, index: i32) -> rquickjs::Result<FrameLocatorJs> {
-      self.inner.nth(index).map(FrameLocatorJs::new).into_js_with(&ctx)
+      self.inner.try_nth(index).map(FrameLocatorJs::new).into_js_with(&ctx)
     }
   }
 }

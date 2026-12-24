@@ -79,7 +79,7 @@ async fn mock_fixture_route(
   world: &BrowserWorld,
   pattern: &str,
   fixture_path: &str,
-  status: i32,
+  status: u16,
 ) -> Result<(), StepError> {
   let path = world.resolve_fixture_path(fixture_path);
   let body = std::fs::read(&path).map_err(|e| StepError::from(format!("read fixture {}: {e}", path.display())))?;
@@ -113,7 +113,7 @@ fn intercepted_requests(world: &mut BrowserWorld) -> InterceptedRequests {
 
 #[given("I mock requests to {string} with status {int} and body {string}")]
 async fn mock_with_status_and_body(world: &mut BrowserWorld, pattern: String, status: i64, body: String) {
-  let status = i32::try_from(status).map_err(|_| StepError::from(format!("invalid status code: {status}")))?;
+  let status = u16::try_from(status).map_err(|_| StepError::from(format!("invalid status code: {status}")))?;
   let body_bytes = body.into_bytes();
   let matcher =
     UrlMatcher::glob(&pattern).map_err(|e| StepError::wrap(format!("invalid url pattern \"{pattern}\""), &e))?;
@@ -156,7 +156,7 @@ async fn mock_with_fixture(world: &mut BrowserWorld, pattern: String, fixture_pa
 
 #[given("I mock requests to {string} with fixture {string} and status {int}")]
 async fn mock_with_fixture_and_status(world: &mut BrowserWorld, pattern: String, fixture_path: String, status: i64) {
-  let status = i32::try_from(status).map_err(|_| StepError::from(format!("invalid status code: {status}")))?;
+  let status = u16::try_from(status).map_err(|_| StepError::from(format!("invalid status code: {status}")))?;
   mock_fixture_route(world, &pattern, &fixture_path, status).await?;
 }
 
@@ -237,7 +237,7 @@ async fn assert_request_count(world: &mut BrowserWorld, expected: i64, pattern: 
 /// Last fetch response stored in world state for assertion chaining.
 #[derive(Clone)]
 struct LastFetchResponse {
-  status: i32,
+  status: u16,
   body: String,
   headers: rustc_hash::FxHashMap<String, String>,
 }
@@ -282,7 +282,7 @@ async fn fetch_url(world: &mut BrowserWorld, url: String) {
     status: parsed
       .get("status")
       .and_then(serde_json::Value::as_i64)
-      .and_then(|s| i32::try_from(s).ok())
+      .and_then(|s| u16::try_from(s).ok())
       .unwrap_or(0),
     body: parsed.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string(),
     headers,
@@ -292,7 +292,7 @@ async fn fetch_url(world: &mut BrowserWorld, url: String) {
 #[then("the response status should be {int}")]
 async fn response_status_should_be(world: &mut BrowserWorld, expected: i64) {
   let resp = last_response(world)?;
-  let expected = i32::try_from(expected).map_err(|_| StepError::from(format!("{expected} is not an HTTP status")))?;
+  let expected = u16::try_from(expected).map_err(|_| StepError::from(format!("{expected} is not an HTTP status")))?;
   if resp.status != expected {
     return Err(StepError::mismatch(
       format!("expected response status {expected}, got {}", resp.status),

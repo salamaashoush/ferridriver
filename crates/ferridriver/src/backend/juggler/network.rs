@@ -487,7 +487,7 @@ async fn fulfill(
       values.into_iter().map(move |value| (name.clone(), value))
     })
     .collect();
-  let status = u32::try_from(response.status).unwrap_or(200);
+  let status = u32::from(response.status);
   let fulfill = FulfillInterceptedRequest {
     request_id: id,
     status,

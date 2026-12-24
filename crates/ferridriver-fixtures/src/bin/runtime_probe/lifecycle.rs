@@ -85,9 +85,9 @@ impl Lifecycle {
         self.page()?.goto(&url).await?;
         Ok(Value::Null)
       },
-      Action::StorageState => Ok(self.page()?.storage_state().await?),
+      Action::StorageState => Ok(serde_json::to_value(self.page()?.storage_state().await?)?),
       Action::SetStorageState { state } => {
-        self.page()?.set_storage_state(&state).await?;
+        self.page()?.set_storage_state(state).await?;
         Ok(Value::Null)
       },
       Action::ExposeFunction { name, callback } => {

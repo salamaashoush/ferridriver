@@ -822,7 +822,8 @@ impl Page {
 
   #[napi]
   pub async fn storage_state(&self) -> Result<serde_json::Value> {
-    self.inner.storage_state().await.map_err(crate::error::to_napi)
+    let state = self.inner.storage_state().await.map_err(crate::error::to_napi)?;
+    serde_json::to_value(state).map_err(|error| napi::Error::from_reason(error.to_string()))
   }
 
   /// Register a JS snippet to run on every new document (main frame and

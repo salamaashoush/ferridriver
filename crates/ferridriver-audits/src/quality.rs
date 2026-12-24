@@ -210,7 +210,7 @@ async fn main_document_from_requests(
     };
     return Some(crate::MainDocument {
       url: response.url().to_string(),
-      status_code: response.status(),
+      status_code: response.status().into(),
       response_headers: response.headers_array().await,
     });
   }
@@ -226,7 +226,7 @@ async fn main_document_from_requests(
     };
     return Some(crate::MainDocument {
       url: response.url().to_string(),
-      status_code: response.status(),
+      status_code: response.status().into(),
       response_headers: response.headers_array().await,
     });
   }

@@ -228,14 +228,13 @@ Replay recorded network fixtures from a `.har` or `.zip` archive with `routeFrom
 <Tab label="Rust">
 
 ```rust title="tests/har.rs"
-use std::path::Path;
 use ferridriver::options::{RecordHarContent, RecordHarOptions};
 use ferridriver_test::prelude::*;
 
 // Replay responses from an existing HAR archive
 #[ferritest]
 async fn replays_har(page: &Page) -> ferridriver_test::Result<()> {
-    page.route_from_har(Path::new("fixtures/api.har"))
+    page.route_from_har("fixtures/api.har")
         .url("**/api/**")
         .await?;
 

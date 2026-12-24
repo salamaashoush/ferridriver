@@ -153,7 +153,7 @@ async fn intercept_fulfill(target: &Session, request_id: &str, response: &crate:
     content: &BASE64.encode(&response.body),
     base64_encoded: true,
     mime_type: &fulfilled_mime_type(response),
-    status: u32::try_from(response.status).unwrap_or(200),
+    status: response.status.into(),
     status_text: crate::route::status_text(response.status),
     headers: object(response.effective_headers()),
   };

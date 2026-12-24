@@ -308,7 +308,7 @@ crate::bindings::macros::qjs_impl! {
     };
     self
       .inner
-      .set_storage_state(&state)
+      .set_storage_state(state)
       .await
       .map_err(|e| crate::bindings::convert::ferri_throw(&ctx, &e))?;
     Ok(())

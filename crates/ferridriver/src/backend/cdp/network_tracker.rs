@@ -133,10 +133,9 @@ impl Exchange {
     for hop in &mut self.hops {
       let sent = if let Some(response) = &hop.response {
         let challenged = |trip| {
-          self
-            .received
-            .get(trip)
-            .is_some_and(|(status, _): &(i64, _)| matches!(status, 401 | 407) && *status != response.status())
+          self.received.get(trip).is_some_and(|(status, _): &(i64, _)| {
+            matches!(status, 401 | 407) && *status != i64::from(response.status())
+          })
         };
         while challenged(trip) {
           trip += 1;

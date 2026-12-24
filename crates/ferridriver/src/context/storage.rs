@@ -33,8 +33,9 @@ impl BrowserContext {
   ///
   /// Returns an error for a URL that does not parse, or if the context
   /// does not exist or its cookies cannot be read.
-  pub async fn cookies_for(&self, urls: &[String]) -> Result<Vec<CookieData>> {
-    crate::http_client::cookies_for_urls(self.cookies().await?, urls)
+  pub async fn cookies_for(&self, urls: impl IntoIterator<Item = impl Into<String>>) -> Result<Vec<CookieData>> {
+    let urls: Vec<String> = urls.into_iter().map(Into::into).collect();
+    crate::http_client::cookies_for_urls(self.cookies().await?, &urls)
   }
 
   /// Get all cookies in this context.
@@ -207,16 +208,16 @@ impl BrowserContext {
   /// `browserContext.setStorageState(state)` —
   /// `/tmp/playwright/packages/playwright-core/src/client/browserContext.ts`.
   ///
-  /// `state` accepts a JSON value in Playwright's storage-state shape
-  /// (`{ cookies, origins }`). The cookies are cleared and re-seeded; each
-  /// origin's localStorage is cleared on any live page for that origin before
-  /// the new items are applied via [`Page::set_storage_state`].
+  /// `state` is what [`Self::storage_state`] gave, or the path it was written
+  /// to. The cookies are cleared and re-seeded; each origin's localStorage is
+  /// cleared on any live page for that origin before the new items are applied.
   ///
   /// # Errors
   ///
-  /// Returns an error if the context has no page to act through, or if
-  /// clearing / applying cookies or localStorage fails.
-  pub async fn set_storage_state(&self, state: &serde_json::Value) -> Result<()> {
+  /// Returns an error if the state cannot be read, the context has no page to
+  /// act through, or clearing / applying cookies or localStorage fails.
+  pub async fn set_storage_state(&self, state: impl Into<crate::options::StorageStateInput>) -> Result<()> {
+    let state = &state.into().value()?;
     let was_open = self.is_open().await;
     if was_open {
       // Clear current cookies for the whole context.

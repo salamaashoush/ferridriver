@@ -137,9 +137,9 @@ impl Page {
   #[track_caller]
   pub fn route_from_har(
     &self,
-    path: &std::path::Path,
+    path: impl AsRef<std::path::Path>,
   ) -> crate::action::Action<'_, crate::har::RouteFromHarOptions, crate::disposable::Disposable> {
-    let path = path.to_path_buf();
+    let path = path.as_ref().to_path_buf();
     crate::action::Action::new(move |options: crate::har::RouteFromHarOptions| {
       Box::pin(async move {
         if options.update {

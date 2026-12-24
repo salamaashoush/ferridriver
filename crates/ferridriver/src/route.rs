@@ -151,7 +151,7 @@ impl ContinueOverrides {
 #[derive(Debug, Clone)]
 pub struct FulfillResponse {
   /// HTTP status code (default: 200).
-  pub status: i32,
+  pub status: u16,
   /// Response headers.
   pub headers: Vec<(String, String)>,
   /// Response body.
@@ -211,7 +211,7 @@ impl FulfillResponse {
 
   /// Build an empty response with the given HTTP status code.
   #[must_use]
-  pub fn status(status: i32) -> Self {
+  pub fn status(status: u16) -> Self {
     Self {
       status,
       ..Self::default()
@@ -220,7 +220,7 @@ impl FulfillResponse {
 
   /// Override the HTTP status code on this response.
   #[must_use]
-  pub fn with_status(mut self, status: i32) -> Self {
+  pub fn with_status(mut self, status: u16) -> Self {
     self.status = status;
     self
   }
@@ -265,7 +265,7 @@ impl FulfillResponse {
         .any(|dropped| name.eq_ignore_ascii_case(dropped))
     });
     Ok(Self::from_parts(
-      i32::from(response.status()),
+      response.status(),
       headers.collect(),
       response.body_shared()?.to_vec(),
     ))
@@ -274,7 +274,7 @@ impl FulfillResponse {
   /// Construct a response from explicit status, headers, and body bytes.
   /// Useful for HTTP mock adapters (such as `ferrimock`).
   #[must_use]
-  pub fn from_parts(status: i32, headers: Vec<(String, String)>, body: Vec<u8>) -> Self {
+  pub fn from_parts(status: u16, headers: Vec<(String, String)>, body: Vec<u8>) -> Self {
     let content_type = headers
       .iter()
       .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
@@ -356,6 +356,11 @@ impl FulfillOptions {
         content_type = Some(crate::locator::guess_mime_type(&path.to_string_lossy()).to_owned());
       }
     }
+    let status = match status.filter(|status| *status != 0) {
+      Some(status) => u16::try_from(status)
+        .map_err(|_| FerriError::invalid_argument("status", format!("{status} is not an HTTP status")))?,
+      None => 200,
+    };
     let body = body.unwrap_or_default();
     let mut headers: Vec<_> = headers
       .unwrap_or_default()
@@ -370,7 +375,7 @@ impl FulfillOptions {
       headers.push(("content-length".into(), body.len().to_string()));
     }
     Ok(FulfillResponse {
-      status: status.filter(|value| *value != 0).unwrap_or(200),
+      status,
       headers,
       body,
       content_type,
@@ -1216,7 +1221,7 @@ pub fn sniff_content_type(body: &[u8]) -> &'static str {
 
 /// HTTP status text for common status codes.
 #[must_use]
-pub fn status_text(code: i32) -> &'static str {
+pub fn status_text(code: u16) -> &'static str {
   match code {
     201 => "Created",
     204 => "No Content",

@@ -397,7 +397,7 @@ async fn build_response(
   .unwrap_or_else(|| "HTTP/1.1".to_string());
   (
     HarResponseOut {
-      status: resp.status(),
+      status: resp.status().into(),
       status_text: resp.status_text().to_string(),
       http_version,
       cookies,

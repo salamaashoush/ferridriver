@@ -133,7 +133,7 @@ impl HarEntry {
       method: self.request.method.to_ascii_uppercase(),
       url: self.request.url,
       response: FulfillResponse {
-        status: self.response.status,
+        status: u16::try_from(self.response.status).unwrap_or(0),
         headers,
         body,
         content_type: self.response.content.mime_type,
