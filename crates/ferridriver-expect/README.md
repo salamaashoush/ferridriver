@@ -43,6 +43,13 @@ Every matcher supports:
 | `.with_message(s)`  | Attach a custom message to the failure. |
 | `.soft()`           | Record the failure but do not throw — `TestInfo` aggregates and fails the test at the end. |
 
+A matcher runs when awaited, so its own options chain after it:
+
+```rust
+expect(&title).to_have_text("welcome").ignore_case(true).timeout(5_000).await?;
+expect(&toggle).to_be_checked().checked(false).await?;
+```
+
 ## Matcher list
 
 **Page (4):** `to_have_title`, `to_contain_title`, `to_have_url`, `to_contain_url`.
@@ -51,8 +58,9 @@ Every matcher supports:
 `to_be_enabled`, `to_be_disabled`, `to_be_checked`, `to_be_editable`,
 `to_be_attached`, `to_be_empty`, `to_be_focused`, `to_be_in_viewport`.
 
-**Locator text / value (6):** `to_have_text`, `to_contain_text`,
-`to_have_value`, `to_have_values`, `to_have_texts`, `to_contain_texts`.
+**Locator text / value (4):** `to_have_text`, `to_contain_text`,
+`to_have_value`, `to_have_values`. The text and class matchers also take a
+list, with an entry per element.
 
 **Locator attributes (9):** `to_have_attribute`, `to_have_class`,
 `to_contain_class`, `to_have_css`, `to_have_id`, `to_have_role`,

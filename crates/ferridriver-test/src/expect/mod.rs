@@ -25,12 +25,12 @@ pub mod page;
 pub mod value;
 
 pub use ferridriver_expect::{
-  ASYM_TAG_KEY, AssertionFailure, Asymmetric, BUILTIN_MATCHER_NAMES, CallerLocation, DEFAULT_EXPECT_TIMEOUT, Expect,
-  ExpectConfigure, ExpectContext, ExpectFn, ExpectMeta, ExpectPoll, ExpectValue, HaveCssOptions, InViewportOptions,
-  MatchError, MatcherContext, MatcherResult, MatcherSet, POLL_INTERVALS, StringOrRegex, ThrowMatcher, ThrownError,
-  ToPassOptions, TypeTag, ValueMatcher, deep_equal, expect, expect_configured, expect_fn, expect_poll, expect_value,
-  finalize, is_builtin_matcher, json_diff, match_object, matcher, pretty_json, run_value_matcher, to_pass,
-  to_pass_with_options, unified_diff,
+  ASYM_TAG_KEY, AssertionFailure, Asymmetric, BUILTIN_MATCHER_NAMES, CallerLocation, ClassOrList, CssPseudo,
+  DEFAULT_EXPECT_TIMEOUT, Expect, ExpectConfigure, ExpectContext, ExpectFn, ExpectMeta, ExpectPoll, ExpectValue,
+  HaveCssOptions, InViewportOptions, MatchError, Matcher, MatcherContext, MatcherResult, MatcherSet, POLL_INTERVALS,
+  StringOrRegex, TextList, TextOrList, ThrowMatcher, ThrownError, ToPassOptions, TypeTag, ValueMatcher, deep_equal,
+  expect, expect_configured, expect_fn, expect_poll, expect_value, finalize, is_builtin_matcher, json_diff,
+  match_object, matcher, pretty_json, run_value_matcher, to_pass, to_pass_with_options, unified_diff,
 };
 pub use locator::LocatorSnapshotMatchers;
 pub use page::PageSnapshotMatchers;
@@ -91,7 +91,108 @@ pub struct ScreenshotMatcherOptions {
   pub timeout: Option<std::time::Duration>,
 }
 
+/// Options of `to_have_screenshot`, chained before the `.await`:
+///
+/// ```ignore
+/// expect(page).to_have_screenshot("home.png").full_page(true).max_diff_pixels(20).await?;
+/// ```
+pub trait ScreenshotSetters: Sized {
+  /// Change the option bag.
+  #[must_use]
+  fn change(self, change: impl FnOnce(&mut ScreenshotMatcherOptions)) -> Self;
+
+  /// Acceptable colour difference of one pixel, from 0 (strict) to 1.
+  #[must_use]
+  fn threshold(self, value: f64) -> Self {
+    self.change(|options| options.threshold = Some(value))
+  }
+
+  /// How many pixels may differ.
+  #[must_use]
+  fn max_diff_pixels(self, value: u64) -> Self {
+    self.change(|options| options.max_diff_pixels = Some(value))
+  }
+
+  /// Which share of the pixels may differ, from 0 to 1.
+  #[must_use]
+  fn max_diff_pixel_ratio(self, value: f64) -> Self {
+    self.change(|options| options.max_diff_pixel_ratio = Some(value))
+  }
+
+  /// `"disabled"` (the default) or `"allow"`.
+  #[must_use]
+  fn animations(self, value: impl Into<String>) -> Self {
+    self.change(|options| options.animations = Some(value.into()))
+  }
+
+  /// `"hide"` (the default) or `"initial"`.
+  #[must_use]
+  fn caret(self, value: impl Into<String>) -> Self {
+    self.change(|options| options.caret = Some(value.into()))
+  }
+
+  /// `"css"` (the default) or `"device"`.
+  #[must_use]
+  fn scale(self, value: impl Into<String>) -> Self {
+    self.change(|options| options.scale = Some(value.into()))
+  }
+
+  /// Paint over the elements these selectors match.
+  #[must_use]
+  fn mask(self, selectors: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    self.change(|options| options.mask = selectors.into_iter().map(Into::into).collect())
+  }
+
+  /// The colour masks are painted in.
+  #[must_use]
+  fn mask_color(self, value: impl Into<String>) -> Self {
+    self.change(|options| options.mask_color = Some(value.into()))
+  }
+
+  /// Stylesheets applied while the screenshot is taken.
+  #[must_use]
+  fn style_path(self, paths: impl IntoIterator<Item = impl Into<std::path::PathBuf>>) -> Self {
+    self.change(|options| options.style_path = paths.into_iter().map(Into::into).collect())
+  }
+
+  /// Capture this rectangle only.
+  #[must_use]
+  fn clip(self, value: ScreenshotClip) -> Self {
+    self.change(|options| options.clip = Some(value))
+  }
+
+  /// Capture the whole scrollable page. A page's option, not a locator's.
+  #[must_use]
+  fn full_page(self, value: bool) -> Self {
+    self.change(|options| options.full_page = Some(value))
+  }
+
+  /// Keep the capture transparent where the page paints no background.
+  #[must_use]
+  fn omit_background(self, value: bool) -> Self {
+    self.change(|options| options.omit_background = Some(value))
+  }
+
+  /// The image format, when the snapshot's name has no extension.
+  #[must_use]
+  fn format(self, value: impl Into<ferridriver::options::ScreenshotFormat>) -> Self {
+    self.change(|options| options.r#type = Some(value.into()))
+  }
+}
+
+impl ScreenshotSetters for Matcher<'_, ScreenshotMatcherOptions, crate::model::TestFailure> {
+  fn change(self, change: impl FnOnce(&mut ScreenshotMatcherOptions)) -> Self {
+    self.with(change)
+  }
+}
+
 impl ScreenshotMatcherOptions {
+  /// The same with the matcher call's own timeout, when it set one.
+  fn within(mut self, timeout: Option<std::time::Duration>) -> Self {
+    self.timeout = timeout.or(self.timeout);
+    self
+  }
+
   /// Fill in what the CALL did not set from the `expect.toHaveScreenshot`
   /// block — Playwright's `{ ...configOptions, ...callOptions }`
   /// (`matchers/toMatchSnapshot.ts:121-127`).
@@ -305,5 +406,31 @@ mod expect_step_tests {
     assert_eq!(spec.category, crate::model::StepCategory::Expect);
     assert_eq!(spec.options.subtitle.as_deref(), Some("getByRole('heading')"));
     assert_eq!(spec.options.params, Some(json!({ "locator": "getByRole('heading')" })));
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[tokio::test]
+  async fn screenshot_options_chain_and_the_calls_timeout_wins() {
+    let judge = Matcher::<'_, ScreenshotMatcherOptions, crate::model::TestFailure>::new(|options, timeout| {
+      let options = options.within(timeout);
+      Box::pin(async move {
+        assert_eq!(options.full_page, Some(true));
+        assert_eq!(options.max_diff_pixels, Some(20));
+        assert_eq!(options.mask, [".clock"]);
+        assert_eq!(options.timeout, Some(std::time::Duration::from_secs(2)));
+        Ok(())
+      })
+    });
+    judge
+      .full_page(true)
+      .max_diff_pixels(20)
+      .mask([".clock"])
+      .timeout(2_000)
+      .await
+      .unwrap();
   }
 }

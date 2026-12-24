@@ -10,8 +10,8 @@ use ferridriver::error::FerriError;
 use ferridriver::expect::{ExpectOutcome, ExpectParams, ExpectedText};
 use serde_json::Value;
 
-use crate::AssertionFailure;
 use crate::value::StringOrRegex;
+use crate::{AssertionFailure, Expect, Matcher};
 
 /// What the assertion runs against.
 #[derive(Clone, Copy)]
@@ -86,6 +86,100 @@ pub(crate) enum Shown {
   Json(Value),
 }
 
+/// What one matcher call asks the engine, once its options are known.
+pub(crate) struct Asked {
+  pub method: &'static str,
+  pub params: ExpectParams,
+  pub printed: Printed,
+}
+
+impl Asked {
+  pub(crate) fn state(method: &'static str, expression: &str, expected: &str, arg: &'static str) -> Self {
+    Self {
+      method,
+      params: ExpectParams::new(expression, false),
+      printed: Printed::Truthy {
+        expected: expected.to_owned(),
+        arg,
+      },
+    }
+  }
+
+  pub(crate) fn text(method: &'static str, expression: &str, expected: StringOrRegex, how: Comparison) -> Self {
+    let mut params = ExpectParams::new(expression, false);
+    params.expected_text = Some(vec![how.expected_text(&expected)]);
+    Self {
+      method,
+      params,
+      printed: Printed::Text {
+        expected,
+        substring: how.substring,
+      },
+    }
+  }
+
+  pub(crate) fn texts(method: &'static str, expression: &str, expected: Vec<StringOrRegex>, how: Comparison) -> Self {
+    let mut params = ExpectParams::new(expression, false);
+    params.expected_text = Some(expected.iter().map(|text| how.expected_text(text)).collect());
+    Self {
+      method,
+      params,
+      printed: Printed::Equal(Shown::Texts(expected)),
+    }
+  }
+
+  /// The argument of the expression, such as an attribute's name.
+  pub(crate) fn arg(mut self, arg: String) -> Self {
+    self.params.expression_arg = Some(arg.into());
+    self
+  }
+}
+
+/// How the engine compares a text.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Comparison {
+  pub substring: bool,
+  pub normalize: bool,
+  pub ignore_case: bool,
+}
+
+impl<T> Expect<T> {
+  /// The assertion `ask` builds from its options, run on `receiver` with
+  /// this builder's settings.
+  pub(crate) fn web_matcher<'a, O: Default + Send + 'a>(
+    &'a self,
+    receiver: Receiver<'a>,
+    ask: impl FnOnce(O) -> Result<Asked, String> + Send + 'a,
+  ) -> Matcher<'a, O> {
+    let (default_timeout, is_not, is_soft, location) = (self.timeout, self.is_not, self.is_soft, self.location);
+    let message = self.message.as_deref();
+    Matcher::new(move |options, timeout| match ask(options) {
+      Ok(Asked {
+        method,
+        mut params,
+        printed,
+      }) => {
+        params.is_not = is_not;
+        WebAssert {
+          method,
+          receiver,
+          params,
+          printed,
+          timeout: timeout.unwrap_or(default_timeout),
+          is_soft,
+          message,
+          location,
+        }
+        .run()
+      },
+      Err(refusal) => Box::pin(async move {
+        let failure = AssertionFailure::new(prefix_message(message, refusal), None);
+        crate::soft::absorb(failure.with_location(location).with_soft(is_soft))
+      }),
+    })
+  }
+}
+
 pub(crate) struct WebAssert<'a> {
   pub method: &'static str,
   pub receiver: Receiver<'a>,
@@ -115,27 +209,24 @@ struct Verdict {
   timed_out: bool,
 }
 
-/// `serializeExpectedTextValues` for one value.
-pub(crate) fn expected_text(
-  value: &StringOrRegex,
-  substring: bool,
-  normalize: bool,
-  ignore_case: Option<bool>,
-) -> ExpectedText {
-  let mut text = ExpectedText {
-    match_substring: substring.then_some(true),
-    normalize_white_space: normalize.then_some(true),
-    ignore_case,
-    ..ExpectedText::default()
-  };
-  match value {
-    StringOrRegex::String(s) => text.string = Some(s.clone()),
-    StringOrRegex::Regex { source, flags } => {
-      text.regex_source = Some(source.clone());
-      text.regex_flags = Some(flags.clone());
-    },
+impl Comparison {
+  /// `serializeExpectedTextValues` for one value.
+  fn expected_text(self, value: &StringOrRegex) -> ExpectedText {
+    let mut text = ExpectedText {
+      match_substring: self.substring.then_some(true),
+      normalize_white_space: self.normalize.then_some(true),
+      ignore_case: self.ignore_case.then_some(true),
+      ..ExpectedText::default()
+    };
+    match value {
+      StringOrRegex::String(s) => text.string = Some(s.clone()),
+      StringOrRegex::Regex { source, flags } => {
+        text.regex_source = Some(source.clone());
+        text.regex_flags = Some(flags.clone());
+      },
+    }
+    text
   }
-  text
 }
 
 /// `frames.ts::isNonRetriableError` for what `expect_once` can raise:

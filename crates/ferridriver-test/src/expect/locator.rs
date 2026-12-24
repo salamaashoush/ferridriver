@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferridriver::Locator;
-use ferridriver_expect::{AsSubject, CallerLocation, Expect, ExpectContext, MatchError, poll_traced};
+use ferridriver_expect::{AsSubject, CallerLocation, Expect, ExpectContext, MatchError, Matcher, poll_traced};
 
 use super::ScreenshotMatcherOptions;
 use crate::model::TestFailure;
@@ -31,6 +31,14 @@ impl<'a> SnapshotMeta<'a> {
       is_soft: expect.is_soft,
       message: expect.message.as_deref(),
       location: expect.location,
+    }
+  }
+
+  /// The same with the call's own timeout, when it set one.
+  pub(super) fn within(self, timeout: Option<Duration>) -> Self {
+    Self {
+      timeout: timeout.unwrap_or(self.timeout),
+      ..self
     }
   }
 }
@@ -117,21 +125,14 @@ pub trait LocatorSnapshotMatchers {
   /// Compare the element's text content against a stored `.snap` file.
   fn to_match_snapshot(&self, name: &str) -> impl Future<Output = Result<(), TestFailure>> + Send;
 
-  /// Compare the element's screenshot to a baseline PNG (default
-  /// options).
-  fn to_have_screenshot(&self, name: &str) -> impl Future<Output = Result<(), TestFailure>> + Send;
-
-  /// Playwright `toHaveScreenshot(name, options?)` — full capture
-  /// option bag.
-  fn to_have_screenshot_with(
-    &self,
-    name: &str,
-    options: ScreenshotMatcherOptions,
-  ) -> impl Future<Output = Result<(), TestFailure>> + Send;
+  /// Playwright `toHaveScreenshot(name, options?)`: compare the element's
+  /// screenshot to a baseline image. Options chain through
+  /// [`super::ScreenshotSetters`].
+  fn to_have_screenshot<'a>(&'a self, name: &'a str) -> Matcher<'a, ScreenshotMatcherOptions, TestFailure>;
 
   /// Playwright `toMatchAriaSnapshot(yaml)` — compares the live ARIA
   /// tree against the Playwright-style YAML template.
-  fn to_match_aria_snapshot(&self, expected_yaml: &str) -> impl Future<Output = Result<(), TestFailure>> + Send;
+  fn to_match_aria_snapshot<'a>(&'a self, expected_yaml: &'a str) -> Matcher<'a, (), TestFailure>;
 }
 
 impl<L: AsSubject<Locator> + Sync> LocatorSnapshotMatchers for Expect<L> {
@@ -139,34 +140,16 @@ impl<L: AsSubject<Locator> + Sync> LocatorSnapshotMatchers for Expect<L> {
     match_snapshot_impl(self.subject.as_subject(), SnapshotMeta::from_expect(self), name)
   }
 
-  fn to_have_screenshot(&self, name: &str) -> impl Future<Output = Result<(), TestFailure>> + Send {
-    have_screenshot_impl(
-      self.subject.as_subject(),
-      SnapshotMeta::from_expect(self),
-      name,
-      ScreenshotMatcherOptions::default(),
-    )
+  fn to_have_screenshot<'a>(&'a self, name: &'a str) -> Matcher<'a, ScreenshotMatcherOptions, TestFailure> {
+    let (locator, meta) = (self.subject.as_subject(), SnapshotMeta::from_expect(self));
+    Matcher::new(move |options: ScreenshotMatcherOptions, timeout| {
+      Box::pin(have_screenshot_impl(locator, meta, name, options.within(timeout)))
+    })
   }
 
-  fn to_have_screenshot_with(
-    &self,
-    name: &str,
-    options: ScreenshotMatcherOptions,
-  ) -> impl Future<Output = Result<(), TestFailure>> + Send {
-    have_screenshot_impl(
-      self.subject.as_subject(),
-      SnapshotMeta::from_expect(self),
-      name,
-      options,
-    )
-  }
-
-  fn to_match_aria_snapshot(&self, expected_yaml: &str) -> impl Future<Output = Result<(), TestFailure>> + Send {
-    match_aria_snapshot_impl(
-      self.subject.as_subject(),
-      SnapshotMeta::from_expect(self),
-      expected_yaml,
-    )
+  fn to_match_aria_snapshot<'a>(&'a self, expected_yaml: &'a str) -> Matcher<'a, (), TestFailure> {
+    let (locator, meta) = (self.subject.as_subject(), SnapshotMeta::from_expect(self));
+    Matcher::new(move |(), timeout| Box::pin(match_aria_snapshot_impl(locator, meta.within(timeout), expected_yaml)))
   }
 }
 

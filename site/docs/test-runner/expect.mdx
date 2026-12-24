@@ -89,68 +89,82 @@ Chain modifiers on any `Expect<T>` builder before calling a matcher:
 | `.soft()` | Record failures on the test's soft sink and continue execution |
 | `.with_message(msg)` | Prefix failure diagnostics with a custom message |
 
+### Matcher options
+
+A matcher runs when awaited, so its options chain after it, as they do on `page.goto(...)`. `.timeout(...)` works on every retrying matcher and wins over the one on `expect(...)`:
+
+```rust
+expect(&title).to_have_text("welcome").ignore_case(true).timeout(5_000).await?;
+expect(&toggle).to_be_checked().checked(false).await?;
+expect(&hero).to_be_in_viewport().ratio(0.5).await?;
+
+// A list expects one entry per element, in order.
+expect(page.get_by_role("listitem")).to_have_text(["alice", "bob"]).await?;
+
+// Anything serde can write is an expected JS property.
+expect(&widget).to_have_js_property("dataset", json!({ "state": "ready" })).await?;
+```
+
 ### Page (6)
 
 | Matcher | Description |
 |---|---|
 | `to_have_title` | Page title matches string or regex (whitespace-normalized) |
 | `to_contain_title` | Page title contains substring |
-| `to_have_url` / `to_have_url_with` | Page URL matches string or regex (`_with` adds `ignore_case`) |
+| `to_have_url` | Page URL matches string or regex; `.ignore_case(bool)` |
 | `to_contain_url` | Page URL contains substring |
-| `to_have_screenshot` / `to_have_screenshot_with` | Page screenshot matches baseline PNG within diff budget |
+| `to_have_screenshot` | Page screenshot matches baseline PNG within diff budget; `.full_page(bool)`, `.max_diff_pixels(n)`, `.threshold(f64)`, `.mask([selector])`, ... |
 | `to_match_aria_snapshot` | Page accessibility tree matches expected YAML snapshot |
 
-### Locator (31)
+### Locator (29)
 
 #### Visibility & state (11)
 
-| Matcher | Variants / notes |
+| Matcher | Options / notes |
 |---|---|
-| `to_be_visible` | `to_be_visible_with(bool)` |
+| `to_be_visible` | `.visible(bool)` |
 | `to_be_hidden` | Hidden or detached |
-| `to_be_enabled` | `to_be_enabled_with(bool)` |
+| `to_be_enabled` | `.enabled(bool)` |
 | `to_be_disabled` | Disabled form control or fieldset descendant |
-| `to_be_checked` | `to_be_checked_with(CheckedOptions)` (`checked`, `indeterminate`) |
-| `to_be_editable` | `to_be_editable_with(bool)` |
+| `to_be_checked` | `.checked(bool)`, `.indeterminate(bool)` |
+| `to_be_editable` | `.editable(bool)` |
 | `to_be_readonly` | Input or textarea has `readOnly` set |
-| `to_be_attached` | `to_be_attached_with(bool)` |
+| `to_be_attached` | `.attached(bool)` |
 | `to_be_empty` | Empty text content or input value |
 | `to_be_focused` | Element is `document.activeElement` |
-| `to_be_in_viewport` | `to_be_in_viewport_with(InViewportOptions)` (`ratio`) |
+| `to_be_in_viewport` | `.ratio(f64)` |
 
-#### Text & value (6)
+#### Text & value (4)
 
-| Matcher | Variants / notes |
+| Matcher | Options / notes |
 |---|---|
-| `to_have_text` | `to_have_text_with` (`TextMatchOptions`) |
-| `to_contain_text` | `to_contain_text_with` (`TextMatchOptions`) |
+| `to_have_text` | Whole text, or a list with one entry per element; `.ignore_case(bool)`, `.use_inner_text(bool)` |
+| `to_contain_text` | Substring, or a list of substrings found in order among the elements; same options |
 | `to_have_value` | Single input / select / textarea value |
-| `to_have_values` | Multi-select selected values |
-| `to_have_texts` | Exact ordered texts across matched elements (`to_have_text_array_with`) |
-| `to_contain_texts` | Substring texts across matched elements (`to_contain_text_array_with`) |
+| `to_have_values` | List of a multi-select's selected values |
 
 #### Attributes, classes, CSS & ARIA (9)
 
-| Matcher | Variants / notes |
+| Matcher | Options / notes |
 |---|---|
-| `to_have_attribute` | `to_have_attribute_with` (`ignore_case`), `to_have_attribute_exists` |
-| `to_have_class` | Exact class attribute match (`to_have_class_array`) |
-| `to_contain_class` | Space-separated class token membership (`to_contain_class_array`) |
-| `to_have_css` | Computed style property (`to_have_css_with` for `::before` / `::after`) |
+| `to_have_attribute` | `.ignore_case(bool)`; `to_have_attribute_exists` checks presence alone |
+| `to_have_class` | Exact class attribute match, or a list with one entry per element |
+| `to_contain_class` | Space-separated class token membership, or a list with one set per element |
+| `to_have_css` | Computed style property; `.pseudo(CssPseudo::Before)` or `After` |
 | `to_have_id` | Element `id` attribute |
 | `to_have_role` | Computed ARIA role |
-| `to_have_accessible_name` | `to_have_accessible_name_with` |
-| `to_have_accessible_description` | `to_have_accessible_description_with` |
-| `to_have_accessible_error_message` | `to_have_accessible_error_message_with` |
+| `to_have_accessible_name` | `.ignore_case(bool)` |
+| `to_have_accessible_description` | `.ignore_case(bool)` |
+| `to_have_accessible_error_message` | `.ignore_case(bool)` |
 
 #### Properties, count & snapshots (5)
 
 | Matcher | Description |
 |---|---|
-| `to_have_js_property` | Live DOM JavaScript property equals `serde_json::Value` |
+| `to_have_js_property` | Live DOM JavaScript property equals any `Serialize` value |
 | `to_have_count` | Locator resolves to exact element count |
 | `to_match_snapshot` | Element text matches `.snap` baseline with unified diff |
-| `to_have_screenshot` / `to_have_screenshot_with` | Element screenshot matches PNG baseline within pixel diff budget |
+| `to_have_screenshot` | Element screenshot matches PNG baseline within pixel diff budget; the page matcher's options, without `full_page` |
 | `to_match_aria_snapshot` | Element accessibility subtree matches expected YAML snapshot |
 
 ### HTTP / `HttpResponse` (3)

@@ -120,6 +120,74 @@ async fn filters_and_regexes(page: &Page) -> ferridriver_test::Result<()> {
   Ok(())
 }
 
+#[derive(serde::Serialize)]
+struct ListState {
+  page: u32,
+  tags: Vec<String>,
+}
+
+/// A matcher's options chain after it, as an action's do.
+#[ferritest]
+async fn matcher_options(page: &Page) -> ferridriver_test::Result<()> {
+  page
+    .goto(
+      "data:text/html,<h1 class='big title'>Hello <span hidden>secret</span></h1><input type='checkbox'>\
+       <ul><li class='a'>One</li><li class='b'>Two</li></ul>\
+       <script>document.querySelector('ul').state = { page: 2, tags: ['x'] }</script>",
+    )
+    .await?;
+  let heading = page.locator("h1");
+  expect(&heading).to_contain_text("HELLO").ignore_case(true).await?;
+  expect(&heading).not().to_contain_text("HELLO").await?;
+  expect(&heading).to_have_text("Hello").use_inner_text(true).await?;
+  expect(&heading)
+    .to_have_attribute("class", "BIG TITLE")
+    .ignore_case(true)
+    .await?;
+  expect(page.locator("#gone")).to_be_visible().visible(false).await?;
+  expect(page.get_by_role("checkbox"))
+    .to_be_checked()
+    .checked(false)
+    .await?;
+  expect(&heading).to_be_in_viewport().ratio(1.0).await?;
+
+  let items = page.get_by_role("listitem");
+  expect(&items).to_have_text(["One", "Two"]).await?;
+  expect(&items)
+    .to_contain_text(vec!["ONE".to_owned(), "TWO".to_owned()])
+    .ignore_case(true)
+    .await?;
+  expect(&items).to_have_class(["a", "b"]).await?;
+  expect(&items).not().to_have_text(["Two", "One"]).await?;
+
+  let state = ListState {
+    page: 2,
+    tags: vec!["x".to_owned()],
+  };
+  expect(page.locator("ul")).to_have_js_property("state", &state).await?;
+  Ok(())
+}
+
+/// The matcher's own timeout wins over the one `expect` was given.
+#[ferritest]
+async fn a_matcher_timeout_bounds_that_assertion(page: &Page) -> ferridriver_test::Result<()> {
+  page.goto("data:text/html,<p>never</p>").await?;
+  let started = std::time::Instant::now();
+  let failure = expect(page.locator("p"))
+    .timeout(20_000)
+    .to_have_text("always")
+    .timeout(200)
+    .await
+    .err()
+    .context("the text never changes")?;
+  assert!(
+    started.elapsed() < Duration::from_secs(10),
+    "waited for the longer timeout"
+  );
+  assert!(failure.message.contains("toHaveText"), "{}", failure.message);
+  Ok(())
+}
+
 /// `?` takes any error, `Context` explains a missing value, and polling
 /// uses the configured expect timeout unless told otherwise.
 #[ferritest]

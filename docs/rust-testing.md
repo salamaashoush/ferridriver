@@ -389,6 +389,13 @@ expect(page.locator("h1")).to_have_text("Welcome").await?;
 expect(&locator).not().to_be_visible().await?;
 expect(&locator).timeout(10_000).to_have_count(3).await?;
 
+// A matcher's options chain after it, up to the `.await`:
+expect(&locator).to_have_text("hi").ignore_case(true).timeout(5_000).await?;
+expect(&checkbox).to_be_checked().checked(false).await?;
+// A list expects one entry per element, and a JS property takes any `Serialize`:
+expect(&rows).to_have_text(["alice", "bob"]).await?;
+expect(&widget).to_have_js_property("selection", &selection).await?;
+
 // Synchronous HTTP API response assertions:
 expect(&res).to_be_ok()?;
 expect(&res).to_have_status(200)?;
@@ -416,8 +423,9 @@ expect_poll(read_status).not().to_equal("loading".into()).await?;
 ```
 
 Screenshot and ARIA snapshot matchers (`to_have_screenshot`,
-`to_have_screenshot_with`, `to_match_aria_snapshot`) are in the prelude
-and accept the same subjects as every other matcher. `to_pass` and the
+`to_match_aria_snapshot`) are in the prelude and accept the same subjects
+as every other matcher; `to_have_screenshot` chains its options too
+(`.full_page(true)`, `.max_diff_pixels(20)`, `.mask([".clock"])`). `to_pass` and the
 value matchers (`expect_value`) live in `ferridriver_test::expect` (and
 prelude).
 

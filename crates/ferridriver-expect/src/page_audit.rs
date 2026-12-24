@@ -10,50 +10,28 @@ use ferridriver_audits::audit::{AuditOptions, UnifiedAuditReport};
 use ferridriver_audits::{AuditCategory, PageAudits as _, PageQualityOptions, PageQualityReport};
 
 use crate::AssertionFailure;
+use crate::Matcher;
 use crate::builder::Expect;
 use crate::page::{MAX_DISPLAYED_RULES, MAX_DISPLAYED_SELECTORS, audit_error_failure, fmt_score};
 
 const DEFAULT_PASSING_SCORE: u8 = 90;
 
 impl<P: Borrow<Arc<Page>>> Expect<P> {
-  /// Assert that the page passes all Lighthouse page-quality binary audits
-  /// (SEO and Best Practices). Informative advisories and not-applicable audits
-  /// do not fail this check.
+  /// Assert that the page passes the Lighthouse page-quality binary audits
+  /// (SEO and Best Practices) the options select. Informative advisories and
+  /// not-applicable audits do not fail this check.
   ///
-  /// Supports `.not()` and `.soft()`.
-  ///
-  /// # Errors
-  ///
-  /// Returns an [`AssertionFailure`] when `check_page_quality` fails or when
-  /// binary audit failures disagree with the expectation (inverted under `.not()`).
-  pub async fn to_pass_page_quality(&self) -> Result<(), AssertionFailure> {
-    self.to_pass_page_quality_with(PageQualityOptions::default()).await
-  }
-
-  /// Assert that the page passes all selected Lighthouse page-quality binary
-  /// audits under the provided [`PageQualityOptions`].
-  ///
-  /// Supports `.not()` and `.soft()`.
-  ///
-  /// # Errors
-  ///
-  /// Returns an [`AssertionFailure`] when `check_page_quality` fails or when
-  /// binary audit failures disagree with the expectation (inverted under `.not()`).
-  pub async fn to_pass_page_quality_with(&self, options: PageQualityOptions) -> Result<(), AssertionFailure> {
-    let page = self.subject.borrow();
-    let span = page
-      .begin_expect_trace("toPassPageQuality", serde_json::json!({ "isNot": self.is_not }))
-      .await;
-    let outcome = match page.check_page_quality().options(options).await {
-      Ok(report) => evaluate_page_quality(&report, self.is_not),
-      Err(err) => Err(audit_error_failure("toPassPageQuality", self.is_not, &err)),
-    };
-    if let Some(span) = span {
-      page
-        .finish_expect_trace(span, outcome.as_ref().err().map(|e| e.message.clone()))
-        .await;
-    }
-    self.finish_page_audit(outcome)
+  /// Supports `.not()` and `.soft()`. Fails when `check_page_quality` does.
+  pub fn to_pass_page_quality(&self) -> Matcher<'_, PageQualityOptions> {
+    let call = self.audit_call("toPassPageQuality");
+    Matcher::new(move |options, timeout| {
+      Box::pin(call.run(timeout, async move {
+        match call.page.check_page_quality().options(options).await {
+          Ok(report) => evaluate_page_quality(&report, call.is_not),
+          Err(err) => Err(audit_error_failure(call.method, call.is_not, &err)),
+        }
+      }))
+    })
   }
 
   /// Run a unified Lighthouse-style [`Page::audit`] and assert that the page
@@ -66,28 +44,19 @@ impl<P: Borrow<Arc<Page>>> Expect<P> {
   ///   category score (`performance`, `accessibility`, `best_practices`, `seo`)
   ///   is at least `90`.
   ///
-  /// Supports `.not()` and `.soft()`.
-  ///
-  /// # Errors
-  ///
-  /// Returns an [`AssertionFailure`] when `page.audit()` fails or when the
-  /// audit verdict disagrees with the expectation (inverted under `.not()`).
-  pub async fn to_pass_audit(&self, options: AuditOptions) -> Result<(), AssertionFailure> {
-    let page = self.subject.borrow();
-    let has_budget = options.budget.is_some();
-    let span = page
-      .begin_expect_trace("toPassAudit", serde_json::json!({ "isNot": self.is_not }))
-      .await;
-    let outcome = match page.audit().options(options).await {
-      Ok(report) => evaluate_audit(&report, has_budget, self.is_not),
-      Err(err) => Err(audit_error_failure("toPassAudit", self.is_not, &err)),
-    };
-    if let Some(span) = span {
-      page
-        .finish_expect_trace(span, outcome.as_ref().err().map(|e| e.message.clone()))
-        .await;
-    }
-    self.finish_page_audit(outcome)
+  /// Supports `.not()` and `.soft()`. Fails when `page.audit()` does.
+  pub fn to_pass_audit(&self, options: AuditOptions) -> Matcher<'_, AuditOptions> {
+    let call = self.audit_call("toPassAudit");
+    Matcher::new(move |options: AuditOptions, timeout| {
+      Box::pin(call.run(timeout, async move {
+        let has_budget = options.budget.is_some();
+        match call.page.audit().options(options).await {
+          Ok(report) => evaluate_audit(&report, has_budget, call.is_not),
+          Err(err) => Err(audit_error_failure(call.method, call.is_not, &err)),
+        }
+      }))
+    })
+    .options(options)
   }
 }
 

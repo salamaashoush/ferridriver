@@ -397,14 +397,16 @@ pub mod prelude {
   };
   pub use ferridriver::route::{FulfillResponse, Route};
   pub use ferridriver::{Browser, ContextRef as BrowserContext, FerriError, Frame, FrameLocator, Locator, Page};
-  pub use ferridriver_expect::{CheckedOptions, HaveCssOptions, InViewportOptions, TextMatchOptions};
+  pub use ferridriver_expect::{
+    CheckedOptions, CssPseudo, HaveCssOptions, InViewportOptions, Matcher, TextMatchOptions,
+  };
   pub use serde_json::json;
 
   pub use crate::app::{AppServer, Harness, ShutdownSignal};
   pub use crate::context::TestContext;
   pub use crate::expect::{
-    LocatorSnapshotMatchers, PageSnapshotMatchers, ScreenshotMatcherOptions, expect, expect_configured, expect_poll,
-    expect_value, to_pass,
+    LocatorSnapshotMatchers, PageSnapshotMatchers, ScreenshotMatcherOptions, ScreenshotSetters, expect,
+    expect_configured, expect_poll, expect_value, to_pass,
   };
   pub use crate::fixture::{Fixture, FixturePool};
   pub use crate::model::{Context, TestFailure, TestInfo};

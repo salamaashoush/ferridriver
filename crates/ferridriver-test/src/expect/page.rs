@@ -4,8 +4,9 @@
 use std::future::Future;
 
 use ferridriver::Page;
-use ferridriver_expect::{AsSubject, Expect, ExpectContext, MatchError, poll_traced};
+use ferridriver_expect::{AsSubject, Expect, ExpectContext, MatchError, Matcher, poll_traced};
 
+use super::ScreenshotMatcherOptions;
 use super::locator::{
   SnapshotMeta, capture_page_ref_with_options, finalize_poll_result, finish_snapshot_result, run_screenshot_matcher,
 };
@@ -41,42 +42,26 @@ where
 /// Snapshot matchers for `expect(page)`. Import via
 /// `use ferridriver_test::expect::PageSnapshotMatchers;`.
 pub trait PageSnapshotMatchers {
-  fn to_have_screenshot(&self, name: &str) -> impl Future<Output = Result<(), TestFailure>> + Send;
-  /// Playwright `toHaveScreenshot(name, options?)` with the full capture
-  /// option bag.
-  fn to_have_screenshot_with(
-    &self,
-    name: &str,
-    options: crate::expect::ScreenshotMatcherOptions,
-  ) -> impl Future<Output = Result<(), TestFailure>> + Send;
-  fn to_match_aria_snapshot(&self, expected: &str) -> impl Future<Output = Result<(), TestFailure>> + Send;
+  /// Playwright `toHaveScreenshot(name, options?)`: compare the page's
+  /// screenshot to a baseline image. Options chain through
+  /// [`super::ScreenshotSetters`].
+  fn to_have_screenshot<'a>(&'a self, name: &'a str) -> Matcher<'a, ScreenshotMatcherOptions, TestFailure>;
+
+  /// Playwright `toMatchAriaSnapshot(yaml)`, against the whole page.
+  fn to_match_aria_snapshot<'a>(&'a self, expected: &'a str) -> Matcher<'a, (), TestFailure>;
 }
 
 impl<P: AsSubject<Page> + Sync> PageSnapshotMatchers for Expect<P> {
-  fn to_have_screenshot(&self, name: &str) -> impl Future<Output = Result<(), TestFailure>> + Send {
-    have_screenshot_impl(
-      self.subject.as_subject(),
-      SnapshotMeta::from_expect(self),
-      name,
-      crate::expect::ScreenshotMatcherOptions::default(),
-    )
+  fn to_have_screenshot<'a>(&'a self, name: &'a str) -> Matcher<'a, ScreenshotMatcherOptions, TestFailure> {
+    let (page, meta) = (self.subject.as_subject(), SnapshotMeta::from_expect(self));
+    Matcher::new(move |options: ScreenshotMatcherOptions, timeout| {
+      Box::pin(have_screenshot_impl(page, meta, name, options.within(timeout)))
+    })
   }
 
-  fn to_have_screenshot_with(
-    &self,
-    name: &str,
-    options: crate::expect::ScreenshotMatcherOptions,
-  ) -> impl Future<Output = Result<(), TestFailure>> + Send {
-    have_screenshot_impl(
-      self.subject.as_subject(),
-      SnapshotMeta::from_expect(self),
-      name,
-      options,
-    )
-  }
-
-  fn to_match_aria_snapshot(&self, expected: &str) -> impl Future<Output = Result<(), TestFailure>> + Send {
-    match_aria_snapshot_impl(self.subject.as_subject(), SnapshotMeta::from_expect(self), expected)
+  fn to_match_aria_snapshot<'a>(&'a self, expected: &'a str) -> Matcher<'a, (), TestFailure> {
+    let (page, meta) = (self.subject.as_subject(), SnapshotMeta::from_expect(self));
+    Matcher::new(move |(), timeout| Box::pin(match_aria_snapshot_impl(page, meta.within(timeout), expected)))
   }
 }
 
@@ -84,7 +69,7 @@ async fn have_screenshot_impl(
   page: &Page,
   meta: SnapshotMeta<'_>,
   name: &str,
-  options: crate::expect::ScreenshotMatcherOptions,
+  options: ScreenshotMatcherOptions,
 ) -> Result<(), TestFailure> {
   run_screenshot_matcher(meta, name, options, |opts| async move {
     capture_page_ref_with_options(page, &opts).await

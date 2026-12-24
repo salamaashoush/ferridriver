@@ -70,30 +70,6 @@ impl AsSubject<ferridriver::http_client::HttpResponse> for Arc<ferridriver::http
   }
 }
 
-/// Options for `expect(locator).toBeInViewport()`.
-#[derive(Debug, Clone, Default)]
-pub struct InViewportOptions {
-  /// Required intersection ratio in `[0, 1]`. `None` accepts any
-  /// non-zero overlap (Playwright default).
-  pub ratio: Option<f64>,
-}
-
-/// Options for `expect(locator).toBeChecked()`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CheckedOptions {
-  /// `false` asserts unchecked.
-  pub checked: Option<bool>,
-  /// Asserts the mixed state; cannot be combined with `checked`.
-  pub indeterminate: Option<bool>,
-}
-
-/// Options for `expect(locator).toHaveCSS()`.
-#[derive(Debug, Clone, Default)]
-pub struct HaveCssOptions {
-  /// Pseudo-element to read computed styles from.
-  pub pseudo: Option<CssPseudo>,
-}
-
 /// Playwright's `pseudo?: 'before' | 'after'`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CssPseudo {

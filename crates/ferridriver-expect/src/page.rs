@@ -5,161 +5,141 @@
 use std::borrow::Borrow;
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ferridriver::Page;
 use ferridriver::accessibility::{AccessibilityOptions, AccessibilityReport};
-use ferridriver::expect::ExpectParams;
 
 use crate::AssertionFailure;
 use crate::builder::{AsSubject, Expect};
+use crate::matcher_call::{IgnoreCaseOptions, Matcher};
 use crate::value::StringOrRegex;
-use crate::web::{Printed, Receiver, WebAssert, expected_text};
+use crate::web::{Asked, Comparison, Receiver};
 
 pub(crate) const MAX_DISPLAYED_RULES: usize = 5;
 pub(crate) const MAX_DISPLAYED_SELECTORS: usize = 3;
 
 impl<P: AsSubject<Page>> Expect<P> {
-  async fn page_text(
-    &self,
-    method: &'static str,
-    expression: &str,
-    expected: StringOrRegex,
-    substring: bool,
-    normalize: bool,
-    ignore_case: Option<bool>,
-  ) -> Result<(), AssertionFailure> {
-    let mut params = ExpectParams::new(expression, self.is_not);
-    params.expected_text = Some(vec![expected_text(&expected, substring, normalize, ignore_case)]);
-    WebAssert {
-      method,
-      receiver: Receiver::Page(self.subject.as_subject()),
-      params,
-      printed: Printed::Text { expected, substring },
-      timeout: self.timeout,
-      is_soft: self.is_soft,
-      message: self.message.as_deref(),
-      location: self.location,
-    }
-    .run()
-    .await
+  fn page_text<'a, O: Default + Send + 'a>(&'a self, ask: impl FnOnce(O) -> Asked + Send + 'a) -> Matcher<'a, O> {
+    self.web_matcher(Receiver::Page(self.subject.as_subject()), |options| Ok(ask(options)))
   }
 
   /// Playwright: `toHaveTitle(titleOrRegExp, options?)`. The title is
   /// compared with its whitespace normalized.
-  ///
-  /// # Errors
-  ///
-  /// Returns an [`AssertionFailure`] when the page title, whitespace-normalized, does not match
-  /// `expected` by the timeout; see [the failure rules](Expect#failures).
-  pub async fn to_have_title(&self, expected: impl Into<StringOrRegex>) -> Result<(), AssertionFailure> {
-    self
-      .page_text("toHaveTitle", "to.have.title", expected.into(), false, true, None)
-      .await
+  pub fn to_have_title(&self, expected: impl Into<StringOrRegex>) -> Matcher<'_> {
+    let expected = expected.into();
+    let how = Comparison {
+      normalize: true,
+      ..Comparison::default()
+    };
+    self.page_text(move |()| Asked::text("toHaveTitle", "to.have.title", expected, how))
   }
 
   /// ferridriver-only: the title contains `expected`.
-  ///
-  /// # Errors
-  ///
-  /// Returns an [`AssertionFailure`] when the page title, whitespace-normalized, does not contain
-  /// `expected` by the timeout; see [the failure rules](Expect#failures).
-  pub async fn to_contain_title(&self, expected: &str) -> Result<(), AssertionFailure> {
-    self
-      .page_text("toContainTitle", "to.have.title", expected.into(), true, true, None)
-      .await
-  }
-
-  /// # Errors
-  ///
-  /// Returns an [`AssertionFailure`] when the page URL does not match `expected` by the timeout;
-  /// see [the failure rules](Expect#failures).
-  pub async fn to_have_url(&self, expected: impl Into<StringOrRegex>) -> Result<(), AssertionFailure> {
-    self.to_have_url_with(expected, false).await
+  pub fn to_contain_title(&self, expected: &str) -> Matcher<'_> {
+    let expected = expected.into();
+    let how = Comparison {
+      substring: true,
+      normalize: true,
+      ..Comparison::default()
+    };
+    self.page_text(move |()| Asked::text("toContainTitle", "to.have.title", expected, how))
   }
 
   /// Playwright: `toHaveURL(urlOrRegExp, options?: { ignoreCase?, timeout? })`.
-  ///
-  /// # Errors
-  ///
-  /// Returns an [`AssertionFailure`] when the page URL does not match `expected`
-  /// (case-insensitively when `ignore_case`) by the timeout; see [the failure
-  /// rules](Expect#failures).
-  pub async fn to_have_url_with(
-    &self,
-    expected: impl Into<StringOrRegex>,
-    ignore_case: bool,
-  ) -> Result<(), AssertionFailure> {
-    self
-      .page_text(
-        "toHaveURL",
-        "to.have.url",
-        expected.into(),
-        false,
-        false,
-        ignore_case.then_some(true),
-      )
-      .await
+  pub fn to_have_url(&self, expected: impl Into<StringOrRegex>) -> Matcher<'_, IgnoreCaseOptions> {
+    let expected = expected.into();
+    self.page_text(|options: IgnoreCaseOptions| {
+      let how = Comparison {
+        ignore_case: options.ignore_case,
+        ..Comparison::default()
+      };
+      Asked::text("toHaveURL", "to.have.url", expected, how)
+    })
   }
 
   /// ferridriver-only: the URL contains `expected`.
-  ///
-  /// # Errors
-  ///
-  /// Returns an [`AssertionFailure`] when the page URL does not contain `expected` by the timeout;
-  /// see [the failure rules](Expect#failures).
-  pub async fn to_contain_url(&self, expected: &str) -> Result<(), AssertionFailure> {
-    self
-      .page_text("toContainURL", "to.have.url", expected.into(), true, false, None)
-      .await
+  pub fn to_contain_url(&self, expected: &str) -> Matcher<'_> {
+    let expected = expected.into();
+    let how = Comparison {
+      substring: true,
+      ..Comparison::default()
+    };
+    self.page_text(move |()| Asked::text("toContainURL", "to.have.url", expected, how))
   }
 }
 
-impl<P: Borrow<Arc<Page>>> Expect<P> {
-  pub(crate) fn finish_page_audit(&self, result: Result<(), AssertionFailure>) -> Result<(), AssertionFailure> {
-    result.or_else(|mut failure| {
-      if let Some(prefix) = &self.message {
+/// How an audit matcher reports.
+#[derive(Clone, Copy)]
+pub(crate) struct AuditCall<'a> {
+  pub page: &'a Arc<Page>,
+  pub method: &'static str,
+  pub is_not: bool,
+  is_soft: bool,
+  message: Option<&'a str>,
+}
+
+impl AuditCall<'_> {
+  /// Trace `judge`, bound it by the call's own `timeout`, and word its
+  /// failure. An audit runs once, so the configured expect timeout, which
+  /// is for retrying, does not cut it short.
+  pub(crate) async fn run(
+    self,
+    timeout: Option<Duration>,
+    judge: impl Future<Output = Result<(), AssertionFailure>>,
+  ) -> Result<(), AssertionFailure> {
+    let span = self
+      .page
+      .begin_expect_trace(self.method, serde_json::json!({ "isNot": self.is_not }))
+      .await;
+    let outcome = match timeout.filter(|limit| !limit.is_zero()) {
+      Some(limit) => tokio::time::timeout(limit, judge).await.unwrap_or_else(|_| {
+        let late = format!("the audit took longer than {}ms", limit.as_millis());
+        Err(audit_error_failure(self.method, self.is_not, &late))
+      }),
+      None => judge.await,
+    };
+    if let Some(span) = span {
+      self
+        .page
+        .finish_expect_trace(span, outcome.as_ref().err().map(|e| e.message.clone()))
+        .await;
+    }
+    outcome.or_else(|mut failure| {
+      if let Some(prefix) = self.message {
         failure.message = format!("{prefix}: {}", failure.message);
       }
       crate::soft::absorb(failure.with_soft(self.is_soft))
     })
   }
+}
 
-  /// Assert that the page has zero axe-core accessibility violations.
-  ///
-  /// Supports `.not()` (asserts at least one violation exists) and `.soft()`.
-  ///
-  /// # Errors
-  ///
-  /// Returns an [`AssertionFailure`] when `check_accessibility` fails or when
-  /// the violation count disagrees with the expectation (inverted under `.not()`).
-  pub async fn to_be_accessible(&self) -> Result<(), AssertionFailure> {
-    self.to_be_accessible_with(AccessibilityOptions::default()).await
+impl<P: Borrow<Arc<Page>>> Expect<P> {
+  pub(crate) fn audit_call(&self, method: &'static str) -> AuditCall<'_> {
+    AuditCall {
+      page: self.subject.borrow(),
+      method,
+      is_not: self.is_not,
+      is_soft: self.is_soft,
+      message: self.message.as_deref(),
+    }
   }
 
-  /// Assert that the page has zero axe-core accessibility violations under the
-  /// provided [`AccessibilityOptions`].
+  /// Assert that the page has zero axe-core accessibility violations, among
+  /// the rules and regions the options leave in.
   ///
-  /// Supports `.not()` and `.soft()`.
-  ///
-  /// # Errors
-  ///
-  /// Returns an [`AssertionFailure`] when `check_accessibility` fails or when
-  /// the violation count disagrees with the expectation (inverted under `.not()`).
-  pub async fn to_be_accessible_with(&self, options: AccessibilityOptions) -> Result<(), AssertionFailure> {
-    let page = self.subject.borrow();
-    let span = page
-      .begin_expect_trace("toBeAccessible", serde_json::json!({ "isNot": self.is_not }))
-      .await;
-    let outcome = match page.check_accessibility().options(options).await {
-      Ok(report) => evaluate_accessibility(&report, self.is_not),
-      Err(err) => Err(audit_error_failure("toBeAccessible", self.is_not, &err)),
-    };
-    if let Some(span) = span {
-      page
-        .finish_expect_trace(span, outcome.as_ref().err().map(|e| e.message.clone()))
-        .await;
-    }
-    self.finish_page_audit(outcome)
+  /// Supports `.not()` (asserts at least one violation exists) and
+  /// `.soft()`. Fails when `check_accessibility` does.
+  pub fn to_be_accessible(&self) -> Matcher<'_, AccessibilityOptions> {
+    let call = self.audit_call("toBeAccessible");
+    Matcher::new(move |options, timeout| {
+      Box::pin(call.run(timeout, async move {
+        match call.page.check_accessibility().options(options).await {
+          Ok(report) => evaluate_accessibility(&report, call.is_not),
+          Err(err) => Err(audit_error_failure(call.method, call.is_not, &err)),
+        }
+      }))
+    })
   }
 }
 
