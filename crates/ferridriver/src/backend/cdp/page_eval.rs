@@ -536,7 +536,7 @@ impl CdpPage {
     return_by_value: bool,
   ) -> Result<crate::js_handle::EvaluateResult> {
     if let Some(exception) = exception {
-      return Err(FerriError::evaluation_in_chromium(remote::exception_message(exception)));
+      return Err(FerriError::evaluation(remote::exception_message(exception)));
     }
     remote::evaluated(result, return_by_value, self.session_id.as_ref())
   }

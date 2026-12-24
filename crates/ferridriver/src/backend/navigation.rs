@@ -261,16 +261,17 @@ impl Navigations {
         // The error page of one that failed is in nobody's way.
         let real = documents().filter(|(_, document)| document.error.is_none());
         if let Some((_, Document { url: other, .. })) = real.last() {
-          return Some(Err(FerriError::backend(format!(
-            "Navigation to \"{url}\" is interrupted by another navigation to \"{other}\""
-          ))));
+          return Some(Err(FerriError::navigation(
+            "",
+            format!("Navigation to \"{url}\" is interrupted by another navigation to \"{other}\""),
+          )));
         }
         if last(&progress.moves, progress.at.moves - since.moves).any(|(id, ())| id == navigation) {
           return Some(Ok(Moved::WithinDocument));
         }
         last(&progress.failures, progress.at.failed - since.failed)
           .find(|(id, _)| id == navigation || id.is_empty())
-          .map(|(_, error)| Err(FerriError::backend(error.clone())))
+          .map(|(_, error)| Err(FerriError::navigation(url, error)))
       })
       .await
   }
@@ -417,12 +418,12 @@ impl Progress {
     let new = self.at.documents - since.documents;
     if let Some((navigation, document)) = last(&self.documents, new).next() {
       if let Some(error) = &document.error {
-        return Some(Err(FerriError::backend(error.clone())));
+        return Some(Err(FerriError::navigation(&document.url, error)));
       }
       return self.seen(lifecycle).then(|| Ok(Moved::NewDocument(navigation.clone())));
     }
     let failure = last(&self.failures, self.at.failed - since.failed).next();
-    failure.map(|(_, error)| Err(FerriError::backend(error.clone())))
+    failure.map(|(_, error)| Err(FerriError::navigation("", error)))
   }
 }
 

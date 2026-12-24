@@ -58,11 +58,11 @@ mod tests {
 
   #[test]
   fn strict_mode_violation_reported_without_prefix() {
-    let core = FerriError::strict("button.primary", 3);
+    let core = FerriError::strict("locator('button')", 3);
     let napi = to_napi(core);
     assert_eq!(
       napi.reason,
-      r#"strict mode violation: selector "button.primary" resolved to 3 elements"#
+      "strict mode violation: locator('button') resolved to 3 elements"
     );
   }
 

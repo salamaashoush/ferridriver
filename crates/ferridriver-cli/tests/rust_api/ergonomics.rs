@@ -95,3 +95,64 @@ fn route_of(route: &Route) -> String {
   let path = request.url().rsplit('/').next().unwrap_or_default();
   format!("{} /{path}", request.method())
 }
+
+/// What an error says, and by which variant a program tells it from others.
+pub(crate) async fn errors(browser: &Browser) -> anyhow::Result<()> {
+  let context = browser.new_context().await?;
+  let page = context.new_page().await?;
+  page.set_content("<ul><li>one</li><li>two</li></ul>").await?;
+
+  let thrown = page.evaluate::<()>("() => { throw new Error('no such luck') }").await;
+  let shown = thrown.as_ref().err().map(ToString::to_string).unwrap_or_default();
+  ensure!(matches!(thrown, Err(FerriError::Evaluation(_))), "{thrown:?}");
+  // Firefox tells the message without the name of the error.
+  ensure!(
+    shown.trim_start_matches("Error: ").starts_with("no such luck"),
+    "{shown}"
+  );
+
+  let late = page.locator("#nobody").click().timeout(50).await;
+  let shown = late.as_ref().err().map(ToString::to_string).unwrap_or_default();
+  ensure!(
+    matches!(late, Err(FerriError::Timeout { timeout_ms: 50, .. })),
+    "{late:?}"
+  );
+  ensure!(
+    shown.starts_with("click: Timeout 50ms exceeded.\nCall log:\n  - waiting for locator('#nobody')"),
+    "{shown}"
+  );
+
+  let items = page.locator("li");
+  for many in [
+    items.click().await.err(),
+    items.inner_text().await.err(),
+    items.fill("x").await.err(),
+  ] {
+    let shown = many.as_ref().map(ToString::to_string).unwrap_or_default();
+    ensure!(
+      shown.starts_with("strict mode violation: locator('li') resolved to 2 elements:\n    1) <li>one</li> aka getByText('one')\n    2) <li>two</li>"),
+      "{shown}"
+    );
+  }
+
+  let unused = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+  let nowhere = format!("http://{unused}/");
+  let lost = page.goto(&nowhere).await;
+  ensure!(
+    matches!(&lost, Err(FerriError::Navigation { url, .. }) if *url == nowhere),
+    "{lost:?}"
+  );
+
+  let missing = browser.new_context().storage_state("/no/such/state.json").await.err();
+  let also = context.set_storage_state("/no/such/state.json").await.err();
+  for missing in [missing, also] {
+    let shown = missing.as_ref().map(ToString::to_string).unwrap_or_default();
+    ensure!(
+      matches!(&missing, Some(FerriError::Io(io)) if io.kind() == std::io::ErrorKind::NotFound),
+      "{missing:?}"
+    );
+    ensure!(shown.starts_with("storageState: read /no/such/state.json"), "{shown}");
+  }
+  context.close().await?;
+  Ok(())
+}

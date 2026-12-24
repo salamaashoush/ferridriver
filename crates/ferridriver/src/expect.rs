@@ -175,7 +175,8 @@ async fn judge(
     .ok_or_else(|| FerriError::protocol("expect", "engine returned no verdict"))?;
   let envelope: Envelope = serde_json::from_str(text).map_err(|e| FerriError::Json(e.to_string()))?;
   if let Some(count) = envelope.strict {
-    return Err(FerriError::strict(effective, count));
+    let error = FerriError::strict(effective, count);
+    return Err(crate::selectors::matches_named(error, page.inner(), effective, frame_id).await);
   }
   if let Some(message) = envelope.error {
     return Err(FerriError::evaluation(message));

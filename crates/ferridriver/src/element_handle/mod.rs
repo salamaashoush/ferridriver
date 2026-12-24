@@ -880,14 +880,14 @@ impl ElementHandle {
     let mut idx: usize = 0;
     crate::operation_budget::scoped(
       resolved_timeout,
-      || format!("wait_for_element_state {state_literal}"),
+      || format!("waiting for the element to be {state_literal}"),
       async move {
         loop {
           if let Some(d) = deadline
             && tokio::time::Instant::now() >= d
           {
             return Err(FerriError::timeout(
-              format!("wait_for_element_state {state_literal}"),
+              format!("waiting for the element to be {state_literal}"),
               resolved_timeout,
             ));
           }
@@ -976,14 +976,14 @@ impl ElementHandle {
     let mut idx: usize = 0;
     crate::operation_budget::scoped(
       resolved_timeout,
-      || format!("wait_for_selector {selector}"),
+      || format!("waiting for {}", crate::locator_generator::as_locator(selector)),
       async move {
         loop {
           if let Some(d) = deadline
             && tokio::time::Instant::now() >= d
           {
             return Err(FerriError::timeout(
-              format!("wait_for_selector {selector}"),
+              format!("waiting for {}", crate::locator_generator::as_locator(selector)),
               resolved_timeout,
             ));
           }

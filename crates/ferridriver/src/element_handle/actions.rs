@@ -218,7 +218,7 @@ impl ElementHandle {
     let mut attempt = 0usize;
     let bytes = crate::operation_budget::scoped(
       timeout_ms,
-      || "screenshot".into(),
+      || "taking a screenshot".into(),
       Box::pin(async {
         loop {
           let backoff = crate::locator::Locator::RETRY_BACKOFFS_MS
@@ -228,7 +228,7 @@ impl ElementHandle {
             tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
           }
           if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            return Err(FerriError::timeout("screenshot", timeout_ms));
+            return Err(FerriError::call_timeout("screenshot", timeout_ms));
           }
           match crate::screenshotter::screenshot_resolved_element(&page, self.any_element(), format, &request).await {
             Err(FerriError::NotActionable(_)) => {},
@@ -527,7 +527,7 @@ impl ElementHandle {
     }
     tokio::time::timeout(std::time::Duration::from_millis(timeout), set)
       .await
-      .map_err(|_| FerriError::timeout("setInputFiles", timeout))?
+      .map_err(|_| FerriError::call_timeout("setInputFiles", timeout))?
   }
 
   /// Atomically inject a secret/credential string directly into this verified

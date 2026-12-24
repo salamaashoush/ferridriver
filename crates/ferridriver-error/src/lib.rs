@@ -24,11 +24,13 @@ use thiserror::Error;
 #[non_exhaustive]
 pub enum FerriError {
   /// Operation did not complete within its deadline. Mirrors Playwright's
-  /// `TimeoutError` — message format `"Timeout {timeout_ms}ms exceeded"` with
-  /// an optional `"while {operation}"` suffix, then the `Call log:` an
-  /// action records while it retries.
-  #[error("Timeout {timeout_ms}ms exceeded{}{}", .operation.as_ref().map_or_default(|op| format!(" while {op}")), format_call_log(.call_log))]
+  /// `TimeoutError` — message format `"{call}: Timeout {timeout_ms}ms
+  /// exceeded."`, or `"Timeout {timeout_ms}ms exceeded while {operation}"`,
+  /// then the `Call log:` an action records while it retries.
+  #[error("{}{}", timed_out(.call.as_deref(), .operation.as_deref(), *.timeout_ms), format_call_log(.call_log))]
   Timeout {
+    /// The call that ran out of time, such as `"click"`.
+    call: Option<String>,
     /// Short phrase describing what was being waited on, e.g. `"navigating to https://..."`.
     operation: Option<String>,
     timeout_ms: u64,
@@ -44,12 +46,23 @@ pub enum FerriError {
   /// Locator resolved to more than one element under strict-mode evaluation.
   /// Playwright raises a plain `Error` with a specific message format; we
   /// surface it as a dedicated variant and mirror the message.
-  #[error("strict mode violation: selector {selector:?} resolved to {count} elements")]
-  StrictModeViolation { selector: String, count: usize },
+  #[error("strict mode violation: {selector} resolved to {count} elements{}", listed(.elements))]
+  StrictModeViolation {
+    /// The locator as Playwright writes it: `locator('li')`.
+    selector: String,
+    count: usize,
+    /// The first of the elements, each with a locator of its own, as far as
+    /// the page could still tell.
+    elements: Vec<String>,
+  },
 
   /// Navigation-specific failure (DNS, TLS, `ERR_ABORTED`, etc.).
-  #[error("navigation to {url} failed: {message}")]
-  Navigation { url: String, message: String },
+  #[error("{message}{}", if .url.is_empty() { String::new() } else { format!(" at {url}") })]
+  Navigation {
+    /// Empty where a step through the history or a reload failed.
+    url: String,
+    message: String,
+  },
 
   /// CDP/BiDi/WebKit protocol error surfaced by the transport layer.
   #[error("protocol error ({method}): {message}")]
@@ -63,31 +76,31 @@ pub enum FerriError {
   /// Something ferridriver holds was used after it closed: a page, the
   /// connection to the browser, a browser pool. What Playwright has its
   /// `TargetClosedError` for is [`Self::TargetClosed`].
-  #[error("backend error: {0}")]
+  #[error("{0}")]
   Closed(String),
 
   /// The element or the frame is not in a document, or not any more.
-  #[error("backend error: {0}")]
+  #[error("{0}")]
   Detached(String),
 
   /// The element is there and cannot take the action yet: it is hidden,
   /// disabled, moving, or another one covers it. A locator tries again
   /// until its timeout.
-  #[error("backend error: {0}")]
+  #[error("{0}")]
   NotActionable(String),
 
   /// The call does not fit what came before it: tracing stopped that was
   /// never started, a dialog answered twice.
-  #[error("backend error: {0}")]
+  #[error("{0}")]
   InvalidState(String),
 
   /// The browser pool runs as many browsers as it may, all of them busy.
-  #[error("backend error: {0}")]
+  #[error("{0}")]
   AtCapacity(String),
 
   /// A browser, or what drives one, is not on this machine. The message
   /// says how to get it.
-  #[error("backend error: {0}")]
+  #[error("{0}")]
   NotInstalled(String),
 
   /// Selector string could not be parsed or contains an unknown engine.
@@ -249,7 +262,19 @@ impl FerriError {
   #[must_use]
   pub fn timeout(operation: impl Into<String>, timeout_ms: u64) -> Self {
     Self::Timeout {
+      call: None,
       operation: Some(operation.into()),
+      timeout_ms,
+      call_log: Vec::new(),
+    }
+  }
+
+  /// Builder for [`FerriError::Timeout`] of a call by its name.
+  #[must_use]
+  pub fn call_timeout(call: impl Into<String>, timeout_ms: u64) -> Self {
+    Self::Timeout {
+      call: Some(call.into()),
+      operation: None,
       timeout_ms,
       call_log: Vec::new(),
     }
@@ -259,6 +284,7 @@ impl FerriError {
   #[must_use]
   pub fn timeout_plain(timeout_ms: u64) -> Self {
     Self::Timeout {
+      call: None,
       operation: None,
       timeout_ms,
       call_log: Vec::new(),
@@ -281,7 +307,17 @@ impl FerriError {
     Self::StrictModeViolation {
       selector: selector.into(),
       count,
+      elements: Vec::new(),
     }
+  }
+
+  /// Adds the elements a strict locator matched; other errors pass through.
+  #[must_use]
+  pub fn with_elements(mut self, matched: Vec<String>) -> Self {
+    if let Self::StrictModeViolation { elements, .. } = &mut self {
+      *elements = matched;
+    }
+    self
   }
 
   /// Builder for [`FerriError::TargetClosed`] with optional reason.
@@ -328,20 +364,7 @@ impl FerriError {
   /// Builder for [`FerriError::Evaluation`].
   #[must_use]
   pub fn evaluation(message: impl Into<String>) -> Self {
-    Self::Evaluation(Thrown {
-      message: message.into(),
-      label: "evaluation",
-    })
-  }
-
-  /// [`Self::evaluation`] as Chromium has always shown it, as a
-  /// "backend error".
-  #[must_use]
-  pub fn evaluation_in_chromium(message: impl Into<String>) -> Self {
-    Self::Evaluation(Thrown {
-      message: message.into(),
-      label: "backend",
-    })
+    Self::Evaluation(Thrown(message.into()))
   }
 
   /// Builder for [`FerriError::Backend`].
@@ -427,17 +450,14 @@ impl FerriError {
 /// What a script threw in the page: the text of the error, its stack
 /// included where the browser tells it.
 #[derive(Debug, Clone, Error)]
-#[error("{label} error: {message}")]
-pub struct Thrown {
-  message: String,
-  label: &'static str,
-}
+#[error("{0}")]
+pub struct Thrown(String);
 
 impl std::ops::Deref for Thrown {
   type Target = str;
 
   fn deref(&self) -> &str {
-    &self.message
+    &self.0
   }
 }
 
@@ -459,8 +479,8 @@ impl IoError {
 impl std::fmt::Display for IoError {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     match &self.doing {
-      Some(doing) => write!(f, "backend error: {doing}: {}", self.error),
-      None => write!(f, "io error: {}", self.error),
+      Some(doing) => write!(f, "{doing}: {}", self.error),
+      None => write!(f, "{}", self.error),
     }
   }
 }
@@ -481,6 +501,26 @@ pub struct ApprovalRequired {
   /// The host's own name for the request.
   pub approval_id: String,
   pub reason: String,
+}
+
+fn timed_out(call: Option<&str>, operation: Option<&str>, timeout_ms: u64) -> String {
+  match (call, operation) {
+    (Some(call), _) => format!("{call}: Timeout {timeout_ms}ms exceeded."),
+    (None, Some(operation)) => format!("Timeout {timeout_ms}ms exceeded while {operation}"),
+    (None, None) => format!("Timeout {timeout_ms}ms exceeded"),
+  }
+}
+
+/// Playwright's list of what a strict locator matched.
+fn listed(elements: &[String]) -> String {
+  if elements.is_empty() {
+    return String::new();
+  }
+  elements.iter().fold(String::from(":"), |mut list, element| {
+    list.push_str("\n    ");
+    list.push_str(element);
+    list
+  })
 }
 
 fn format_call_log(lines: &[String]) -> String {
@@ -532,13 +572,13 @@ mod tests {
 
   #[test]
   fn timeout_message_carries_the_call_log() {
-    let err = FerriError::timeout("click", 2000).with_call_log(vec![
+    let err = FerriError::call_timeout("click", 2000).with_call_log(vec![
       "waiting for locator('button')".into(),
       "  element is outside of the viewport".into(),
     ]);
     assert_eq!(
       err.to_string(),
-      "Timeout 2000ms exceeded while click\nCall log:\n  - waiting for locator('button')\n  -   element is outside of the viewport"
+      "click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('button')\n  -   element is outside of the viewport"
     );
     assert_eq!(
       FerriError::backend("x").with_call_log(vec!["y".into()]).to_string(),
@@ -571,10 +611,17 @@ mod tests {
 
   #[test]
   fn strict_mode_violation_reports_selector_and_count() {
-    let err = FerriError::strict("button.primary", 3);
+    let err = FerriError::strict("locator('li')", 3);
     assert_eq!(
       err.to_string(),
-      r#"strict mode violation: selector "button.primary" resolved to 3 elements"#
+      "strict mode violation: locator('li') resolved to 3 elements"
+    );
+    let named = err
+      .clone()
+      .with_elements(vec!["1) <li>a</li> aka getByText('a')".into(), "...".into()]);
+    assert_eq!(
+      named.to_string(),
+      "strict mode violation: locator('li') resolved to 3 elements:\n    1) <li>a</li> aka getByText('a')\n    ..."
     );
     assert_eq!(err.name(), "FerriError");
     assert!(err.is_strict_mode_violation());
@@ -589,7 +636,7 @@ mod tests {
   }
 
   #[test]
-  fn what_was_a_backend_error_still_reads_as_one() {
+  fn an_error_with_a_variant_of_its_own_reads_as_what_happened() {
     for error in [
       FerriError::closed("x"),
       FerriError::detached("x"),
@@ -598,33 +645,26 @@ mod tests {
       FerriError::AtCapacity("x".into()),
       FerriError::not_installed("x"),
     ] {
-      assert_eq!(error.to_string(), "backend error: x");
-      assert_eq!(error.display_named(), "backend error: x");
+      assert_eq!(error.to_string(), "x");
+      assert_eq!(error.display_named(), "x");
       assert_eq!(error.name(), "FerriError");
     }
   }
 
   #[test]
-  fn what_a_page_threw_is_matched_alike_and_shown_as_before() {
-    for (error, shown) in [
-      (FerriError::evaluation("Error: no"), "evaluation error: Error: no"),
-      (
-        FerriError::evaluation_in_chromium("Error: no"),
-        "backend error: Error: no",
-      ),
-    ] {
-      assert_eq!(error.to_string(), shown);
-      assert!(matches!(error, FerriError::Evaluation(thrown) if &*thrown == "Error: no"));
-    }
+  fn what_a_page_threw_reads_as_it_was_thrown() {
+    let error = FerriError::evaluation("Error: no");
+    assert_eq!(error.to_string(), "Error: no");
+    assert!(matches!(error, FerriError::Evaluation(thrown) if &*thrown == "Error: no"));
   }
 
   #[test]
   fn an_io_error_keeps_its_source() {
     let missing = || std::io::Error::from(std::io::ErrorKind::NotFound);
     let plain = FerriError::from(missing());
-    assert_eq!(plain.to_string(), "io error: entity not found");
+    assert_eq!(plain.to_string(), "entity not found");
     let told = FerriError::io("read HAR a.har", missing());
-    assert_eq!(told.to_string(), "backend error: read HAR a.har: entity not found");
+    assert_eq!(told.to_string(), "read HAR a.har: entity not found");
     for error in [plain, told] {
       let source = std::error::Error::source(&error).and_then(|source| source.downcast_ref::<std::io::Error>());
       assert_eq!(source.map(std::io::Error::kind), Some(std::io::ErrorKind::NotFound));
@@ -659,10 +699,7 @@ mod tests {
       url: "https://example.com".into(),
       message: "net::ERR_NAME_NOT_RESOLVED".into(),
     };
-    assert_eq!(
-      err.to_string(),
-      "navigation to https://example.com failed: net::ERR_NAME_NOT_RESOLVED"
-    );
+    assert_eq!(err.to_string(), "net::ERR_NAME_NOT_RESOLVED at https://example.com");
   }
 
   #[test]
@@ -703,7 +740,7 @@ mod tests {
     );
     assert_eq!(
       FerriError::strict("button", 3).display_named(),
-      r#"strict mode violation: selector "button" resolved to 3 elements"#
+      "strict mode violation: button resolved to 3 elements"
     );
   }
 

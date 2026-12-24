@@ -548,7 +548,7 @@ fn connection_secrets(
 
 fn request_error(error: reqwest::Error, method: &str, timeout_ms: u64) -> FerriError {
   if error.is_timeout() {
-    FerriError::timeout(method, timeout_ms)
+    FerriError::call_timeout(method, timeout_ms)
   } else {
     FerriError::backend(format!("{method}: {}", error.without_url()))
   }
@@ -594,7 +594,7 @@ fn decode_response(
   };
   Err(match code.as_str() {
     "invalid session id" | "no such window" => FerriError::target_closed(Some(detail)),
-    "timeout" | "script timeout" => FerriError::timeout(format!("{method}: {detail}"), timeout_ms),
+    "timeout" | "script timeout" => FerriError::call_timeout(format!("{method}: {detail}"), timeout_ms),
     "javascript error" => FerriError::evaluation(detail),
     "invalid argument" => FerriError::invalid_argument(method, detail),
     "unknown command" | "unknown method" | "unsupported operation"

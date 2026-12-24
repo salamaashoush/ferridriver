@@ -653,7 +653,7 @@ async fn race_cdp_send<T>(
         let timeout_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
         tokio::time::timeout(duration, fut)
           .await
-          .map_err(|_| FerriError::timeout(format!("cdpSession.send({method})"), timeout_ms))?
+          .map_err(|_| FerriError::call_timeout(format!("cdpSession.send({method})"), timeout_ms))?
       },
       None => fut.await,
     }

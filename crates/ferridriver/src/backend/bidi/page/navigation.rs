@@ -159,7 +159,11 @@ impl BidiPage {
           url,
           wait: Some(ReadinessState::None),
         })
-        .await?;
+        .await
+        .map_err(|error| match error {
+          FerriError::Protocol { message, .. } => FerriError::navigation(url, message),
+          error => error,
+        })?;
       let moved = self.arrived(answer, since, lifecycle).await?;
       Ok(self.navigations.response(moved).await)
     })

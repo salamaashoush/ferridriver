@@ -893,6 +893,7 @@ async fn drives(browser: BrowserType) -> anyhow::Result<()> {
     .map_err(|error| anyhow::anyhow!(error))?;
   Box::pin(ergonomics::strings(&context)).await.context("strings")?;
   Box::pin(ergonomics::answers(&context)).await.context("answers")?;
+  Box::pin(ergonomics::errors(&browser)).await.context("errors")?;
   browser.close().await?;
   Ok(())
 }

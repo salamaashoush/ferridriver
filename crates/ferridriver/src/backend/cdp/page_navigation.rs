@@ -51,7 +51,7 @@ impl CdpPage {
           // Its error page may commit only after whoever comes next has set out.
           self.navigations.failed(&loader, &error);
         }
-        return Err(FerriError::Backend(format!("Navigation failed: {error}")));
+        return Err(FerriError::navigation(url, error));
       }
       // Whoever asks for the main frame next is saved a `Page.getFrameTree`.
       if !answer.frame_id.is_empty() {

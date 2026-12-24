@@ -965,7 +965,7 @@ impl CdpPage {
 
     let message = tokio::time::timeout(Duration::from_secs(30), rx.recv())
       .await
-      .map_err(|_| FerriError::timeout("Tracing.tracingComplete", 30_000))?
+      .map_err(|_| FerriError::timeout("waiting for Tracing.tracingComplete", 30_000))?
       .ok_or_else(|| FerriError::closed("CDP event stream closed before Tracing.tracingComplete"))?;
     let stream = match message.event() {
       Some(CdpEvent::TracingTracingComplete(event)) => event.stream.as_deref(),

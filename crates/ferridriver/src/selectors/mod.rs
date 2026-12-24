@@ -423,7 +423,8 @@ pub async fn query_one(page: &AnyPage, selector: &str, strict: bool, frame_id: O
     }
     if matches.len() > 1 {
       cleanup_tags(page).await;
-      return Err(FerriError::strict(selector, matches.len()));
+      let error = FerriError::strict(selector, matches.len());
+      return Err(matches_named(error, page, selector, frame_id).await);
     }
     // The query_all JS tags the match with `data-fd-sel='0'`; we resolve
     // that tag in the SAME frame so we get an element bound to the right
@@ -557,7 +558,10 @@ pub async fn normalize_selector(page: &AnyPage, selector: &str, frame_id: Option
     Some(fid) => page.evaluate_in_frame(&js, fid).await,
     None => page.evaluate(&js).await,
   };
-  decode_resolve_one(result?, selector)
+  match decode_resolve_one(result?, selector) {
+    Err(error) => Err(matches_named(error, page, selector, frame_id).await),
+    resolved => resolved,
+  }
 }
 
 /// Resolve `selector` to a single element and return the locator
@@ -590,7 +594,10 @@ pub async fn generate_locator(
     Some(fid) => page.evaluate_in_frame(&js, fid).await,
     None => page.evaluate(&js).await,
   };
-  decode_resolve_one(result?, selector)
+  match decode_resolve_one(result?, selector) {
+    Err(error) => Err(matches_named(error, page, selector, frame_id).await),
+    resolved => resolved,
+  }
 }
 
 /// Parse a `strict mode violation: <count>` exception message thrown
@@ -613,6 +620,34 @@ pub fn parse_strict_violation_count<E: std::fmt::Display + ?Sized>(err: &E) -> O
   let tail = tail.trim();
   let digits_end = tail.bytes().take_while(u8::is_ascii_digit).count();
   tail.get(..digits_end)?.parse().ok()
+}
+
+/// Has a strict-mode violation of `selector` say what it matched, as
+/// Playwright's does. The engine tells, which writes that very message.
+/// What it cannot tell any more is left out; other errors pass through.
+pub async fn matches_named(error: FerriError, page: &AnyPage, selector: &str, frame_id: Option<&str>) -> FerriError {
+  let FerriError::StrictModeViolation {
+    selector: shown, count, ..
+  } = error
+  else {
+    return error;
+  };
+  let elements = matched_elements(page, selector, frame_id).await.unwrap_or_default();
+  FerriError::strict(crate::locator_generator::as_locator(&shown), count).with_elements(elements)
+}
+
+async fn matched_elements(page: &AnyPage, selector: &str, frame_id: Option<&str>) -> Result<Vec<String>> {
+  ensure_devtools_support(page, frame_id).await?;
+  let js = format!(
+    "(() => {{ try {{ window.__fd.querySelector(window.__fd.parseSelector({}), document, true); return []; }} \
+     catch (error) {{ return error.message.split('\\n').slice(1).map(line => line.trim()).filter(line => line); }} }})()",
+    serde_json::Value::from(selector)
+  );
+  let told = match frame_id {
+    Some(id) => page.evaluate_in_frame(&js, id).await?,
+    None => page.evaluate(&js).await?,
+  };
+  Ok(told.map(serde_json::from_value).transpose()?.unwrap_or_default())
 }
 
 /// Set the element highlights `frame_id` shows to exactly `entries`

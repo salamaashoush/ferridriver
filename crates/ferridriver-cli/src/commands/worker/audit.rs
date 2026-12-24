@@ -87,7 +87,7 @@ pub(super) async fn handle_audit(state: Arc<WorkerState>, job_id: u64, raw_args:
   let outcome = match job.timeout_ms {
     Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), run_fut).await {
       Ok(res) => res,
-      Err(_) => Err(ferridriver::FerriError::timeout("worker.audit", ms)),
+      Err(_) => Err(ferridriver::FerriError::call_timeout("worker.audit", ms)),
     },
     None => run_fut.await,
   };

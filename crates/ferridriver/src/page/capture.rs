@@ -85,7 +85,7 @@ impl Page {
     let timeout = opts.timeout.unwrap_or_else(|| self.default_timeout());
     let bytes = crate::operation_budget::scoped(
       timeout,
-      || "screenshot".into(),
+      || "taking a screenshot".into(),
       Box::pin(crate::screenshotter::screenshot_page(self, &opts)),
     )
     .await?;

@@ -117,7 +117,7 @@ macro_rules! retry_resolve {
                 // time has already run out.
                 if __expired() {
                   break 'retry ::std::result::Result::Err(
-                    $crate::error::FerriError::timeout(__op_name.to_string(), __resolved_timeout)
+                    $crate::error::FerriError::call_timeout(__op_name.to_string(), __resolved_timeout)
                       .with_call_log(__call_log.into_vec()),
                   );
                 }
@@ -245,10 +245,15 @@ macro_rules! retry_resolve {
                     if let ::std::option::Option::Some(__count) =
                       $crate::selectors::parse_strict_violation_count(&__err)
                     {
-                      break 'retry ::std::result::Result::Err($crate::error::FerriError::strict(
-                        $self.selector.clone(),
-                        __count,
-                      ));
+                      break 'retry ::std::result::Result::Err(
+                        $crate::selectors::matches_named(
+                          $crate::error::FerriError::strict($self.selector.clone(), __count),
+                          $page,
+                          &__rsel,
+                          __frame_id,
+                        )
+                        .await,
+                      );
                     }
                     // Otherwise: element not found this iteration; retry until deadline.
                   },
@@ -1122,9 +1127,9 @@ impl Locator {
               .await;
           }
           if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-            return Err(crate::error::FerriError::timeout(op, timeout).with_call_log(call_log()));
+            return Err(crate::error::FerriError::call_timeout(op, timeout).with_call_log(call_log()));
           }
-          let evaluated: Result<(Option<serde_json::Value>, String)> = async {
+          let evaluated: Result<Result<Option<serde_json::Value>>> = async {
             let (frame, selector) = self.resolved().await?;
             let parts_json = selectors::build_parts_json(&selectors::parse(&selector)?);
             let inner = frame.page().inner();
@@ -1135,14 +1140,18 @@ impl Locator {
             } else {
               inner.evaluate_in_frame(&js, frame.id()).await
             }?;
-            Ok((raw, selector))
+            let frame_id = (!frame.is_main_frame()).then(|| &**frame.id());
+            Ok(match selectors::decode_read_result(raw, &selector) {
+              Err(error) => Err(selectors::matches_named(error, inner, &selector, frame_id).await),
+              read => read,
+            })
           }
           .await;
           match evaluated {
             // What the page answered is settled: a value, a breach of strict
             // mode, or an element the read rejects. Only no match waits.
-            Ok((raw, selector)) => {
-              if let Some(value) = selectors::decode_read_result(raw, &selector)? {
+            Ok(read) => {
+              if let Some(value) = read? {
                 return Ok(value);
               }
             },

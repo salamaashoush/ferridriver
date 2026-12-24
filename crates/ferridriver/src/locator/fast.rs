@@ -366,7 +366,7 @@ impl Locator {
           let mut cached_parts = None;
           loop {
             if expired() {
-              return Err(crate::error::FerriError::timeout("fill", timeout));
+              return Err(crate::error::FerriError::call_timeout("fill", timeout));
             }
             crate::locator_handler::perform_checkpoint(self.frame.page()).await;
             self.backoff_pause(idx, deadline).await;
@@ -387,10 +387,7 @@ impl Locator {
             };
             let answer = parse_fill_reply(&raw);
             if let Some(count) = answer.strict {
-              return Err(crate::error::FerriError::strict(
-                self.selector.clone(),
-                usize::try_from(count).unwrap_or(2),
-              ));
+              return Err(self.strict_violation(count).await);
             }
             if let Some(error) = answer.error {
               return Err(crate::error::FerriError::backend(error));
@@ -616,6 +613,16 @@ impl Locator {
     .await
   }
 
+  /// The page found `count` elements where one was asked for.
+  pub(crate) async fn strict_violation(&self, count: u64) -> crate::error::FerriError {
+    let error = crate::error::FerriError::strict(&self.selector, usize::try_from(count).unwrap_or(usize::MAX));
+    let Ok((frame, selector)) = self.resolved().await else {
+      return error;
+    };
+    let frame_id = (!frame.is_main_frame()).then(|| &**frame.id());
+    crate::selectors::matches_named(error, frame.page().inner(), &selector, frame_id).await
+  }
+
   async fn eval_pointer_prep(
     &self,
     rframe: &crate::frame::Frame,
@@ -660,10 +667,7 @@ impl Locator {
       .and_then(|s| serde_json::from_str(s).ok())
       .unwrap_or_default();
     if let Some(count) = parsed.strict {
-      return Err(crate::error::FerriError::strict(
-        self.selector.clone(),
-        usize::try_from(count).unwrap_or(2),
-      ));
+      return Err(self.strict_violation(count).await);
     }
     if let Some(msg) = parsed.invalid {
       return Err(crate::error::FerriError::invalid_argument("element", msg));
@@ -730,7 +734,7 @@ impl Locator {
           let mut cached_parts = None;
           loop {
             if expired() {
-              return Err(crate::error::FerriError::timeout(op_name, timeout));
+              return Err(crate::error::FerriError::call_timeout(op_name, timeout));
             }
             crate::locator_handler::perform_checkpoint(self.frame.page()).await;
             self.backoff_pause(idx, deadline).await;

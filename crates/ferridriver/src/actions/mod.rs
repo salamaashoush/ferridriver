@@ -579,7 +579,7 @@ pub async fn wait_for_actionable(element: &AnyElement, page: &AnyPage) -> Result
 
   loop {
     if tokio::time::Instant::now() >= deadline {
-      return Err(FerriError::timeout("element not actionable", 5_000));
+      return Err(FerriError::timeout("waiting for the element to be actionable", 5_000));
     }
 
     let val = element
@@ -632,7 +632,7 @@ pub async fn wait_for_states(element: &AnyElement, page: &AnyPage, states: &[&st
 
   loop {
     if tokio::time::Instant::now() >= deadline {
-      return Err(FerriError::timeout("element not actionable", 5_000));
+      return Err(FerriError::timeout("waiting for the element to be actionable", 5_000));
     }
 
     let val = element

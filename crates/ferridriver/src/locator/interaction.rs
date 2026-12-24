@@ -972,10 +972,7 @@ impl Locator {
           .and_then(|answer| answer.get("strict"))
           .and_then(serde_json::Value::as_u64)
         {
-          return Err(crate::error::FerriError::strict(
-            self.selector.clone(),
-            usize::try_from(count).unwrap_or(usize::MAX),
-          ));
+          return Err(self.strict_violation(count).await);
         }
         // No frame, no engine or no document to ask: nothing is attached.
         if matches!(

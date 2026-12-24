@@ -1120,10 +1120,10 @@ impl DevToolsTracingHandle {
     let stream_handle: Option<String> = loop {
       let remaining = deadline
         .checked_duration_since(tokio::time::Instant::now())
-        .ok_or_else(|| FerriError::timeout("Tracing.tracingComplete", 30_000))?;
+        .ok_or_else(|| FerriError::timeout("waiting for Tracing.tracingComplete", 30_000))?;
       let message = tokio::time::timeout(remaining, self.events_rx.recv())
         .await
-        .map_err(|_| FerriError::timeout("Tracing.tracingComplete", 30_000))?
+        .map_err(|_| FerriError::timeout("waiting for Tracing.tracingComplete", 30_000))?
         .ok_or_else(|| FerriError::closed("CDP event stream closed before Tracing.tracingComplete"))?;
       match message.event() {
         Some(CdpEvent::TracingDataCollected(event)) => collected_events.extend(event.value.iter().cloned()),
@@ -1336,7 +1336,7 @@ async fn attached_session(
   };
   tokio::time::timeout(Duration::from_secs(30), attached)
     .await
-    .map_err(|_| FerriError::timeout(format!("auto-attach of target {target}"), 30_000))?
+    .map_err(|_| FerriError::timeout(format!("waiting for target {target} to be attached"), 30_000))?
 }
 
 mod launch;
