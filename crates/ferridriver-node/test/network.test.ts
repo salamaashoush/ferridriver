@@ -382,7 +382,7 @@ for (const backend of BACKENDS) {
     });
 
     it("request.existingResponse() returns the received response without waiting (1.59)", async () => {
-      const resp = await page.goto("data:text/html,<title>existing</title>");
+      const resp = await page.goto(`${baseUrl}/landed`);
       const req = resp!.request();
       const existing = await req.existingResponse();
       expect(existing).not.toBeNull();

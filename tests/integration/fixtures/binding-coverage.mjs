@@ -197,9 +197,11 @@ ok('page.stopScreencast', true);
 // predicates get a URL.
 {
   const sReq = page.waitForRequest('**/SMARK').catch(() => null);
-  const sResp = page.waitForResponse(r => r.url().startsWith('data:text/html') && r.status() === 200).catch(() => null);
+  const wf = 'https://localhost:1/WF';
+  await page.route(wf, (r) => r.fulfill({ contentType: 'text/html', body: '<title>WF</title><img src="/SMARK">' }));
+  const sResp = page.waitForResponse(r => r.url() === wf && r.status() === 200).catch(() => null);
   const sEv = page.waitForEvent('load').catch(() => null);
-  await page.goto('data:text/html,<title>WF</title><img src="https://localhost:1/SMARK">');
+  await page.goto(wf);
   const rq = await sReq;
   ok('page.waitForRequest(string)', !!rq && rq.url().includes('SMARK'));
   const rs = await sResp;
