@@ -490,7 +490,7 @@ impl BidiPage {
       .call_in_frames(&js, &[LocalValue::Channel(ChannelValue::new(BINDING_CHANNEL))])
       .await;
 
-    self.exposed_fns.write().await.insert(name.to_string(), binding);
+    self.exposed_fns.insert(name, binding);
     Ok(())
   }
 
@@ -503,7 +503,7 @@ impl BidiPage {
   /// fails.
   pub async fn expose_callback(&self, name: &str, binding: crate::backend::PageBinding) -> Result<()> {
     self.ensure_binding_controller(false).await?;
-    self.exposed_fns.write().await.insert(name.to_string(), binding);
+    self.exposed_fns.insert(name, binding);
     Ok(())
   }
 
@@ -515,7 +515,7 @@ impl BidiPage {
   /// controller fails.
   pub async fn expose_context_callback(&self, name: &str, binding: crate::backend::PageBinding) -> Result<()> {
     self.ensure_binding_controller(true).await?;
-    self.exposed_fns.write().await.insert(name.to_string(), binding);
+    self.exposed_fns.insert(name, binding);
     Ok(())
   }
 
@@ -557,7 +557,7 @@ impl BidiPage {
   }
 
   pub async fn remove_callback(&self, name: &str) {
-    self.exposed_fns.write().await.remove(name);
+    self.exposed_fns.remove(name);
   }
 
   /// Install the controller in every document of this page, present and
@@ -600,7 +600,7 @@ impl BidiPage {
   /// Returns an error when `script.removePreloadScript` fails. Removing the global from each frame
   /// is best effort.
   pub async fn remove_exposed_function(&self, name: &str) -> Result<()> {
-    self.exposed_fns.write().await.remove(name);
+    self.exposed_fns.remove(name);
     let preload = format!("binding:{name}");
     let on_context = self.session.scopes.take_preload(&self.user_context, &preload);
     for script in [self.take_exposed_script(&preload), on_context].into_iter().flatten() {

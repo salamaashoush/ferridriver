@@ -403,7 +403,7 @@ impl CdpBrowser {
       utility_contexts: Arc::default(),
       frame_contexts_notify: Arc::new(tokio::sync::Notify::new()),
       renderers: Arc::default(),
-      exposed_fns: Arc::new(tokio::sync::RwLock::new(FxHashMap::default())),
+      exposed_fns: Arc::default(),
       binding_initialized: Arc::new(tokio::sync::Mutex::new(false)),
       routes: Arc::new(tokio::sync::RwLock::new(Vec::new())),
       fetch: Arc::default(),

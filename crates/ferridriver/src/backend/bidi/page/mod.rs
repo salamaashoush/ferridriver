@@ -197,7 +197,10 @@ pub struct BidiPageInner {
   routes: Arc<RwLock<Vec<crate::route::RegisteredRoute>>>,
   intercept_ids: Arc<RwLock<Vec<String>>>,
   preload_scripts: Arc<RwLock<rustc_hash::FxHashSet<String>>>,
-  exposed_fns: Arc<RwLock<FxHashMap<String, crate::backend::PageBinding>>>,
+  /// The extra headers the page was given. The protocol replaces them as a
+  /// whole, so whoever adds one for a while has to know the others.
+  extra_headers: std::sync::Mutex<Vec<ferridriver_bidi_proto::network::Header>>,
+  exposed_fns: Arc<crate::backend::ExposedBindings>,
   /// Whether `__playwright__binding__controller__` is installed, the way
   /// functions passed as arguments call back.
   binding_controller: Arc<tokio::sync::Mutex<bool>>,
@@ -403,7 +406,8 @@ impl BidiPage {
       routes: Arc::new(RwLock::new(Vec::new())),
       intercept_ids: Arc::new(RwLock::new(Vec::new())),
       preload_scripts: Arc::default(),
-      exposed_fns: Arc::new(RwLock::new(FxHashMap::default())),
+      extra_headers: std::sync::Mutex::default(),
+      exposed_fns: Arc::default(),
       binding_controller: Arc::new(tokio::sync::Mutex::new(false)),
       injected_script: Arc::new(InjectedScriptManager::new()),
       nav_request_slot: crate::network::NavRequestSlot::new(),

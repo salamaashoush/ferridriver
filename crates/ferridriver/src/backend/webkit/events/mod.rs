@@ -122,16 +122,11 @@ pub fn attach_listeners(
   let emitter_frame = emitter.clone();
   page.shared.register_emitter_bridges();
 
-  let (binding_tx, mut binding_rx) = tokio::sync::mpsc::unbounded_channel::<futures::future::BoxFuture<'static, ()>>();
-  let mut binding_worker = tokio::task::JoinSet::new();
-  binding_worker.spawn(async move {
-    while let Some(call) = binding_rx.recv().await {
-      call.await;
-    }
-  });
+  let (binding_calls, answer_calls) = crate::backend::BindingCalls::new();
+  tokio::spawn(answer_calls);
   let ctx = TargetListenerCtx {
     last_logged: dispatch::LastLogged::default(),
-    binding_tx,
+    binding_calls,
     target_swap: page.target_swap(),
     emitter,
     emitter_frame,
@@ -162,7 +157,6 @@ pub fn attach_listeners(
   let provisional: ProvisionalSlot = Arc::new(tokio::sync::Mutex::new(None));
   let page = page.clone();
   tokio::spawn(async move {
-    let _binding_worker = binding_worker;
     loop {
       tokio::select! {
         ev = target_rx.recv() => match ev {
@@ -358,7 +352,7 @@ async fn handle_committed_provisional_target(
 /// dispatch so handlers always send on the current session, even after
 /// a provisional-target commit swap (cross-process navigation).
 struct TargetListenerCtx {
-  binding_tx: tokio::sync::mpsc::UnboundedSender<futures::future::BoxFuture<'static, ()>>,
+  binding_calls: crate::backend::BindingCalls,
   target_swap: Arc<arc_swap::ArcSwap<super::connection::Session>>,
   emitter: crate::events::EventEmitter,
   emitter_frame: crate::events::EventEmitter,
@@ -393,7 +387,7 @@ struct TargetListenerCtx {
   /// is dispatched here (not from a separate task pinned to one target
   /// session) so exposed functions keep working after a cross-process
   /// navigation swaps the live target — the main listener follows the swap.
-  exposed_fns: Arc<tokio::sync::RwLock<rustc_hash::FxHashMap<String, crate::backend::PageBinding>>>,
+  exposed_fns: Arc<crate::backend::ExposedBindings>,
   /// Owning page's proxy id — stamped on every captured `Request` as
   /// its `page_guid` for context-level page attribution.
   page_proxy_id: Arc<str>,
@@ -441,7 +435,7 @@ async fn handle_binding_called(ctx: &TargetListenerCtx, event: BindingCalledEven
 
   let exposed = Arc::clone(&ctx.exposed_fns);
   let target_swap = Arc::clone(&ctx.target_swap);
-  let _ = ctx.binding_tx.send(Box::pin(async move {
+  ctx.binding_calls.push(async move {
     let Some(deliver_js) = crate::backend::answer_binding(&exposed, source, &event.argument).await else {
       return;
     };
@@ -456,7 +450,7 @@ async fn handle_binding_called(ctx: &TargetListenerCtx, event: BindingCalledEven
     if let Err(error) = target_swap.load().send(&settle).await {
       tracing::debug!(%error, "the caller of an exposed function is gone");
     }
-  }));
+  });
 }
 
 /// Main-document commit bookkeeping for `Page.frameNavigated`. Only

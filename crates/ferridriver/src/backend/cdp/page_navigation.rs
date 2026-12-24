@@ -3,7 +3,7 @@
 use ferridriver_cdp_proto::heap_profiler::CollectGarbage;
 use ferridriver_cdp_proto::page::{
   BringToFront, CaptureScreenshot, CaptureScreenshotFormat, GetNavigationHistory, Navigate, NavigateToHistoryEntry,
-  Reload, Viewport,
+  ReferrerPolicy, Reload, Viewport,
 };
 
 use super::*;
@@ -103,6 +103,8 @@ impl CdpPage {
       .send_typed(&Navigate {
         url,
         referrer: referer,
+        // The caller named it, so no policy may shorten or drop it.
+        referrer_policy: referer.map(|_| ReferrerPolicy::UnsafeUrl),
         ..Navigate::default()
       })
       .await?;

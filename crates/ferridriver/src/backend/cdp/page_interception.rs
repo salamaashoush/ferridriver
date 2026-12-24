@@ -91,15 +91,6 @@ impl CdpPage {
     if called.name != BINDING.name {
       return None;
     }
-    let payload: serde_json::Value = serde_json::from_str(&called.payload).unwrap_or_default();
-    let fn_name = payload.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let seq = payload.get("seq").and_then(serde_json::Value::as_u64).unwrap_or(0);
-    let args: Vec<serde_json::Value> = payload
-      .get("args")
-      .and_then(|v| v.as_array())
-      .cloned()
-      .unwrap_or_default();
-
     // Resolve the calling frame from the event's execution context:
     // iframe callers arrive on their own (default) context. Unmapped
     // contexts (isolated worlds, workers) fall back to the main frame.
@@ -109,9 +100,7 @@ impl CdpPage {
       .find_map(|(frame, &context)| (context == ctx_id).then(|| frame.clone()))
       .unwrap_or_else(|| main_frame_id.to_string());
     Some(BindingCall {
-      fn_name,
-      seq,
-      args,
+      payload: called.payload.clone(),
       ctx_id,
       source: crate::events::BindingSource {
         context: String::new(),
@@ -122,64 +111,25 @@ impl CdpPage {
     })
   }
 
-  /// Invoke one exposed binding and hand its result back to the page.
-  ///
-  /// Called from the serial dispatch task, and it drives the callback up
-  /// to its FIRST SUSPENSION there before handing the rest off. That is
-  /// the whole trick: whatever a callback does synchronously (the common
-  /// case — `page.exposeFunction('log', msg => log.push(msg))` enqueues
-  /// its VM job on first poll) happens in wire order, while a callback
-  /// that awaits does not block the calls behind it. Awaiting each
-  /// callback to completion instead deadlocks the WebSocket router,
-  /// whose handler evaluates into the page and thereby provokes the NEXT
-  /// binding call before it returns.
-  pub(super) async fn run_binding_call(
+  /// Run the callback a page called and settle the call in the context it
+  /// came from: each frame has its own `__fd_bc` controller, and delivering
+  /// to the main frame's would leave an iframe's promise pending forever.
+  pub(super) async fn answer_call(
     call: BindingCall,
-    fns: &Arc<tokio::sync::RwLock<FxHashMap<String, crate::backend::PageBinding>>>,
-    transport: &Arc<CdpTransport>,
-    session_id: Option<&Arc<str>>,
+    exposed: &crate::backend::ExposedBindings,
+    transport: &CdpTransport,
+    session_id: Option<&str>,
   ) {
-    let BindingCall {
-      fn_name,
-      seq,
-      args,
-      ctx_id,
-      source,
-    } = call;
-    // Resolve in the CALLING context — each frame has its own
-    // `__fd_bc` controller; delivering to the main frame's default
-    // context would leave an iframe caller's promise pending forever.
-    let deliver = {
-      let transport = Arc::clone(transport);
-      let sid = session_id.cloned();
-      move |deliver_js: String| {
-        tokio::spawn(async move {
-          let evaluate = Evaluate {
-            expression: &deliver_js,
-            context_id: Some(ctx_id),
-            ..Evaluate::default()
-          };
-          let _ = transport.send(sid.as_deref(), &evaluate).await;
-        });
-      }
-    };
-    let Some(callback) = fns.read().await.get(&fn_name).cloned() else {
-      deliver(crate::backend::binding_settle_js(
-        seq,
-        &Err(format!("Function not found: {fn_name}")),
-      ));
+    let Some(settle) = crate::backend::answer_binding(exposed, call.source, &call.payload).await else {
       return;
     };
-    let resolve_js = move |result: &std::result::Result<String, String>| crate::backend::binding_settle_js(seq, result);
-    let mut fut = Box::pin(callback(source, args));
-    match futures::poll!(fut.as_mut()) {
-      std::task::Poll::Ready(result) => deliver(resolve_js(&result)),
-      std::task::Poll::Pending => {
-        tokio::spawn(async move {
-          let result = fut.await;
-          deliver(resolve_js(&result));
-        });
-      },
+    let evaluate = Evaluate {
+      expression: &settle,
+      context_id: Some(call.ctx_id),
+      ..Evaluate::default()
+    };
+    if let Err(error) = transport.send(session_id, &evaluate).await {
+      tracing::debug!(%error, "the caller of an exposed function is gone");
     }
   }
 
@@ -189,7 +139,7 @@ impl CdpPage {
   /// or in the current frames fails.
   pub async fn expose_binding(&self, name: &str, binding: crate::backend::PageBinding) -> Result<()> {
     self.ensure_binding_channel().await?;
-    self.exposed_fns.write().await.insert(name.to_string(), binding);
+    self.exposed_fns.insert(name, binding);
     let register_js = format!("globalThis.__fd_bc.add('{}')", crate::backend::js_escape(name));
     let script = self.add_init_script(&register_js).await?;
     if let Some(earlier) = self.exposed_by_script(name, script) {
@@ -219,7 +169,7 @@ impl CdpPage {
         *initialized = true;
       }
     }
-    self.exposed_fns.write().await.insert(name.to_string(), binding);
+    self.exposed_fns.insert(name, binding);
     let register_js = format!("globalThis.__fd_bc.add('{}')", crate::backend::js_escape(name));
     let script = self.add_init_script(&register_js).await?;
     if let Some(earlier) = self.exposed_by_script(name, script) {
@@ -247,7 +197,7 @@ impl CdpPage {
   /// Returns an error if the binding channel cannot be set up.
   pub async fn expose_callback(&self, name: &str, binding: crate::backend::PageBinding) -> Result<()> {
     self.ensure_binding_channel().await?;
-    self.exposed_fns.write().await.insert(name.to_string(), binding);
+    self.exposed_fns.insert(name, binding);
     Ok(())
   }
 
@@ -262,19 +212,19 @@ impl CdpPage {
         *initialized = true;
       }
     }
-    self.exposed_fns.write().await.insert(name.to_string(), binding);
+    self.exposed_fns.insert(name, binding);
     Ok(())
   }
 
   pub async fn remove_callback(&self, name: &str) {
-    self.exposed_fns.write().await.remove(name);
+    self.exposed_fns.remove(name);
   }
 
   /// # Errors
   ///
   /// Returns an error if removing the binding from the current frames, or from the documents to come, fails.
   pub async fn remove_exposed_function(&self, name: &str) -> Result<()> {
-    self.exposed_fns.write().await.remove(name);
+    self.exposed_fns.remove(name);
     if let Some(script) = self.take_exposed_script(name) {
       self.remove_init_script(&script).await?;
     }
@@ -963,7 +913,7 @@ mod interception_guard_tests {
       utility_contexts: Arc::default(),
       frame_contexts_notify: Arc::new(tokio::sync::Notify::new()),
       renderers: Arc::default(),
-      exposed_fns: Arc::new(tokio::sync::RwLock::new(FxHashMap::default())),
+      exposed_fns: Arc::default(),
       binding_initialized: Arc::new(tokio::sync::Mutex::new(false)),
       routes: Arc::new(tokio::sync::RwLock::new(Vec::new())),
       fetch: Arc::default(),

@@ -114,7 +114,7 @@ impl WebKitPage {
   /// when evaluating that script with `Runtime.evaluate` fails or throws.
   pub async fn expose_binding(&self, name: &str, binding: crate::backend::PageBinding) -> Result<()> {
     self.ensure_binding_channel().await?;
-    self.exposed_fns.write().await.insert(name.to_string(), binding);
+    self.exposed_fns.insert(name, binding);
     let register_js = format!("globalThis.__fd_bc.add('{}')", crate::backend::js_escape(name));
     let script = self.add_init_script(&register_js).await?;
     if let Some(earlier) = self.exposed_by_script(name, script) {
@@ -151,7 +151,7 @@ impl WebKitPage {
         .add_init_script(crate::backend::common::BINDING_CONTROLLER_JS)
         .await?;
     }
-    self.exposed_fns.write().await.insert(name.to_string(), binding);
+    self.exposed_fns.insert(name, binding);
     let register_js = format!("globalThis.__fd_bc.add('{}')", crate::backend::js_escape(name));
     let script = self.add_init_script(&register_js).await?;
     if let Some(earlier) = self.exposed_by_script(name, script) {
@@ -173,7 +173,7 @@ impl WebKitPage {
   /// Returns an error when the `Page.setBootstrapScript` command fails. Removing the function from
   /// the documents there are is best effort.
   pub async fn remove_exposed_function(&self, name: &str) -> Result<()> {
-    self.exposed_fns.write().await.remove(name);
+    self.exposed_fns.remove(name);
     if let Some(script) = self.take_exposed_script(name) {
       self.remove_init_script(&script).await?;
     }
@@ -222,7 +222,7 @@ impl WebKitPage {
   /// with `Runtime.evaluate`).
   pub async fn expose_callback(&self, name: &str, binding: crate::backend::PageBinding) -> Result<()> {
     self.ensure_binding_channel().await?;
-    self.exposed_fns.write().await.insert(name.to_string(), binding);
+    self.exposed_fns.insert(name, binding);
     Ok(())
   }
 
@@ -237,12 +237,12 @@ impl WebKitPage {
         .add_init_script(crate::backend::common::BINDING_CONTROLLER_JS)
         .await?;
     }
-    self.exposed_fns.write().await.insert(name.to_string(), binding);
+    self.exposed_fns.insert(name, binding);
     Ok(())
   }
 
   pub async fn remove_callback(&self, name: &str) {
-    self.exposed_fns.write().await.remove(name);
+    self.exposed_fns.remove(name);
   }
 
   /// Whether the exposed-function binding channel has been initialised.

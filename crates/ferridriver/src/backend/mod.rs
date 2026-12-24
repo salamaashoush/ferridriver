@@ -61,7 +61,7 @@ pub use shared_page::SharedPageState;
 pub use any_browser::AnyBrowser;
 pub use any_element::AnyElement;
 pub use any_page::{AnyPage, element_from_remote, element_handle_remote};
-pub(crate) use binding::{ExposedBindings, PageBinding, answer_binding, binding_settle_js};
+pub(crate) use binding::{BindingCalls, ExposedBindings, PageBinding, answer_binding};
 pub(crate) use media::{DEFAULT_COLOR_SCHEME, SharedMediaEmulation};
 pub(crate) use popups::{
   BarrierPasses, CreateLedger, PopupClaim, PopupTaps, PopupWatch, PopupsInFlight, push_opened, push_popup,

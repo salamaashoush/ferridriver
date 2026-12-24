@@ -64,15 +64,8 @@ impl JugglerPage {
   pub(super) fn listen(&self, mut events: UnboundedReceiver<JugglerEvent>) {
     self.shared.register_emitter_bridges();
     let page = self.clone();
-    // A callback may take its time, and may wait for what the page tells
-    // next.
-    let (calls, mut called) = tokio::sync::mpsc::unbounded_channel();
-    let answering = self.clone();
-    tokio::spawn(async move {
-      while let Some(call) = called.recv().await {
-        answering.binding_called(call).await;
-      }
-    });
+    let (calls, answer_calls) = crate::backend::BindingCalls::new();
+    tokio::spawn(answer_calls);
     let mut heard = self.heard.subscribe();
     tokio::spawn(async move {
       // Nothing holds back a page the browser opens, so what it tells is
@@ -95,7 +88,8 @@ impl JugglerPage {
         match event {
           JugglerEvent::PageBindingCalled(call) => {
             if !page.told_in_world(&call) {
-              let _ = calls.send(call);
+              let page = page.clone();
+              calls.push(async move { page.binding_called(call).await });
             }
           },
           event => page.handle(event).await,

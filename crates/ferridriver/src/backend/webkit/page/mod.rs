@@ -186,7 +186,7 @@ pub struct WebKitPageInner {
   /// back through these callbacks with the calling frame's
   /// `BindingSource` (plain exposed functions are wrapped source-less
   /// by `AnyPage::expose_function`).
-  pub(crate) exposed_fns: Arc<tokio::sync::RwLock<rustc_hash::FxHashMap<String, crate::backend::PageBinding>>>,
+  pub(crate) exposed_fns: Arc<crate::backend::ExposedBindings>,
   /// Idempotent latch for the `Runtime.addBinding` + listener setup.
   binding_initialized: Arc<AtomicBool>,
   /// Held while the channel installs, so a concurrent caller waits for
@@ -404,7 +404,7 @@ impl WebKitPage {
         popup_paused: Arc::new(AtomicBool::new(false)),
         engine_injected: Arc::default(),
         global_object_id: Arc::new(std::sync::Mutex::new(None)),
-        exposed_fns: Arc::new(tokio::sync::RwLock::new(rustc_hash::FxHashMap::default())),
+        exposed_fns: Arc::default(),
         binding_initialized: Arc::new(AtomicBool::new(false)),
         binding_install: Arc::new(tokio::sync::Mutex::new(())),
         init_scripts: Arc::new(tokio::sync::Mutex::new(Vec::new())),

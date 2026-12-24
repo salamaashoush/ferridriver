@@ -651,16 +651,16 @@ impl CdpPage {
   }
 
   pub(super) fn context_observer(&self) -> transport::FrameStateObserver {
-    let (binding_tx, mut binding_rx) = tokio::sync::mpsc::unbounded_channel::<BindingCall>();
+    let (calls, answer_calls) = crate::backend::BindingCalls::new();
     let transport = Arc::downgrade(&self.transport);
-    let exposed_fns = Arc::clone(&self.exposed_fns);
+    let exposed = Arc::clone(&self.exposed_fns);
     let session_id = self.session_id.clone();
-    let worker = tokio::spawn(async move {
-      while let Some(call) = binding_rx.recv().await {
-        let Some(transport) = transport.upgrade() else { break };
-        Self::run_binding_call(call, &exposed_fns, &transport, session_id.as_ref()).await;
-      }
-    });
+    let worker = tokio::spawn(answer_calls);
+    let called = move |call| {
+      let Some(transport) = transport.upgrade() else { return };
+      let (exposed, session_id) = (Arc::clone(&exposed), session_id.clone());
+      calls.push(async move { Self::answer_call(call, &exposed, &transport, session_id.as_deref()).await });
+    };
     self
       .listener_tasks
       .lock()
@@ -672,7 +672,7 @@ impl CdpPage {
     let target = Arc::clone(&self.target_id);
     Arc::new(move |message| {
       if let Some(event) = message.event() {
-        Self::handle_tracker_event(event, &contexts, &utility, &notify, &target, &binding_tx);
+        Self::handle_tracker_event(event, &contexts, &utility, &notify, &target, &called);
       }
     })
   }
@@ -683,7 +683,7 @@ impl CdpPage {
     utility_contexts: &Arc<std::sync::RwLock<FxHashMap<String, i64>>>,
     contexts_notify: &Arc<tokio::sync::Notify>,
     target_id: &Arc<str>,
-    binding_tx: &tokio::sync::mpsc::UnboundedSender<BindingCall>,
+    called: &impl Fn(BindingCall),
   ) {
     match event {
       CdpEvent::RuntimeExecutionContextCreated(ev) => {
@@ -725,10 +725,11 @@ impl CdpPage {
           .unwrap_or_else(std::sync::PoisonError::into_inner)
           .clear();
       },
-      CdpEvent::RuntimeBindingCalled(called) => {
+      CdpEvent::RuntimeBindingCalled(event) => {
         let contexts = frame_contexts.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(call) = Self::parse_binding_called(called, &contexts, target_id) {
-          let _ = binding_tx.send(call);
+        if let Some(call) = Self::parse_binding_called(event, &contexts, target_id) {
+          drop(contexts);
+          called(call);
         }
       },
       CdpEvent::PageFrameDetached(ev) => {

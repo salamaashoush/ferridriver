@@ -682,7 +682,7 @@ pub struct CdpPageInner {
   frame_contexts_notify: Arc<tokio::sync::Notify>,
   /// Registered exposed binding callbacks (source-aware; plain exposed
   /// functions are wrapped by `AnyPage::expose_function`).
-  pub exposed_fns: Arc<tokio::sync::RwLock<FxHashMap<String, crate::backend::PageBinding>>>,
+  pub(crate) exposed_fns: Arc<crate::backend::ExposedBindings>,
   /// Guards one-time bootstrap of the `__fd_bc` binding channel. A
   /// `Mutex<bool>` (not an `AtomicBool`): concurrent
   /// `exposeFunction`/`exposeBinding`/`routeWebSocket` callers must SERIALIZE
@@ -833,9 +833,8 @@ impl std::ops::Deref for CdpPageInner {
 /// One page-side call of an exposed binding, parsed in the tracker loop
 /// and handed to the serial dispatch task in wire order.
 struct BindingCall {
-  fn_name: String,
-  seq: u64,
-  args: Vec<serde_json::Value>,
+  /// What the `__fd_bc` controller sent.
+  payload: String,
   /// Execution context the call came from; the result is delivered back
   /// into it, not the main frame's.
   ctx_id: i64,

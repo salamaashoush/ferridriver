@@ -155,11 +155,11 @@ impl JugglerPage {
   /// context. The page is told nothing: with a dialog open it would not
   /// answer.
   pub async fn inherit_binding(&self, name: &str, binding: PageBinding) {
-    self.bindings.write().await.insert(name.to_string(), binding);
+    self.bindings.insert(name, binding);
   }
 
   pub async fn remove_callback(&self, name: &str) {
-    self.bindings.write().await.remove(name);
+    self.bindings.remove(name);
   }
 
   /// # Errors
@@ -181,8 +181,7 @@ impl JugglerPage {
     Ok(())
   }
 
-  /// A page called an exposed function. Calls are answered in the order
-  /// they were made in.
+  /// A page called an exposed function.
   pub(super) async fn binding_called(&self, event: BindingCalledEvent) {
     let (true, Some(payload)) = (event.name == BINDING, event.payload.as_str()) else {
       return;

@@ -619,7 +619,9 @@ impl BidiPage {
       .iter()
       .map(|(name, value)| Header::new(name.as_str(), value.as_str()))
       .collect();
-    self.send_extra_headers(&headers).await
+    self.send_extra_headers(&headers).await?;
+    *self.known_extra_headers() = headers;
+    Ok(())
   }
 
   /// Called from [`crate::BrowserContext::clear_permissions`]. Resets every

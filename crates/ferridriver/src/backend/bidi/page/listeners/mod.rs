@@ -74,14 +74,8 @@ impl BidiPage {
       Arc::clone(&self.network),
       Arc::clone(&self.shared.scoped_secrets),
     ));
-    let (binding_tx, mut binding_rx) =
-      tokio::sync::mpsc::unbounded_channel::<futures::future::BoxFuture<'static, ()>>();
-    let binding_worker = tokio::spawn(async move {
-      while let Some(call) = binding_rx.recv().await {
-        call.await;
-      }
-    });
-    self.track_listener(binding_worker.abort_handle());
+    let (binding_calls, answer_calls) = crate::backend::BindingCalls::new();
+    self.track_listener(tokio::spawn(answer_calls).abort_handle());
 
     let event_loop = PageEventLoop {
       page: self.clone(),
@@ -89,7 +83,7 @@ impl BidiPage {
       network_log,
       dialog_log,
       tracker,
-      binding_tx,
+      binding_calls,
       child_frames: FxHashMap::default(),
     };
     let main_listener = tokio::spawn(event_loop.run(rx));
@@ -105,7 +99,7 @@ pub(super) struct PageEventLoop {
   network_log: Arc<RwLock<Vec<NetworkRequest>>>,
   dialog_log: Arc<RwLock<Vec<DialogEvent>>>,
   tracker: Arc<BidiNetworkTracker>,
-  binding_tx: tokio::sync::mpsc::UnboundedSender<futures::future::BoxFuture<'static, ()>>,
+  binding_calls: crate::backend::BindingCalls,
   /// Child browsing contexts (iframes) of this page, tracked from
   /// `contextCreated` / `contextDestroyed`. Used to scope events that
   /// only carry a `source.context` (exposed-binding dispatch via
@@ -181,7 +175,7 @@ impl PageEventLoop {
       BidiEvent::BrowsingContextLoad(loaded) if self.has(&loaded.context) => {
         self.on_lifecycle(&loaded.context, PageEvent::Load);
       },
-      BidiEvent::ScriptMessage(said) => self.on_script_message(said).await,
+      BidiEvent::ScriptMessage(said) => self.on_script_message(said),
       BidiEvent::LogEntryAdded(entry) => self.on_log_entry(entry).await,
       BidiEvent::NetworkBeforeRequestSent(sent) if self.may_have(sent.context.as_ref()) => {
         self
@@ -314,7 +308,7 @@ impl PageEventLoop {
   /// caller surfaces its own frame, and the promise resolve
   /// below must target that same context). Mirrors
   /// Playwright's `bidiPage.ts::_onScriptMessage`.
-  async fn on_script_message(&self, said: &MessageParameters) {
+  fn on_script_message(&self, said: &MessageParameters) {
     #[derive(serde::Deserialize)]
     struct BindingCall {
       name: String,
@@ -347,13 +341,10 @@ impl PageEventLoop {
       frame: call_ctx.clone(),
       live: None,
     };
-    let maybe_fn = self.page.exposed_fns.read().await.get(&fn_name).cloned();
+    let exposed = Arc::clone(&self.page.exposed_fns);
     let exposed_session = Arc::clone(&self.page.session);
-    let _ = self.binding_tx.send(Box::pin(async move {
-      let outcome = match maybe_fn {
-        Some(callback) => callback(source, args).await,
-        None => Err(format!("Function not found: {fn_name}")),
-      };
+    self.binding_calls.push(async move {
+      let outcome = exposed.call(&fn_name, source, args).await;
       // The value is an expression evaluated in the calling
       // context, only once its parked promise is found there.
       let (settled, expression, message) = match outcome {
@@ -372,7 +363,7 @@ impl PageEventLoop {
           ..Default::default()
         })
         .await;
-    }));
+    });
   }
 
   /// Mirrors Playwright's `bidiPage.ts::_onLogEntryAdded`.

@@ -285,6 +285,7 @@ mod tests {
     let contexts = Arc::new(std::sync::RwLock::new(rustc_hash::FxHashMap::default()));
     let notify = Arc::new(tokio::sync::Notify::new());
     let (sender, mut queued) = tokio::sync::mpsc::unbounded_channel();
+    let called = |call| sender.send(call).unwrap();
     let created = |frame| {
       json!({"method":"Runtime.executionContextCreated",
       "params":{"context":{"id":11,"auxData":{"frameId":frame,"isDefault":true}}}})
@@ -302,13 +303,14 @@ mod tests {
         params.as_bytes(),
       );
       let event = event.unwrap().unwrap();
-      CdpPage::handle_tracker_event(&event, &contexts, &Arc::default(), &notify, &Arc::from("main"), &sender);
+      CdpPage::handle_tracker_event(&event, &contexts, &Arc::default(), &notify, &Arc::from("main"), &called);
     }
     let call = queued.try_recv().unwrap();
     assert_eq!(call.source.frame, "child");
     assert_eq!(call.source.page, "main");
     assert_eq!(call.ctx_id, 11);
-    assert_eq!(call.args, vec![json!("sashoush")]);
+    let payload: serde_json::Value = serde_json::from_str(&call.payload).unwrap();
+    assert_eq!(payload["args"], json!(["sashoush"]));
     assert_eq!(contexts.read().unwrap().get("replacement"), Some(&11));
     assert!(!contexts.read().unwrap().contains_key("child"));
   }

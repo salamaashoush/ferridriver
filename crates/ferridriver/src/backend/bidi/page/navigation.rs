@@ -146,8 +146,11 @@ impl BidiPage {
     // navigation and reset afterwards so it doesn't leak into subsequent
     // requests on the same context.
     let had_referer = referer.is_some();
-    if let Some(r) = referer {
-      let _ = self.send_extra_headers(&[Header::new("Referer", r)]).await;
+    if let Some(referer) = referer {
+      let mut headers = self.known_extra_headers().clone();
+      headers.retain(|header| !header.name.eq_ignore_ascii_case("referer"));
+      headers.push(Header::new("Referer", referer));
+      let _ = self.send_extra_headers(&headers).await;
     }
 
     let wait_state = Self::lifecycle_to_wait(lifecycle);
@@ -162,7 +165,8 @@ impl BidiPage {
     .await;
 
     if had_referer {
-      let _ = self.send_extra_headers(&[]).await;
+      let headers = self.known_extra_headers().clone();
+      let _ = self.send_extra_headers(&headers).await;
     }
 
     match result {
@@ -183,6 +187,13 @@ impl BidiPage {
       Ok(Err(e)) => Err(e),
       Err(_) => Err(FerriError::timeout(format!("navigating to {url}"), timeout_ms)),
     }
+  }
+
+  pub(super) fn known_extra_headers(&self) -> std::sync::MutexGuard<'_, Vec<Header>> {
+    self
+      .extra_headers
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
   }
 
   /// Have every request of the page carry `headers`, and no others of ours.

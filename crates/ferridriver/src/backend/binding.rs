@@ -85,7 +85,65 @@ pub(crate) fn binding_settle_js(seq: u64, outcome: &std::result::Result<String, 
 }
 
 /// The callbacks a page has exposed, by name.
-pub(crate) type ExposedBindings = tokio::sync::RwLock<rustc_hash::FxHashMap<String, PageBinding>>;
+#[derive(Default)]
+pub(crate) struct ExposedBindings(std::sync::RwLock<rustc_hash::FxHashMap<String, PageBinding>>);
+
+impl ExposedBindings {
+  pub(crate) fn insert(&self, name: &str, binding: PageBinding) {
+    let mut known = self.0.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    known.insert(name.to_string(), binding);
+  }
+
+  pub(crate) fn remove(&self, name: &str) {
+    let mut known = self.0.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    known.remove(name);
+  }
+
+  /// Run the callback exposed as `name`.
+  pub(crate) async fn call(
+    &self,
+    name: &str,
+    source: crate::events::BindingSource,
+    args: Vec<serde_json::Value>,
+  ) -> std::result::Result<String, String> {
+    let callback = {
+      let known = self.0.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+      known.get(name).cloned()
+    };
+    match callback {
+      Some(callback) => callback(source, args).await,
+      None => Err(format!("Function not found: {name}")),
+    }
+  }
+}
+
+/// The calls a page makes of what it was exposed, answered as they come.
+///
+/// Each is driven up to where it first has to wait before the next one
+/// starts, so what a callback does at once happens in the order of the
+/// calls. It then goes on by itself: a callback may be waiting for what a
+/// later call does.
+#[derive(Clone)]
+pub(crate) struct BindingCalls(tokio::sync::mpsc::UnboundedSender<futures::future::BoxFuture<'static, ()>>);
+
+impl BindingCalls {
+  /// The calls, and what answers them until the last [`BindingCalls`] goes.
+  pub(crate) fn new() -> (Self, impl Future<Output = ()> + Send + 'static) {
+    let (calls, mut made) = tokio::sync::mpsc::unbounded_channel::<futures::future::BoxFuture<'static, ()>>();
+    let answer = async move {
+      while let Some(mut call) = made.recv().await {
+        if futures::poll!(call.as_mut()).is_pending() {
+          tokio::spawn(call);
+        }
+      }
+    };
+    (Self(calls), answer)
+  }
+
+  pub(crate) fn push(&self, call: impl Future<Output = ()> + Send + 'static) {
+    let _ = self.0.send(Box::pin(call));
+  }
+}
 
 /// What the `__fd_bc` controller sends through the binding.
 #[derive(serde::Deserialize)]
@@ -110,11 +168,7 @@ pub(crate) async fn answer_binding(
       return None;
     },
   };
-  let callback = bindings.read().await.get(&call.name).cloned();
-  let outcome = match callback {
-    Some(callback) => callback(source, call.args).await,
-    None => Err(format!("Function not found: {}", call.name)),
-  };
+  let outcome = bindings.call(&call.name, source, call.args).await;
   Some(binding_settle_js(call.seq, &outcome))
 }
 
