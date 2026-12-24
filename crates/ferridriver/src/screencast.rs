@@ -731,12 +731,13 @@ impl Screencast {
             page_ref.viewport_size().map(|size| (size.width, size.height)),
             (width, height),
           );
-          on_frame(ScreencastFrame {
+          let shown = ScreencastFrame {
             data: frame.data,
             timestamp: ts,
             viewport_width,
             viewport_height,
-          });
+          };
+          let _ = crate::callback::contained(|| on_frame(shown));
         }
       });
       Some(LiveFrameStream {

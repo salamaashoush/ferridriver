@@ -360,7 +360,7 @@ impl WebSocketRoute {
   async fn on_message_from_page(&self, data: &Value) {
     let cb = self.lock().page_message.clone();
     if let Some(cb) = cb {
-      cb(WsMessage::from_wsdata(data));
+      let _ = crate::callback::contained(|| cb(WsMessage::from_wsdata(data)));
     } else if self.is_connected() {
       self
         .inner
@@ -372,7 +372,7 @@ impl WebSocketRoute {
   async fn on_message_from_server(&self, data: &Value) {
     let cb = self.lock().server_message.clone();
     if let Some(cb) = cb {
-      cb(WsMessage::from_wsdata(data));
+      let _ = crate::callback::contained(|| cb(WsMessage::from_wsdata(data)));
     } else {
       self
         .inner
@@ -384,7 +384,7 @@ impl WebSocketRoute {
   async fn on_close_page(&self, code: Option<u32>, reason: Option<String>, was_clean: bool) {
     let cb = self.lock().page_close.clone();
     if let Some(cb) = cb {
-      cb(code, reason);
+      let _ = crate::callback::contained(|| cb(code, reason));
     } else {
       self
         .inner
@@ -399,7 +399,7 @@ impl WebSocketRoute {
   async fn on_close_server(&self, code: Option<u32>, reason: Option<String>, was_clean: bool) {
     let cb = self.lock().server_close.clone();
     if let Some(cb) = cb {
-      cb(code, reason);
+      let _ = crate::callback::contained(|| cb(code, reason));
     } else {
       self
         .inner
@@ -426,10 +426,10 @@ impl WebSocketRoute {
       (cbs.page_close.clone(), cbs.server_close.clone())
     };
     if let Some(cb) = page_cb {
-      cb(None, None);
+      let _ = crate::callback::contained(|| cb(None, None));
     }
     if let Some(cb) = server_cb {
-      cb(None, None);
+      let _ = crate::callback::contained(|| cb(None, None));
     }
   }
 }

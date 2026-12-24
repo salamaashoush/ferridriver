@@ -215,15 +215,19 @@ fn arguments<A: serde::de::DeserializeOwned>(passed: Vec<serde_json::Value>) -> 
     .map_err(|error| format!("the arguments are not what the function takes: {error}"))
 }
 
-/// What `answer` comes to, sent back to the page.
-fn sent_back<R, E, Fut>(answer: Result<Fut, String>) -> ExposedFnFuture
+/// What `call` comes to, sent back to the page. A panic is a rejection
+/// there: the page would wait for the answer for ever.
+fn sent_back<R, E, Fut>(call: impl FnOnce() -> Result<Fut, String> + Send + 'static) -> ExposedFnFuture
 where
   R: serde::Serialize,
   E: std::fmt::Display,
   Fut: Future<Output = Result<R, E>> + Send + 'static,
 {
   Box::pin(async move {
-    let answer = answer?.await.map_err(|error| error.to_string())?;
+    let answered = crate::callback::contained_async(|| async { call()?.await.map_err(|error| error.to_string()) });
+    let answer = answered
+      .await
+      .unwrap_or_else(|| Err("the exposed function panicked".to_owned()))?;
     let answer = serde_json::to_value(answer).map_err(|error| error.to_string())?;
     Ok(answer.into())
   })
@@ -238,7 +242,11 @@ where
   E: std::fmt::Display,
   Fut: Future<Output = Result<R, E>> + Send + 'static,
 {
-  Arc::new(move |passed| sent_back(arguments(passed).map(&function)))
+  let function = Arc::new(function);
+  Arc::new(move |passed| {
+    let function = Arc::clone(&function);
+    sent_back(move || arguments(passed).map(|passed| function(passed)))
+  })
 }
 
 /// [`exposed`] for a function that is told where the call came from.
@@ -251,7 +259,11 @@ where
   E: std::fmt::Display,
   Fut: Future<Output = Result<R, E>> + Send + 'static,
 {
-  Arc::new(move |source, passed| sent_back(arguments(passed).map(|passed| function(source, passed))))
+  let function = Arc::new(function);
+  Arc::new(move |source, passed| {
+    let function = Arc::clone(&function);
+    sent_back(move || arguments(passed).map(|passed| function(source, passed)))
+  })
 }
 
 /// The `source` Playwright passes as the first argument to an

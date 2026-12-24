@@ -930,6 +930,13 @@ pub fn route_handler_id(handler: &RouteHandler) -> usize {
 }
 
 impl RegisteredRoute {
+  /// Whether the matcher takes `url`. A predicate that panics does not,
+  /// except a guard's, which has to stop what it could not judge.
+  fn takes(&self, url: &str) -> bool {
+    let guards = matches!(self.scope, RouteScope::InternalGuard | RouteScope::InternalEgress);
+    crate::callback::contained(|| self.matcher.matches(url)).unwrap_or(guards)
+  }
+
   /// Build a page-scoped registration, optionally limited to `times`
   /// invocations.
   #[must_use]
@@ -1014,7 +1021,7 @@ impl RegisteredRoute {
 #[must_use]
 pub(crate) fn any_matching_route(routes: &[RegisteredRoute], url: &str) -> bool {
   let url = url.split_once('#').map_or(url, |(request_url, _)| request_url);
-  routes.iter().any(|r| r.live() && r.matcher.matches(url))
+  routes.iter().any(|r| r.live() && r.takes(url))
 }
 
 /// Take away the routes of `scope` for `matcher`, only that of `handler_id`
@@ -1056,7 +1063,7 @@ fn take_next_handler(routes: &mut Vec<RegisteredRoute>, url: &str, tried: &[usiz
       .iter()
       .enumerate()
       .rev()
-      .find(|(_, r)| r.scope == scope && r.live() && !tried.contains(&r.handler_id()) && r.matcher.matches(url))
+      .find(|(_, r)| r.scope == scope && r.live() && !tried.contains(&r.handler_id()) && r.takes(url))
       .map(|(i, _)| i)
   };
   let idx = pick(RouteScope::Page, routes).or_else(|| pick(RouteScope::Context, routes))?;
@@ -1139,7 +1146,7 @@ fn take_next_internal_handler(
   let (idx, route) = routes
     .iter()
     .enumerate()
-    .find(|(_, r)| r.scope == scope && r.live() && !tried.contains(&r.handler_id()) && r.matcher.matches(url))?;
+    .find(|(_, r)| r.scope == scope && r.live() && !tried.contains(&r.handler_id()) && r.takes(url))?;
   Some(PickedRoute {
     handler: std::sync::Arc::clone(&route.handler),
     client: route.client.clone(),
@@ -1189,7 +1196,8 @@ pub async fn run_route_chain(
     let mut route = Route::new_fail_closed(request.clone(), tx);
     route.client = picked.client.clone();
     route.net_guard = picked.net_guard.clone();
-    (picked.handler)(route);
+    // Unwinding drops the route, which answers as for one never decided.
+    let _ = crate::callback::contained(|| (picked.handler)(route));
     let action = rx
       .await
       .unwrap_or_else(|_| RouteAction::Abort("blockedbyclient".to_owned()));
@@ -1218,7 +1226,7 @@ pub async fn run_route_chain(
     let mut route = Route::new(request.clone(), tx);
     route.client = picked.client.clone();
     route.net_guard = picked.net_guard.clone();
-    (picked.handler)(route);
+    let _ = crate::callback::contained(|| (picked.handler)(route));
     let action = rx
       .await
       .unwrap_or_else(|_| RouteAction::Continue(ContinueOverrides::default()));
@@ -1266,7 +1274,7 @@ pub async fn run_route_chain(
     let mut route = Route::new_fail_closed(request.clone(), tx);
     route.client = picked.client.clone();
     route.net_guard = picked.net_guard.clone();
-    (picked.handler)(route);
+    let _ = crate::callback::contained(|| (picked.handler)(route));
     let action = rx
       .await
       .unwrap_or_else(|_| RouteAction::Abort("blockedbyclient".to_owned()));

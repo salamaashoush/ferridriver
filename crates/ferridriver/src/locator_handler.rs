@@ -200,6 +200,7 @@ pub(crate) async fn perform_checkpoint(page: &crate::page::Page) {
     }
     state.running = true;
   }
+  let _running = Running(registry);
 
   // Snapshot the (uid, selector, callback, no_wait_after) tuples so we don't
   // hold the lock across awaits.
@@ -260,9 +261,17 @@ pub(crate) async fn perform_checkpoint(page: &crate::page::Page) {
       let _ = wait_hidden(&locator).await;
     }
   }
+}
 
-  let mut state = registry.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-  state.running = false;
+/// Lets the next checkpoint run the handlers again once this one is over,
+/// also when the action it is part of was given up.
+struct Running<'a>(&'a LocatorHandlerRegistry);
+
+impl Drop for Running<'_> {
+  fn drop(&mut self) {
+    let mut state = self.0.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.running = false;
+  }
 }
 
 /// Poll until the locator is no longer visible, capped at 30s.

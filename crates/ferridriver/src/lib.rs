@@ -47,6 +47,7 @@ pub mod browser;
 pub mod browser_resources;
 pub mod browser_server;
 pub mod browser_type;
+mod callback;
 pub mod canaries;
 pub mod capture_api;
 /// The Chrome `DevTools` Protocol by type, for [`CdpSession::execute`] and
