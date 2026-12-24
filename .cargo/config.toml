@@ -1,5 +1,5 @@
 [alias]
-gate = "run -p ferridriver-gate --"
+gate = "run -p ferridriver-gate --no-default-features --"
 ck = "check --workspace --all-features --all-targets"
 lint = "clippy --workspace --all-targets --all-features"
 lintfix = "clippy --workspace --all-targets --all-features --fix --allow-dirty"

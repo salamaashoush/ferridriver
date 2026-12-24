@@ -177,7 +177,7 @@ Runs Gherkin `.feature` files (including `path:line` targeting for individual sc
 ## `ferridriver rust-test`
 
 ```text
-ferridriver rust-test [FILTER] [-p, --package PACKAGE]... [--test TARGET]... [--lib] [--bins]
+ferridriver rust-test [FILTER] [-p, --package PACKAGE]... [--workspace] [--test TARGET]... [--lib] [--bins]
                       [-F, --features FEATURES]... [--all-features] [--release] [--list]
                       [--runner nextest|cargo] [--profile PROFILE]
                       [--headed | --headless] [--browser NAME] [--backend BACKEND]

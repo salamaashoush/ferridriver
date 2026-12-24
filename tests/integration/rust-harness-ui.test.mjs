@@ -6,7 +6,7 @@ import { uiServer, websocket } from './ui-support.mjs';
 
 test('Rust harness UI selects a test, serves its trace, and survives cancelling the next run', async ({ request }) => {
   test.setTimeout(600000);
-  await uiServer(repo, ['rust-test', '--ui', '--headless', '-p', 'rust-e2e-example'], async url => {
+  await uiServer(repo, ['rust-test', '--ui', '--headless', '--workspace', '--test', 'e2e'], async url => {
     const base = new URL(url).origin;
     const index = await request.get(base);
     assert.equal(index.status(), 200);

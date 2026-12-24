@@ -48,18 +48,21 @@ fn job_timeout() -> u64 {
   })
 }
 
-/// Every binary but the gate's own: the gate is running, and Windows refuses
-/// to replace a running executable, which relinking it with the workspace's
-/// features would do.
+/// Every binary but the gate's own, by name: the gate is running, and Windows
+/// refuses to replace a running executable. `--exclude` would leave out the
+/// features this crate turns on, and `rust-build` would compile most of the
+/// workspace again.
 const BUILD: &[&str] = &[
   "cargo",
   "build",
   "--locked",
   "--workspace",
-  "--exclude",
-  "ferridriver-gate",
-  "--bins",
   "--lib",
+  "--bin=ferridriver",
+  "--bin=ferridriver-fixtures",
+  "--bin=ferridriver-adb-fixture",
+  "--bin=ferridriver-runtime-probe",
+  "--bin=ferridriver-websocket-probe",
 ];
 
 /// The suites that drive browsers, as `--only` names them.
@@ -87,6 +90,9 @@ fn select_jobs(jobs: Vec<Job>, selected: &[String]) -> Result<Vec<Job>> {
       }
       pending.extend(suites.into_iter().map(|job| job.name.clone()));
       continue;
+    }
+    if name == "integration" {
+      pending.push("integration-cargo".into());
     }
     let job = jobs
       .iter()
@@ -160,13 +166,13 @@ fn jobs(root: &Path, plan: &GatePlan<'_>) -> Result<Vec<Job>> {
     ),
   ];
   if !plan.has_rust_build {
-    // The Rust harness UI test drives `cargo test -p rust-e2e-example` and
-    // has 600s for its runs. A cold compile of that target ate the whole
+    // The Rust harness UI test drives `cargo test --workspace --test e2e`
+    // and has 600s for its runs. A cold compile of that target ate the whole
     // budget on a CI runner, so when `rust-build` is not already compiling
-    // every workspace test target, build this package up front.
+    // every workspace test target, build this one up front.
     jobs.push(Job::new(
       "ui-example-build",
-      &["cargo", "test", "--locked", "-p", "rust-e2e-example", "--no-run"],
+      &["cargo", "test", "--locked", "--workspace", "--test", "e2e", "--no-run"],
       &["build"],
     ));
   }
@@ -180,7 +186,15 @@ fn jobs(root: &Path, plan: &GatePlan<'_>) -> Result<Vec<Job>> {
   if ready {
     jobs.extend(ready_jobs());
   }
-  jobs.extend(suite_jobs(plan));
+  let mut suites = suite_jobs(plan);
+  if plan.has_rust_build {
+    // The suites time browsers, so they start once the compiler is done with
+    // the machine. That is also sooner: each slows the other down.
+    for job in &mut suites {
+      job.dependencies.push("rust-build".into());
+    }
+  }
+  jobs.extend(suites);
   for job in &mut jobs {
     if job.name.starts_with("napi") {
       job.cwd = "crates/ferridriver-node".into();
@@ -447,19 +461,7 @@ fn suite_jobs(plan: &GatePlan<'_>) -> Vec<Job> {
       ],
     ),
   ] {
-    let dependencies: &[&str] = if name == "integration" {
-      if plan.has_rust_build {
-        &["build", "types", "rust-build"]
-      } else {
-        &["build", "types", "ui-example-build"]
-      }
-    } else {
-      &["build", "types"]
-    };
-    let mut job = Job::new(name, &command, dependencies);
-    // The Rust UI integration test invokes Cargo for discovery and execution.
-    // Reserve its build slot so other feature sets cannot rebuild between them.
-    job.cargo = name == "integration";
+    let mut job = Job::new(name, &command, &["build", "types"]);
     if matches!(name, "integration" | "acceptance") {
       job
         .command
@@ -469,9 +471,32 @@ fn suite_jobs(plan: &GatePlan<'_>) -> Vec<Job> {
     if name == "acceptance-bdd" {
       job.cwd = "tests/acceptance/driving".into();
     }
+    if name == "integration" {
+      jobs.push(integration_cargo_job(&job, plan));
+      job.command.extend(["--grep-invert", RUNS_CARGO].map(String::from));
+    }
     jobs.push(job);
   }
   jobs
+}
+
+/// The integration specs that run cargo, by file name. Each is one of two
+/// jobs through `--grep` and `--grep-invert` of the same words.
+const RUNS_CARGO: &str = "rust-harness-ui";
+
+/// The specs of `integration` that run cargo themselves: alone in cargo's
+/// lane, so that no other build changes the target directory between their
+/// discovery and their run, and so that the rest need not wait for it.
+fn integration_cargo_job(integration: &Job, plan: &GatePlan<'_>) -> Job {
+  let mut job = integration.clone();
+  job.name = "integration-cargo".into();
+  if !plan.has_rust_build {
+    job.dependencies.push("ui-example-build".into());
+  }
+  job.command.extend(["--grep", RUNS_CARGO].map(String::from));
+  job.cargo = true;
+  job.browsers = 1;
+  job
 }
 
 fn rust_jobs(log: &Path, root: &Path, workers: usize) -> Result<Vec<Job>> {

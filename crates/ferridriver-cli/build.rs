@@ -13,13 +13,15 @@
 use std::process::Command;
 
 fn main() {
-  let sha = git(&["rev-parse", "--short=9", "HEAD"]).unwrap_or_default();
-  let dirty = Command::new("git")
-    .args(["status", "--porcelain", "--untracked-files=no"])
-    .output()
-    .ok()
-    .filter(|out| out.status.success())
-    .is_some_and(|out| !out.stdout.is_empty());
+  // An unoptimized build is its author's own. Naming the commit in it would
+  // relink the binary each time git's index changes.
+  let published = std::env::var("PROFILE").is_ok_and(|profile| profile == "release");
+  let sha = if published {
+    git(&["rev-parse", "--short=9", "HEAD"]).unwrap_or_default()
+  } else {
+    String::new()
+  };
+  let dirty = published && git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|out| !out.is_empty());
 
   let release = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
   let canary = std::env::var("FERRIDRIVER_CANARY").is_ok_and(|v| v == "1");
@@ -62,8 +64,10 @@ fn main() {
 
   // Re-run when the checked-out commit changes or the channel is switched,
   // not on every build.
-  println!("cargo:rerun-if-changed=../../.git/HEAD");
-  println!("cargo:rerun-if-changed=../../.git/index");
+  if published {
+    println!("cargo:rerun-if-changed=../../.git/HEAD");
+    println!("cargo:rerun-if-changed=../../.git/index");
+  }
   println!("cargo:rerun-if-env-changed=FERRIDRIVER_CANARY");
 }
 

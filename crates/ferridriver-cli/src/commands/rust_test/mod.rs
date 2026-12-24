@@ -110,6 +110,9 @@ pub(crate) fn build_base_test_command(
   for pkg in &args.packages {
     cmd.arg("-p").arg(pkg);
   }
+  if args.workspace {
+    cmd.arg("--workspace");
+  }
   if include_target_filters {
     if args.lib {
       cmd.arg("--lib");
@@ -434,6 +437,20 @@ mod tests {
         )
       })
       .collect()
+  }
+
+  #[test]
+  fn the_whole_workspace_is_selected_in_place_of_packages() {
+    let args = parse_rust_test(&["--workspace", "--test", "e2e"]);
+    for runner in [cli::TestRunner::Cargo, cli::TestRunner::Nextest] {
+      let command = cmd_args(&base_test_command(&args, runner));
+      assert!(
+        command.ends_with(&["--workspace", "--test", "e2e"].map(String::from)),
+        "{command:?}"
+      );
+    }
+    let both = ["ferridriver", "rust-test", "--workspace", "-p", "one"];
+    assert!(cli::Cli::try_parse_from(both).is_err());
   }
 
   #[test]

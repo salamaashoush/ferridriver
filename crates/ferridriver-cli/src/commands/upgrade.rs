@@ -33,7 +33,7 @@ use crate::ui;
 /// Where the releases live. Same repository `install.sh` reads.
 const REPO: &str = "salamaashoush/ferridriver";
 
-/// The binary this command replaces, and the helper shipped beside it.
+/// The binary this command replaces.
 const BINARY: &str = "ferridriver";
 /// The binary's file name in a release archive and on disk.
 const BINARY_FILE: &str = if cfg!(windows) {
@@ -43,7 +43,6 @@ const BINARY_FILE: &str = if cfg!(windows) {
 };
 /// Windows releases are zip archives, as Windows unpacks them natively.
 const ARCHIVE_EXTENSION: &str = if cfg!(windows) { "zip" } else { "tar.gz" };
-const WEBKIT_HOST: &str = "fd_webkit_host";
 
 /// The rolling prerelease canary builds are published to.
 const CANARY_TAG: &str = "canary";
@@ -128,7 +127,7 @@ pub(crate) async fn run(args: cli::UpgradeArgs) -> anyhow::Result<()> {
   }
 
   unpack(&tarball, staged.path())?;
-  install(staged.path(), dir)?;
+  place(&staged.path().join(BINARY_FILE), &dir.join(BINARY_FILE))?;
 
   ui::say(&ui::success(&format!(
     "upgraded {} → {}",
@@ -440,19 +439,6 @@ fn unpack(archive: &Path, into: &Path) -> anyhow::Result<()> {
     anyhow::bail!("{} contains no `{BINARY_FILE}` binary", archive.display());
   }
   Ok(())
-}
-
-/// Move the unpacked files into place, the binary last.
-///
-/// Last because it is the one that decides which version is installed: if the
-/// `WebKit` helper cannot be replaced, the upgrade stops with the old pair
-/// intact rather than a new binary beside a stale helper.
-fn install(staged: &Path, dir: &Path) -> anyhow::Result<()> {
-  let helper = staged.join(WEBKIT_HOST);
-  if helper.is_file() {
-    place(&helper, &dir.join(WEBKIT_HOST))?;
-  }
-  place(&staged.join(BINARY_FILE), &dir.join(BINARY_FILE))
 }
 
 /// `rename(2)` one file over another, executable.

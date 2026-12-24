@@ -100,6 +100,11 @@ pub(crate) struct RustTestArgs {
   #[arg(short = 'p', long = "package", help_heading = "Selection")]
   pub packages: Vec<String>,
 
+  /// Test every package of the workspace. With `--test`, cargo builds the
+  /// target with the features the whole workspace asks for
+  #[arg(long, conflicts_with = "packages", help_heading = "Selection")]
+  pub workspace: bool,
+
   /// Integration test target (`--test <TARGET>`). May be repeated.
   #[arg(long = "test", value_name = "TARGET", help_heading = "Selection")]
   pub tests: Vec<String>,

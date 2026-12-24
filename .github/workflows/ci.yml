@@ -262,11 +262,9 @@ jobs:
       - name: Install JavaScript build dependencies
         run: bun install --frozen-lockfile
 
-      # Use the exact workspace member set `ferridriver-gate`'s `build` step
-      # runs (`--exclude ferridriver-gate`) so feature unification matches and
-      # the gate's own build check is a fast no-op instead of recompiling.
+      # The gate's own `build` step, so its check is a no-op later.
       - name: Build browser installer and test binaries
-        run: cargo build --locked --workspace --exclude ferridriver-gate --bins --lib
+        run: cargo gate test --only build
 
       # The WebDriver tests drive ChromeDriver against the Chrome for Testing
       # build every other suite launches; `chromedriver` is the driver

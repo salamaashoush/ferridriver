@@ -135,11 +135,7 @@ jobs:
         run: |
           ARCHIVE="ferridriver-canary-${{ matrix.target }}.tar.gz"
           cd target/${{ matrix.target }}/release
-          if [ -f fd_webkit_host ]; then
-            tar czf "../../../${ARCHIVE}" ferridriver fd_webkit_host
-          else
-            tar czf "../../../${ARCHIVE}" ferridriver
-          fi
+          tar czf "../../../${ARCHIVE}" ferridriver
           cd ../../..
           shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
           echo "ARCHIVE=${ARCHIVE}" >> "$GITHUB_ENV"

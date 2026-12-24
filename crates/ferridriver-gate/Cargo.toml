@@ -4,11 +4,22 @@ version.workspace = true
 edition.workspace = true
 publish = false
 
+# On by default, and off in the `cargo gate` alias, which then starts without
+# building the library.
+[features]
+default = ["mock-verify", "test-support"]
+# The checks of mock suites and HAR traces.
+mock-verify = ["dep:ferridriver", "dep:ferrimock", "dep:ferrimock-verify"]
+# Turns on what the workspace's tests need of its crates, so that every
+# `--workspace` command asks for the same features and shares what is built.
+test-support = ["dep:ferridriver-process"]
+
 [dependencies]
 anyhow.workspace = true
-ferridriver = { workspace = true, features = ["mock"] }
-ferrimock = { workspace = true, features = ["spec"] }
-ferrimock-verify.workspace = true
+ferridriver = { workspace = true, features = ["mock"], optional = true }
+ferrimock = { workspace = true, features = ["spec"], optional = true }
+ferrimock-verify = { workspace = true, optional = true }
+ferridriver-process = { workspace = true, features = ["test-support"], optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

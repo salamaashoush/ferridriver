@@ -219,11 +219,6 @@ install_binary() {
   tar xzf "$tmpdir/$archive" -C "$INSTALL_DIR"
   chmod +x "$INSTALL_DIR/ferridriver"
 
-  # Check if fd_webkit_host was included (macOS only)
-  if [ -f "$INSTALL_DIR/fd_webkit_host" ]; then
-    chmod +x "$INSTALL_DIR/fd_webkit_host"
-  fi
-
   info "Installed ferridriver to $INSTALL_DIR/ferridriver"
 
   # Verify
