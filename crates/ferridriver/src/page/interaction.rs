@@ -492,17 +492,16 @@ impl Page {
   #[track_caller]
   pub fn wait_for_load_state(
     self: &Arc<Self>,
-    state: Option<&str>,
+    state: Option<crate::options::LoadState>,
   ) -> crate::action::Action<'static, crate::options::WaitForLoadStateOptions, ()> {
     let page = Arc::clone(self);
-    let state = state.map(str::to_string);
     crate::action::Action::new(move |opts| {
       Box::pin(async move {
         page
           .traced(
             "waitForLoadState",
-            serde_json::json!({ "state": state.clone().unwrap_or_else(|| "load".to_string()) }),
-            page.wait_for_load_state_impl(state.as_deref(), opts),
+            serde_json::json!({ "state": state.unwrap_or_default().as_str() }),
+            page.wait_for_load_state_impl(state, opts),
           )
           .await
       })
@@ -513,7 +512,7 @@ impl Page {
   /// frame's.
   pub(crate) async fn wait_for_load_state_impl(
     self: &Arc<Self>,
-    state: Option<&str>,
+    state: Option<crate::options::LoadState>,
     opts: crate::options::WaitForLoadStateOptions,
   ) -> Result<()> {
     self.main_frame().wait_for_load_state_impl(state, opts).await

@@ -2,13 +2,14 @@
 
 use napi_derive::napi;
 
-use super::{JsRegExpLike, f64_to_u64, string_or_regex_to_rust};
+use super::{JsRegExpLike, f64_to_u64, parse_option, string_or_regex_to_rust};
 
 /// Navigation options (waitUntil, timeout, referer).
 #[napi(object, object_to_js = false)]
 #[derive(Debug, Clone, Default)]
 pub struct GotoOptions {
   /// When to consider navigation complete: "load", "domcontentloaded", "networkidle", "commit"
+  #[napi(ts_type = "'load' | 'domcontentloaded' | 'networkidle' | 'commit'")]
   pub wait_until: Option<String>,
   /// Maximum navigation timeout in milliseconds.
   pub timeout: Option<f64>,
@@ -19,13 +20,15 @@ pub struct GotoOptions {
   pub referer: Option<String>,
 }
 
-impl From<GotoOptions> for ferridriver::options::GotoOptions {
-  fn from(o: GotoOptions) -> Self {
-    Self {
-      wait_until: o.wait_until.as_deref().map(ferridriver::options::LoadState::from),
+impl TryFrom<GotoOptions> for ferridriver::options::GotoOptions {
+  type Error = napi::Error;
+
+  fn try_from(o: GotoOptions) -> napi::Result<Self> {
+    Ok(Self {
+      wait_until: parse_option(o.wait_until.as_deref())?,
       timeout: o.timeout.map(f64_to_u64),
       referer: o.referer,
-    }
+    })
   }
 }
 
@@ -39,15 +42,18 @@ pub struct WaitForUrlOptions {
   pub signal: Option<crate::abort::Signal>,
   /// Lifecycle state to await once the URL matches: "load",
   /// "domcontentloaded", "networkidle", "commit".
+  #[napi(ts_type = "'load' | 'domcontentloaded' | 'networkidle' | 'commit'")]
   pub wait_until: Option<String>,
 }
 
-impl From<WaitForUrlOptions> for ferridriver::options::WaitForUrlOptions {
-  fn from(o: WaitForUrlOptions) -> Self {
-    Self {
+impl TryFrom<WaitForUrlOptions> for ferridriver::options::WaitForUrlOptions {
+  type Error = napi::Error;
+
+  fn try_from(o: WaitForUrlOptions) -> napi::Result<Self> {
+    Ok(Self {
       timeout: o.timeout.map(f64_to_u64),
-      wait_until: o.wait_until.as_deref().map(ferridriver::options::LoadState::from),
-    }
+      wait_until: parse_option(o.wait_until.as_deref())?,
+    })
   }
 }
 
@@ -64,6 +70,7 @@ pub struct WaitForNavigationOptions {
   pub url: Option<napi::Either<String, JsRegExpLike>>,
   /// Lifecycle state to await once the navigation commits: "load",
   /// "domcontentloaded", "networkidle", "commit".
+  #[napi(ts_type = "'load' | 'domcontentloaded' | 'networkidle' | 'commit'")]
   pub wait_until: Option<String>,
 }
 
@@ -74,7 +81,7 @@ impl TryFrom<WaitForNavigationOptions> for ferridriver::options::WaitForNavigati
     Ok(Self {
       timeout: o.timeout.map(f64_to_u64),
       url: o.url.map(string_or_regex_to_rust).transpose()?,
-      wait_until: o.wait_until.as_deref().map(ferridriver::options::LoadState::from),
+      wait_until: parse_option(o.wait_until.as_deref())?,
     })
   }
 }
@@ -89,15 +96,18 @@ pub struct SetContentOptions {
   pub signal: Option<crate::abort::Signal>,
   /// When the content counts as set: "load", "domcontentloaded",
   /// "networkidle", "commit".
+  #[napi(ts_type = "'load' | 'domcontentloaded' | 'networkidle' | 'commit'")]
   pub wait_until: Option<String>,
 }
 
-impl From<SetContentOptions> for ferridriver::options::SetContentOptions {
-  fn from(o: SetContentOptions) -> Self {
-    Self {
+impl TryFrom<SetContentOptions> for ferridriver::options::SetContentOptions {
+  type Error = napi::Error;
+
+  fn try_from(o: SetContentOptions) -> napi::Result<Self> {
+    Ok(Self {
       timeout: o.timeout.map(f64_to_u64),
-      wait_until: o.wait_until.as_deref().map(ferridriver::options::LoadState::from),
-    }
+      wait_until: parse_option(o.wait_until.as_deref())?,
+    })
   }
 }
 

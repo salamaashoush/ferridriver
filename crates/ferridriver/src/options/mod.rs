@@ -324,56 +324,85 @@ pub struct FilterOptions {
   pub visible: Option<bool>,
 }
 
+/// The strings an enumerated option is written as, in the order Playwright
+/// lists them when it refuses another one.
+macro_rules! option_names {
+  ($ty:ident, $option:literal, $first:ident = $first_name:literal $(, $variant:ident = $name:literal)* $(,)?) => {
+    impl $ty {
+      const EXPECTED: &'static str = concat!($first_name $(, "|", $name)*);
+
+      #[must_use]
+      pub fn as_str(self) -> &'static str {
+        match self {
+          Self::$first => $first_name,
+          $(Self::$variant => $name,)*
+        }
+      }
+
+      /// Parse the value given for `option`, the name a refusal reports.
+      ///
+      /// # Errors
+      ///
+      /// [`crate::error::FerriError::InvalidOption`] when `value` names none of the variants.
+      pub fn parse_option(option: &'static str, value: &str) -> crate::error::Result<Self> {
+        match value {
+          $first_name => Ok(Self::$first),
+          $($name => Ok(Self::$variant),)*
+          _ => Err(crate::error::FerriError::InvalidOption {
+            option,
+            expected: Self::EXPECTED,
+          }),
+        }
+      }
+    }
+
+    impl std::fmt::Display for $ty {
+      fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+      }
+    }
+
+    impl std::str::FromStr for $ty {
+      type Err = crate::error::FerriError;
+
+      fn from_str(value: &str) -> crate::error::Result<Self> {
+        Self::parse_option($option, value)
+      }
+    }
+
+    impl<'de> serde::Deserialize<'de> for $ty {
+      fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+          .parse()
+          .map_err(serde::de::Error::custom)
+      }
+    }
+  };
+}
+
 /// Lifecycle milestone for navigation waits — Playwright's
 /// `'load' | 'domcontentloaded' | 'networkidle' | 'commit'`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LoadState {
   #[default]
-  #[serde(rename = "load")]
   Load,
-  #[serde(rename = "domcontentloaded")]
   DomContentLoaded,
-  #[serde(rename = "networkidle")]
   NetworkIdle,
-  #[serde(rename = "commit")]
   Commit,
 }
 
-impl LoadState {
-  #[must_use]
-  pub fn as_str(self) -> &'static str {
-    match self {
-      Self::Load => "load",
-      Self::DomContentLoaded => "domcontentloaded",
-      Self::NetworkIdle => "networkidle",
-      Self::Commit => "commit",
-    }
-  }
-}
-
-impl std::fmt::Display for LoadState {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.write_str(self.as_str())
-  }
-}
-
-impl From<&str> for LoadState {
-  /// Unknown strings fall back to `Load` — the same default the string
-  /// field used before it became typed (bindings forward raw JS input).
-  fn from(s: &str) -> Self {
-    match s {
-      "domcontentloaded" => Self::DomContentLoaded,
-      "networkidle" => Self::NetworkIdle,
-      "commit" => Self::Commit,
-      _ => Self::Load,
-    }
-  }
-}
+option_names!(
+  LoadState,
+  "waitUntil",
+  Load = "load",
+  DomContentLoaded = "domcontentloaded",
+  NetworkIdle = "networkidle",
+  Commit = "commit",
+);
 
 /// Element state for `waitFor` / `waitForSelector` — Playwright's
 /// `'attached' | 'detached' | 'visible' | 'hidden'`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WaitState {
   Attached,
   Detached,
@@ -382,48 +411,14 @@ pub enum WaitState {
   Hidden,
 }
 
-impl WaitState {
-  #[must_use]
-  pub fn as_str(self) -> &'static str {
-    match self {
-      Self::Attached => "attached",
-      Self::Detached => "detached",
-      Self::Visible => "visible",
-      Self::Hidden => "hidden",
-    }
-  }
-}
-
-impl std::fmt::Display for WaitState {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.write_str(self.as_str())
-  }
-}
-
-impl From<&str> for WaitState {
-  /// Unknown strings fall back to `Visible` — the wait default.
-  fn from(s: &str) -> Self {
-    Self::try_from_str(s).unwrap_or_default()
-  }
-}
-
-impl WaitState {
-  /// Strict parse for boundaries that forward raw user strings (JS
-  /// bindings) and must keep rejecting unknown states.
-  ///
-  /// # Errors
-  ///
-  /// Returns the offending input when it names no known state.
-  pub fn try_from_str(s: &str) -> std::result::Result<Self, String> {
-    match s {
-      "attached" => Ok(Self::Attached),
-      "detached" => Ok(Self::Detached),
-      "visible" => Ok(Self::Visible),
-      "hidden" => Ok(Self::Hidden),
-      other => Err(other.to_string()),
-    }
-  }
-}
+option_names!(
+  WaitState,
+  "state",
+  Attached = "attached",
+  Detached = "detached",
+  Visible = "visible",
+  Hidden = "hidden",
+);
 
 /// Options for waiting operations.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -643,34 +638,7 @@ pub enum ScreenshotFormat {
   Webp,
 }
 
-impl ScreenshotFormat {
-  #[must_use]
-  pub fn as_str(self) -> &'static str {
-    match self {
-      Self::Png => "png",
-      Self::Jpeg => "jpeg",
-      Self::Webp => "webp",
-    }
-  }
-}
-
-impl std::fmt::Display for ScreenshotFormat {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.write_str(self.as_str())
-  }
-}
-
-impl From<&str> for ScreenshotFormat {
-  /// `"jpeg"` / `"jpg"` select JPEG, `"webp"` WebP; anything else falls
-  /// back to PNG — the same behavior the string field had.
-  fn from(s: &str) -> Self {
-    match s {
-      "jpeg" | "jpg" => Self::Jpeg,
-      "webp" => Self::Webp,
-      _ => Self::Png,
-    }
-  }
-}
+option_names!(ScreenshotFormat, "type", Png = "png", Jpeg = "jpeg", Webp = "webp");
 
 /// CSS-animation handling during a screenshot — Playwright's
 /// `animations?: 'disabled' | 'allow'`.
@@ -681,21 +649,7 @@ pub enum AnimationsMode {
   Disabled,
 }
 
-impl AnimationsMode {
-  #[must_use]
-  pub fn as_str(self) -> &'static str {
-    match self {
-      Self::Allow => "allow",
-      Self::Disabled => "disabled",
-    }
-  }
-}
-
-impl From<&str> for AnimationsMode {
-  fn from(s: &str) -> Self {
-    if s == "disabled" { Self::Disabled } else { Self::Allow }
-  }
-}
+option_names!(AnimationsMode, "animations", Disabled = "disabled", Allow = "allow");
 
 /// Text-caret handling during a screenshot — Playwright's
 /// `caret?: 'hide' | 'initial'`.
@@ -706,21 +660,7 @@ pub enum CaretMode {
   Initial,
 }
 
-impl CaretMode {
-  #[must_use]
-  pub fn as_str(self) -> &'static str {
-    match self {
-      Self::Hide => "hide",
-      Self::Initial => "initial",
-    }
-  }
-}
-
-impl From<&str> for CaretMode {
-  fn from(s: &str) -> Self {
-    if s == "initial" { Self::Initial } else { Self::Hide }
-  }
-}
+option_names!(CaretMode, "caret", Hide = "hide", Initial = "initial");
 
 /// Screenshot pixel scale — Playwright's `scale?: 'css' | 'device'`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -730,21 +670,7 @@ pub enum ScreenshotScale {
   Css,
 }
 
-impl ScreenshotScale {
-  #[must_use]
-  pub fn as_str(self) -> &'static str {
-    match self {
-      Self::Css => "css",
-      Self::Device => "device",
-    }
-  }
-}
-
-impl From<&str> for ScreenshotScale {
-  fn from(s: &str) -> Self {
-    if s == "css" { Self::Css } else { Self::Device }
-  }
-}
+option_names!(ScreenshotScale, "scale", Css = "css", Device = "device");
 
 /// Options for element screenshots: Playwright's
 /// `LocatorScreenshotOptions` / `ElementHandleScreenshotOptions`, which
@@ -854,20 +780,7 @@ pub enum MouseButton {
   Middle,
 }
 
-impl<'de> serde::Deserialize<'de> for MouseButton {
-  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    let s = String::deserialize(d)?;
-    Self::parse(&s).ok_or_else(|| serde::de::Error::custom(format!("Unknown mouse button: {s}")))
-  }
-}
-
-impl From<&str> for MouseButton {
-  /// Unknown strings fall back to `Left` (the default button) — raw JS
-  /// input flows through bindings unvalidated, as before.
-  fn from(s: &str) -> Self {
-    Self::parse(s).unwrap_or_default()
-  }
-}
+option_names!(MouseButton, "button", Left = "left", Right = "right", Middle = "middle",);
 
 impl MouseButton {
   /// CDP `Input.dispatchMouseEvent.button` wire value.
@@ -907,17 +820,10 @@ impl MouseButton {
     }
   }
 
-  /// Parse from string form. Returns `None` on unknown input so callers
-  /// can raise a typed `FerriError::InvalidArgument` at the binding
-  /// boundary.
+  /// Parse from string form. Returns `None` on unknown input.
   #[must_use]
   pub fn parse(s: &str) -> Option<Self> {
-    match s {
-      "left" => Some(Self::Left),
-      "right" => Some(Self::Right),
-      "middle" => Some(Self::Middle),
-      _ => None,
-    }
+    s.parse().ok()
   }
 }
 

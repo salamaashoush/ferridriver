@@ -67,7 +67,7 @@ async fn captures_blank_target_popup(page: &Page) -> ferridriver_test::Result<()
         .expect_popup(|| page.locator("a[target=_blank]").click())
         .await?;
 
-    popup.wait_for_load_state(Some("load")).await?;
+    popup.wait_for_load_state(Some(LoadState::Load)).await?;
     expect(&popup).to_have_url("https://reports.example.com/").await?;
     Ok(())
 }

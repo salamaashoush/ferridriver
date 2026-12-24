@@ -2,7 +2,7 @@
 
 use napi_derive::napi;
 
-use super::{Point, f64_to_u64};
+use super::{Point, f64_to_u64, parse_option};
 
 /// Playwright-parity options for `page.click` / `locator.click` /
 /// `frame.click`. Mirrors `LocatorClickOptions` at
@@ -35,13 +35,7 @@ impl TryFrom<ClickOptions> for ferridriver::options::ClickOptions {
   type Error = napi::Error;
 
   fn try_from(o: ClickOptions) -> std::result::Result<Self, Self::Error> {
-    let button = match o.button.as_deref() {
-      None => None,
-      Some(s) => Some(
-        ferridriver::options::MouseButton::parse(s)
-          .ok_or_else(|| napi::Error::from_reason(format!("Unknown mouse button: {s}")))?,
-      ),
-    };
+    let button = parse_option(o.button.as_deref())?;
     let mut modifiers = Vec::new();
     if let Some(list) = o.modifiers {
       for name in list {
@@ -95,13 +89,7 @@ impl TryFrom<DblClickOptions> for ferridriver::options::DblClickOptions {
   type Error = napi::Error;
 
   fn try_from(o: DblClickOptions) -> std::result::Result<Self, Self::Error> {
-    let button = match o.button.as_deref() {
-      None => None,
-      Some(s) => Some(
-        ferridriver::options::MouseButton::parse(s)
-          .ok_or_else(|| napi::Error::from_reason(format!("Unknown mouse button: {s}")))?,
-      ),
-    };
+    let button = parse_option(o.button.as_deref())?;
     let mut modifiers = Vec::new();
     if let Some(list) = o.modifiers {
       for name in list {

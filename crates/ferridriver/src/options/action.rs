@@ -679,6 +679,18 @@ impl MediaOverride {
     }
   }
 
+  /// Refuse a value `option` does not have, `expected` listing the ones it
+  /// does. `no-override` is how Playwright's protocol writes `null`.
+  fn check(&mut self, option: &'static str, expected: &'static str) -> crate::error::Result<()> {
+    let Self::Set(value) = self else { return Ok(()) };
+    if value == "no-override" {
+      *self = Self::Disabled;
+    } else if !expected.split('|').any(|name| name == value) {
+      return Err(crate::error::FerriError::InvalidOption { option, expected });
+    }
+    Ok(())
+  }
+
   /// `true` when the caller is overriding the field (set-or-disable).
   #[must_use]
   pub fn is_specified(&self) -> bool {
@@ -718,11 +730,41 @@ pub struct EmulateMediaOptions {
   pub reduced_motion: MediaOverride,
   /// Forced-colors: `"active"` or `"none"`.
   pub forced_colors: MediaOverride,
-  /// Prefers-contrast: `"more"`, `"less"`, or `"no-preference"`.
+  /// Prefers-contrast: `"more"` or `"no-preference"`.
   pub contrast: MediaOverride,
 }
 
+pub(super) fn check_media_features(
+  color_scheme: &mut MediaOverride,
+  reduced_motion: &mut MediaOverride,
+  forced_colors: &mut MediaOverride,
+  contrast: &mut MediaOverride,
+) -> crate::error::Result<()> {
+  color_scheme.check("colorScheme", "dark|light|no-preference|no-override")?;
+  reduced_motion.check("reducedMotion", "reduce|no-preference|no-override")?;
+  forced_colors.check("forcedColors", "active|none|no-override")?;
+  contrast.check("contrast", "no-preference|more|no-override")
+}
+
 impl EmulateMediaOptions {
+  /// These options with every value known to be one the browser is asked
+  /// for by name.
+  ///
+  /// # Errors
+  ///
+  /// [`crate::error::FerriError::InvalidOption`] for the first field set to
+  /// something else, in Playwright's words.
+  pub fn checked(mut self) -> crate::error::Result<Self> {
+    self.media.check("media", "screen|print|no-override")?;
+    check_media_features(
+      &mut self.color_scheme,
+      &mut self.reduced_motion,
+      &mut self.forced_colors,
+      &mut self.contrast,
+    )?;
+    Ok(self)
+  }
+
   /// The fields `self` specifies, falling back to `base` for the rest.
   #[must_use]
   pub fn layered_over(&self, base: &Self) -> Self {

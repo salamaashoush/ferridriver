@@ -477,7 +477,7 @@ pub(crate) struct JsBrowserContextOptions {
   #[serde(deserialize_with = "written")]
   reduced_motion: Option<serde_json::Value>,
   screen: Option<JsScreenSize>,
-  service_workers: Option<String>,
+  service_workers: Option<ferridriver::options::ServiceWorkerPolicy>,
   /// `string` = file path; `object` = inline state JSON. Playwright:
   /// `storageState: string | { cookies, origins }`.
   storage_state: Option<serde_json::Value>,
@@ -638,11 +638,6 @@ impl JsBrowserContextOptions {
       width: s.width,
       height: s.height,
     });
-    let service_workers = self.service_workers.and_then(|s| match s.as_str() {
-      "allow" => Some(fo::ServiceWorkerPolicy::Allow),
-      "block" => Some(fo::ServiceWorkerPolicy::Block),
-      _ => None,
-    });
 
     fo::BrowserContextOptions {
       // Not a public `newContext` option in Playwright either: the
@@ -696,7 +691,7 @@ impl JsBrowserContextOptions {
       record_video,
       reduced_motion: lower_media(self.reduced_motion),
       screen,
-      service_workers,
+      service_workers: self.service_workers,
       storage_state: self.storage_state.map(|v| match v {
         serde_json::Value::String(path) => fo::StorageStateInput::Path(std::path::PathBuf::from(path)),
         other => fo::StorageStateInput::Inline(other),

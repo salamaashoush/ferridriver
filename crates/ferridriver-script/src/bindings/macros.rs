@@ -543,10 +543,13 @@ macro_rules! qjs_impl {
           .scope(async move {
             let opts: Option<ferridriver::options::WaitForLoadStateOptions> =
               $crate::bindings::convert::parse_opt_bag(&ctx, options)?;
+            let state = state.0.flatten();
+            let state = state.map(|state| ferridriver::options::LoadState::parse_option("state", &state));
+            let state = $crate::bindings::convert::FerriResultCtxExt::into_js_with(state.transpose(), &ctx)?;
             $crate::bindings::convert::FerriResultCtxExt::into_js_with(
               self
                 .inner
-                .wait_for_load_state(state.0.flatten().as_deref())
+                .wait_for_load_state(state)
                 .maybe_options(opts)
                 .await,
               &ctx,

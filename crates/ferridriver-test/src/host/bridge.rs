@@ -469,12 +469,25 @@ impl TestHostBridge for InfoBridge {
   }
 }
 
+fn named<T: std::str::FromStr<Err = ferridriver::FerriError>>(
+  options: &serde_json::Value,
+  name: &str,
+) -> Result<Option<T>, String> {
+  let value = options.get(name).and_then(serde_json::Value::as_str);
+  value
+    .map(str::parse)
+    .transpose()
+    .map_err(|error: ferridriver::FerriError| error.to_string())
+}
+
 /// Lower the raw Playwright option bag into the runner's
 /// [`crate::expect::ScreenshotMatcherOptions`].
 fn screenshot_options_from_json(
   v: &serde_json::Value,
   ignore_snapshots: bool,
 ) -> Result<crate::expect::ScreenshotMatcherOptions, String> {
+  use ferridriver::options::{AnimationsMode, CaretMode, ScreenshotScale};
+
   let f = |k: &str| v.get(k).and_then(serde_json::Value::as_f64);
   let s = |k: &str| v.get(k).and_then(serde_json::Value::as_str).map(str::to_string);
   // `SnapshotHelper`'s checks (`matchers/toMatchSnapshot.ts`).
@@ -488,25 +501,19 @@ fn screenshot_options_from_json(
     .map(|name| name.parse())
     .transpose()?
     .unwrap_or_default();
-  let r#type = s("type")
-    .map(|name| match name.as_str() {
-      "png" => Ok(ferridriver::options::ScreenshotFormat::Png),
-      "jpeg" => Ok(ferridriver::options::ScreenshotFormat::Jpeg),
-      "webp" => Ok(ferridriver::options::ScreenshotFormat::Webp),
-      other => Err(format!(
-        "Invalid screenshot type \"{other}\": expected \"png\", \"jpeg\", or \"webp\""
-      )),
-    })
-    .transpose()?;
+  let r#type = named(v, "type")?;
+  let animations: Option<AnimationsMode> = named(v, "animations")?;
+  let caret: Option<CaretMode> = named(v, "caret")?;
+  let scale: Option<ScreenshotScale> = named(v, "scale")?;
   Ok(crate::expect::ScreenshotMatcherOptions {
     threshold: f("threshold"),
     max_diff_pixels: v.get("maxDiffPixels").and_then(serde_json::Value::as_u64),
     max_diff_pixel_ratio: f("maxDiffPixelRatio"),
     comparator,
     mask_color: s("maskColor"),
-    animations: s("animations"),
-    caret: s("caret"),
-    scale: s("scale"),
+    animations: animations.map(|name| name.to_string()),
+    caret: caret.map(|name| name.to_string()),
+    scale: scale.map(|name| name.to_string()),
     r#type,
     style_path: match v.get("stylePath") {
       Some(serde_json::Value::String(one)) => vec![std::path::PathBuf::from(one)],

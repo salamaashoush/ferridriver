@@ -28,6 +28,14 @@ pub(crate) fn f64_to_u64(v: f64) -> u64 {
   if v < 0.0 { 0 } else { v as u64 }
 }
 
+/// An enumerated option by the name JS gave it, refused in Playwright's words
+/// when there is no such value.
+pub(crate) fn parse_option<T: std::str::FromStr<Err = ferridriver::FerriError>>(
+  value: Option<&str>,
+) -> napi::Result<Option<T>> {
+  value.map(str::parse).transpose().map_err(crate::error::to_napi)
+}
+
 /// [`f64_to_u64`], saturating at `u32::MAX`.
 pub(crate) fn f64_to_u32(v: f64) -> u32 {
   u32::try_from(f64_to_u64(v)).unwrap_or(u32::MAX)
@@ -374,15 +382,18 @@ pub struct ElementScreenshotOptions {
 
 impl ElementScreenshotOptions {
   /// Lower to core options, materialising `mask` against `page`.
-  #[must_use]
-  pub fn into_core(self, page: &std::sync::Arc<ferridriver::Page>) -> ferridriver::options::ElementScreenshotOptions {
-    ferridriver::options::ElementScreenshotOptions {
-      animations: self
-        .animations
-        .as_deref()
-        .map(ferridriver::options::AnimationsMode::from),
-      caret: self.caret.as_deref().map(ferridriver::options::CaretMode::from),
-      format: self.format.as_deref().map(ferridriver::options::ScreenshotFormat::from),
+  ///
+  /// # Errors
+  ///
+  /// An enumerated option set to a value it does not have.
+  pub fn into_core(
+    self,
+    page: &std::sync::Arc<ferridriver::Page>,
+  ) -> napi::Result<ferridriver::options::ElementScreenshotOptions> {
+    Ok(ferridriver::options::ElementScreenshotOptions {
+      animations: parse_option(self.animations.as_deref())?,
+      caret: parse_option(self.caret.as_deref())?,
+      format: parse_option(self.format.as_deref())?,
       mask: self
         .mask
         .unwrap_or_default()
@@ -393,11 +404,11 @@ impl ElementScreenshotOptions {
       omit_background: self.omit_background,
       path: self.path.map(std::path::PathBuf::from),
       quality: self.quality.map(i64::from),
-      scale: self.scale.as_deref().map(ferridriver::options::ScreenshotScale::from),
+      scale: parse_option(self.scale.as_deref())?,
       style: self.style,
       timeout: self.timeout.map(f64_to_u64),
       auto_mask_secrets: None,
-    }
+    })
   }
 }
 
@@ -521,28 +532,23 @@ impl TryFrom<WaitOptions> for ferridriver::options::WaitOptions {
 
   fn try_from(o: WaitOptions) -> std::result::Result<Self, napi::Error> {
     Ok(Self {
-      state: o
-        .state
-        .as_deref()
-        .map(|s| {
-          ferridriver::options::WaitState::try_from_str(s)
-            .map_err(|bad| napi::Error::from_reason(format!("unknown wait state: {bad}")))
-        })
-        .transpose()?,
+      state: parse_option(o.state.as_deref())?,
       timeout: o.timeout.map(f64_to_u64),
       strict: o.strict,
     })
   }
 }
 
-impl From<ScreenshotOptions> for ferridriver::options::ScreenshotOptions {
-  fn from(o: ScreenshotOptions) -> Self {
-    Self {
-      animations: o.animations.as_deref().map(ferridriver::options::AnimationsMode::from),
-      caret: o.caret.as_deref().map(ferridriver::options::CaretMode::from),
+impl TryFrom<ScreenshotOptions> for ferridriver::options::ScreenshotOptions {
+  type Error = napi::Error;
+
+  fn try_from(o: ScreenshotOptions) -> napi::Result<Self> {
+    Ok(Self {
+      animations: parse_option(o.animations.as_deref())?,
+      caret: parse_option(o.caret.as_deref())?,
       clip: o.clip.map(Into::into),
       full_page: o.full_page,
-      format: o.format.as_deref().map(ferridriver::options::ScreenshotFormat::from),
+      format: parse_option(o.format.as_deref())?,
       // `mask` needs a `Page` to materialise core `Locator` values; the
       // caller (`Page::screenshot`) fills it from `o.mask` selectors.
       mask: Vec::new(),
@@ -550,11 +556,11 @@ impl From<ScreenshotOptions> for ferridriver::options::ScreenshotOptions {
       omit_background: o.omit_background,
       path: o.path.map(std::path::PathBuf::from),
       quality: o.quality.map(i64::from),
-      scale: o.scale.as_deref().map(ferridriver::options::ScreenshotScale::from),
+      scale: parse_option(o.scale.as_deref())?,
       style: o.style,
       timeout: o.timeout.map(f64_to_u64),
       auto_mask_secrets: None,
-    }
+    })
   }
 }
 

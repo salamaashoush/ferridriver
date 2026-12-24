@@ -484,7 +484,7 @@ describe('actions', () => {
     } catch (e) {
       msg = String((e as Error).message ?? e);
     }
-    expect(msg.includes('Unknown mouse button')).toBe(true);
+    expect(msg).toContain('button: expected one of (left|right|middle)');
 
     // Bad modifier string -> typed error.
     msg = 'no-throw';

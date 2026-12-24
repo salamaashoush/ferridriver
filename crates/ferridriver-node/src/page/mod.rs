@@ -503,7 +503,10 @@ impl Page {
       .as_ref()
       .and_then(|o| o.mask.as_ref())
       .map_or_default(|m| m.iter().map(|l| l.selector.clone()).collect());
-    let mut opts: ferridriver::options::ScreenshotOptions = options.map_or_else(Default::default, Into::into);
+    let mut opts = match options {
+      Some(options) => ferridriver::options::ScreenshotOptions::try_from(options)?,
+      None => ferridriver::options::ScreenshotOptions::default(),
+    };
     opts.mask = mask_selectors.into_iter().map(|sel| self.inner.locator(&sel)).collect();
     let bytes = self
       .inner
@@ -1092,11 +1095,11 @@ impl Page {
   #[napi]
   pub async fn mouse_down(&self, x: f64, y: f64, button: Option<String>) -> Result<()> {
     let mouse = self.inner.mouse();
-    mouse.r#move(x, y).await.map_err(crate::error::to_napi)?;
     let opts = ferridriver::page::MouseDownOptions {
-      button: button.as_deref().map(ferridriver::options::MouseButton::from),
+      button: crate::types::parse_option(button.as_deref())?,
       click_count: None,
     };
+    mouse.r#move(x, y).await.map_err(crate::error::to_napi)?;
     mouse.down().options(opts).await.map_err(crate::error::to_napi)?;
     *self
       .mouse_position
@@ -1108,11 +1111,11 @@ impl Page {
   #[napi]
   pub async fn mouse_up(&self, x: f64, y: f64, button: Option<String>) -> Result<()> {
     let mouse = self.inner.mouse();
-    mouse.r#move(x, y).await.map_err(crate::error::to_napi)?;
     let opts = ferridriver::page::MouseUpOptions {
-      button: button.as_deref().map(ferridriver::options::MouseButton::from),
+      button: crate::types::parse_option(button.as_deref())?,
       click_count: None,
     };
+    mouse.r#move(x, y).await.map_err(crate::error::to_napi)?;
     mouse.up().options(opts).await.map_err(crate::error::to_napi)?;
     *self
       .mouse_position

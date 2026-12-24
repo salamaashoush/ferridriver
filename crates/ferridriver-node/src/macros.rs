@@ -491,8 +491,9 @@ macro_rules! napi_selector_surface {
         url: $crate::page::UrlArg<'_>,
         options: Option<$crate::types::WaitForUrlOptions>,
       ) -> napi::Result<napi::bindgen_prelude::AsyncBlock<()>> {
-        let wait = $crate::abort::Bag::bag(self.inner.wait_for_url($crate::page::url_condition(url)?), options)?;
-        napi::bindgen_prelude::AsyncBlockBuilder::new(async move { $crate::error::IntoNapi::into_napi(wait.await) })
+        let wait = $crate::page::url_condition(url)
+          .and_then(|condition| $crate::abort::Bag::bag(self.inner.wait_for_url(condition), options));
+        napi::bindgen_prelude::AsyncBlockBuilder::new(async move { $crate::error::IntoNapi::into_napi(wait?.await) })
           .build(&env)
       }
 
@@ -547,8 +548,10 @@ macro_rules! napi_selector_surface {
         state: Option<String>,
         options: Option<$crate::types::WaitForLoadStateOptions>,
       ) -> napi::Result<()> {
+        let state = state.map(|state| ferridriver::options::LoadState::parse_option("state", &state));
+        let state = $crate::error::IntoNapi::into_napi(state.transpose())?;
         $crate::error::IntoNapi::into_napi(
-          $crate::abort::Bag::bag(self.inner.wait_for_load_state(state.as_deref()), options)?.await,
+          $crate::abort::Bag::bag(self.inner.wait_for_load_state(state), options)?.await,
         )
       }
 
@@ -754,7 +757,7 @@ macro_rules! napi_element_actions {
         mut options: Option<$crate::types::ElementScreenshotOptions>,
       ) -> napi::Result<napi::bindgen_prelude::Buffer> {
         let signal = $crate::abort::take(&mut options);
-        let opts = options.unwrap_or_default().into_core(self.inner.page());
+        let opts = options.unwrap_or_default().into_core(self.inner.page())?;
         let bytes =
           $crate::error::IntoNapi::into_napi(self.inner.screenshot().options(opts).maybe_signal(signal).await)?;
         Ok(bytes.into())

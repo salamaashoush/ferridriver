@@ -655,35 +655,14 @@ crate::bindings::macros::qjs_impl! {
     ) -> rquickjs::Result<()> {
       call_site
         .scope(async move {
-          #[derive(serde::Deserialize, Default)]
-          #[serde(rename_all = "camelCase", default)]
-          struct JsWaitOpts {
-            state: Option<String>,
-            timeout: Option<u64>,
-          }
-          let parsed: JsWaitOpts = match options.0 {
-            Some(v) if !v.is_undefined() && !v.is_null() => crate::bindings::convert::serde_from_js(&ctx, v)?,
-            _ => JsWaitOpts::default(),
+          let options = ferridriver::options::WaitOptions {
+            strict: None,
+            ..crate::bindings::page::parse_wait_options(&ctx, options)?
           };
           self
             .inner
             .wait_for()
-            .options(ferridriver::options::WaitOptions {
-              state: parsed
-                .state
-                .as_deref()
-                .map(|s| {
-                  ferridriver::options::WaitState::try_from_str(s).map_err(|bad| {
-                    crate::bindings::registry::throw_script_error(
-                      &ctx,
-                      &crate::ScriptError::internal(format!("unknown wait state: {bad}")),
-                    )
-                  })
-                })
-                .transpose()?,
-              timeout: parsed.timeout,
-              strict: None,
-            })
+            .options(options)
             .await
             .into_js_with(&ctx)
         })

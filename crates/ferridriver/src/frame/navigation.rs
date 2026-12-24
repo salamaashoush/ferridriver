@@ -244,7 +244,7 @@ impl Frame {
     };
     let state = match opts.wait_until.unwrap_or_default() {
       crate::options::LoadState::Commit => return Ok(response),
-      state => state.as_str(),
+      state => state,
     };
     let remaining = remaining_timeout(deadline)
       .ok_or_else(|| crate::error::FerriError::timeout("waiting for navigation", timeout_ms))?;
@@ -371,7 +371,7 @@ impl Frame {
     }
     let state = match opts.wait_until.unwrap_or_default() {
       crate::options::LoadState::Commit => return Ok(()),
-      state => state.as_str(),
+      state => state,
     };
     let remaining = remaining_timeout(deadline).ok_or_else(timed_out)?;
     self
@@ -497,14 +497,14 @@ impl Frame {
               },
               _ => {
                 need_frame_tree = true;
-                Some(wait_until.as_str())
+                Some(wait_until)
               },
             }
           },
-          state @ crate::options::LoadState::NetworkIdle => {
+          crate::options::LoadState::NetworkIdle => {
             self.page.inner.set_content(html).await?;
             need_frame_tree = true;
-            Some(state.as_str())
+            Some(wait_until)
           },
         }
       } else {
@@ -526,10 +526,13 @@ impl Frame {
         if written.is_none() && load {
           let timeout = Some(remaining_timeout(deadline).ok_or_else(timed_out)?);
           self
-            .wait_for_load_state_impl(Some("load"), crate::options::WaitForLoadStateOptions { timeout })
+            .wait_for_load_state_impl(
+              Some(crate::options::LoadState::Load),
+              crate::options::WaitForLoadStateOptions { timeout },
+            )
             .await?;
         }
-        (wait_until == crate::options::LoadState::NetworkIdle).then_some("networkidle")
+        (wait_until == crate::options::LoadState::NetworkIdle).then_some(wait_until)
       };
       if let Some(state) = state {
         let remaining = remaining_timeout(deadline).ok_or_else(timed_out)?;
@@ -574,10 +577,9 @@ impl Frame {
   #[track_caller]
   pub fn wait_for_load_state(
     &self,
-    state: Option<&str>,
+    state: Option<crate::options::LoadState>,
   ) -> crate::action::Action<'static, crate::options::WaitForLoadStateOptions, ()> {
     let frame = self.clone();
-    let state = state.map(str::to_string);
     crate::action::Action::new(move |opts| {
       Box::pin(async move {
         frame
@@ -585,8 +587,8 @@ impl Frame {
           .traced_as(
             "Frame",
             "waitForLoadState",
-            serde_json::json!({ "state": state.clone().unwrap_or_else(|| "load".to_string()) }),
-            frame.wait_for_load_state_impl(state.as_deref(), opts),
+            serde_json::json!({ "state": state.unwrap_or_default().as_str() }),
+            frame.wait_for_load_state_impl(state, opts),
           )
           .await
       })
@@ -602,9 +604,10 @@ impl Frame {
   /// to a target swap (`WebKit`) re-arms instead of hanging forever.
   pub(crate) async fn wait_for_load_state_impl(
     &self,
-    state: Option<&str>,
+    state: Option<crate::options::LoadState>,
     opts: crate::options::WaitForLoadStateOptions,
   ) -> Result<()> {
+    use crate::options::LoadState;
     const JS_WAIT_LOAD: &str = "() => document.readyState === 'complete' \
        ? true \
        : new Promise(function(resolve) { window.addEventListener('load', function() { resolve(true); }, { once: true }); })";
@@ -633,13 +636,17 @@ impl Frame {
        })(); \
      })";
 
-    let state = state.unwrap_or("load");
+    let state = state.unwrap_or_default();
+    // Every document a frame can show has committed.
+    if state == LoadState::Commit {
+      return Ok(());
+    }
     let timeout_ms = opts.timeout.unwrap_or_else(|| self.page.default_timeout());
     let main = self.is_main_frame();
 
     // Playwright's `networkidle` is a lifecycle event of the document,
     // fired once and kept: a wait after it returns at once.
-    if state == "networkidle"
+    if state == LoadState::NetworkIdle
       && let Some(network_idle) = self.page.inner().network_idle().cloned()
     {
       let frame_id = Arc::clone(&self.live(main).id);
@@ -662,12 +669,12 @@ impl Frame {
     // state passes regardless of how small the timeout is. Without this,
     // the promise attempt's own round trip would eat a tiny budget and
     // report a false timeout on slower transports.
-    if state != "networkidle"
+    if state != LoadState::NetworkIdle
       && let Ok(Some(v)) = self.live(main).backend_eval_expr("document.readyState").await
     {
       let s = v.as_str().unwrap_or("loading");
       let reached = match state {
-        "domcontentloaded" => s == "interactive" || s == "complete",
+        LoadState::DomContentLoaded => s == "interactive" || s == "complete",
         _ => s == "complete",
       };
       if reached {
@@ -678,9 +685,9 @@ impl Frame {
     let deadline = deadline_after(timeout_ms);
 
     let (js, timeout_label) = match state {
-      "domcontentloaded" => (JS_WAIT_DOMCONTENTLOADED, "waiting for domcontentloaded"),
-      "networkidle" => (JS_WAIT_NETWORKIDLE, "waiting for networkidle"),
-      _ => (JS_WAIT_LOAD, "waiting for load state"),
+      LoadState::DomContentLoaded => (JS_WAIT_DOMCONTENTLOADED, "waiting for domcontentloaded"),
+      LoadState::NetworkIdle => (JS_WAIT_NETWORKIDLE, "waiting for networkidle"),
+      LoadState::Load | LoadState::Commit => (JS_WAIT_LOAD, "waiting for load state"),
     };
 
     crate::operation_budget::scoped(timeout_ms, || timeout_label.into(), async move {

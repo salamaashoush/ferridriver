@@ -341,12 +341,11 @@ fn lower_viewport(
 
 impl NapiBrowserContextOptions {
   /// Lower into the core [`ferridriver::options::BrowserContextOptions`]
-  /// bag. Unknown string values for enum-typed fields fall back to
-  /// `None` (same-as-absent), matching Playwright's lenient client-side
-  /// parsing.
+  /// bag.
   ///
   /// # Errors
   ///
+  /// `serviceWorkers` set to neither of its values, and
   /// `networkConditions` that is neither a known preset nor valid numbers:
   /// a monitor that silently runs unthrottled measures the wrong thing.
   pub fn into_core(self) -> Result<ferridriver::options::BrowserContextOptions> {
@@ -380,11 +379,7 @@ impl NapiBrowserContextOptions {
       width: crate::types::f64_to_i64(s.width),
       height: crate::types::f64_to_i64(s.height),
     });
-    let service_workers = self.service_workers.and_then(|s| match s.as_str() {
-      "allow" => Some(fo::ServiceWorkerPolicy::Allow),
-      "block" => Some(fo::ServiceWorkerPolicy::Block),
-      _ => None,
-    });
+    let service_workers = crate::types::parse_option(self.service_workers.as_deref())?;
     let storage_state = self.storage_state.and_then(|v| match v {
       serde_json::Value::String(s) => Some(fo::StorageStateInput::Path(std::path::PathBuf::from(s))),
       serde_json::Value::Null => None,

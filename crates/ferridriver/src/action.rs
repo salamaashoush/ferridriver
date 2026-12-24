@@ -4,7 +4,7 @@
 //!
 //! ```ignore
 //! page.goto("https://example.com").await?;
-//! page.goto(url).wait_until("networkidle").timeout(10_000).await?;
+//! page.goto(url).wait_until(LoadState::NetworkIdle).timeout(10_000).await?;
 //! locator.click().button(MouseButton::Right).position((10.0, 20.0)).await?;
 //! ```
 //!

@@ -58,7 +58,7 @@ pub(crate) fn now_millis() -> u64 {
 fn button(name: Option<&str>) -> Outcome<MouseButton> {
   match name {
     None => Ok(MouseButton::Left),
-    Some(name) => MouseButton::parse(name).ok_or_else(|| format!("unknown mouse button '{name}'")),
+    Some(name) => name.parse().map_err(|error: ferridriver::FerriError| error.to_string()),
   }
 }
 

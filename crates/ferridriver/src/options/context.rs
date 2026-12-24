@@ -878,6 +878,8 @@ pub enum ServiceWorkerPolicy {
   Block,
 }
 
+option_names!(ServiceWorkerPolicy, "serviceWorkers", Allow = "allow", Block = "block");
+
 /// `BrowserContextOptions` — the option bag accepted by
 /// `Browser::new_context`. Full 28-field shape.
 ///
@@ -1005,6 +1007,22 @@ impl BrowserContextOptions {
       has_touch: self.has_touch.unwrap_or(false),
       is_landscape: false,
     })
+  }
+
+  /// These options with every media feature known to be one the browser is
+  /// asked for by name.
+  ///
+  /// # Errors
+  ///
+  /// As [`EmulateMediaOptions::checked`].
+  pub fn checked(mut self) -> crate::error::Result<Self> {
+    super::action::check_media_features(
+      &mut self.color_scheme,
+      &mut self.reduced_motion,
+      &mut self.forced_colors,
+      &mut self.contrast,
+    )?;
+    Ok(self)
   }
 
   /// The options `self` names, falling back to `base` for each one it

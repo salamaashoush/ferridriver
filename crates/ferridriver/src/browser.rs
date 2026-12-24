@@ -550,7 +550,8 @@ impl Browser {
         let opts = match &this.inherited_context_options {
           Some(base) => opts.layered_over(base),
           None => opts,
-        };
+        }
+        .checked()?;
         let restore = opts.clone();
         let context = this.new_context_impl(Some(opts), true).await;
         context.restore_storage_state_credentials(&restore).await?;
@@ -610,6 +611,7 @@ impl Browser {
             "This browser does not support isolated contexts; use its default context",
           ));
         }
+        let opts = opts.checked()?;
         let restore = opts.clone();
         let context = this.new_context_impl(Some(opts), false).await;
         context.restore_storage_state_credentials(&restore).await?;

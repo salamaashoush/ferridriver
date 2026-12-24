@@ -99,10 +99,7 @@ impl Mouse {
   #[napi]
   pub async fn click(&self, x: f64, y: f64, options: Option<MouseClickOptions>) -> Result<()> {
     let opts = ferridriver::page::MouseClickOptions {
-      button: options
-        .as_ref()
-        .and_then(|o| o.button.as_deref())
-        .map(ferridriver::options::MouseButton::from),
+      button: crate::types::parse_option(options.as_ref().and_then(|o| o.button.as_deref()))?,
       click_count: options
         .as_ref()
         .and_then(|o| o.click_count)
@@ -137,10 +134,7 @@ impl Mouse {
   #[napi]
   pub async fn dblclick(&self, x: f64, y: f64, options: Option<MouseClickOptions>) -> Result<()> {
     let opts = ferridriver::page::MouseClickOptions {
-      button: options
-        .as_ref()
-        .and_then(|o| o.button.as_deref())
-        .map(ferridriver::options::MouseButton::from),
+      button: crate::types::parse_option(options.as_ref().and_then(|o| o.button.as_deref()))?,
       click_count: None,
       delay: options.as_ref().and_then(|o| o.delay).map(crate::types::f64_to_u64),
     };
@@ -159,10 +153,7 @@ impl Mouse {
   #[napi]
   pub async fn down(&self, options: Option<MouseClickOptions>) -> Result<()> {
     let opts = ferridriver::page::MouseDownOptions {
-      button: options
-        .as_ref()
-        .and_then(|o| o.button.as_deref())
-        .map(ferridriver::options::MouseButton::from),
+      button: crate::types::parse_option(options.as_ref().and_then(|o| o.button.as_deref()))?,
       click_count: options
         .as_ref()
         .and_then(|o| o.click_count)
@@ -181,10 +172,7 @@ impl Mouse {
   #[napi]
   pub async fn up(&self, options: Option<MouseClickOptions>) -> Result<()> {
     let opts = ferridriver::page::MouseUpOptions {
-      button: options
-        .as_ref()
-        .and_then(|o| o.button.as_deref())
-        .map(ferridriver::options::MouseButton::from),
+      button: crate::types::parse_option(options.as_ref().and_then(|o| o.button.as_deref()))?,
       click_count: options
         .as_ref()
         .and_then(|o| o.click_count)

@@ -224,6 +224,31 @@ mod media_override_tests {
   }
 
   #[test]
+  fn a_feature_takes_only_its_own_values() {
+    let asked = |media: &str, contrast: &str| {
+      EmulateMediaOptions {
+        media: media.into(),
+        contrast: contrast.into(),
+        ..Default::default()
+      }
+      .checked()
+    };
+    assert_eq!(
+      asked("print", "more").unwrap().media,
+      MediaOverride::Set("print".into())
+    );
+    assert_eq!(asked("no-override", "more").unwrap().media, MediaOverride::Disabled);
+    assert_eq!(
+      asked("prnt", "more").unwrap_err().to_string(),
+      "media: expected one of (screen|print|no-override)"
+    );
+    assert_eq!(
+      asked("print", "mroe").unwrap_err().to_string(),
+      "contrast: expected one of (no-preference|more|no-override)"
+    );
+  }
+
+  #[test]
   fn default_emulate_media_is_all_unchanged() {
     let o = EmulateMediaOptions::default();
     assert_eq!(o.media, MediaOverride::Unchanged);
@@ -427,6 +452,41 @@ mod init_script_tests {
   fn content_passes_through_verbatim() {
     let src = evaluation_script(InitScriptSource::Content("let z = 2;".into()), None).unwrap();
     assert_eq!(src, "let z = 2;");
+  }
+}
+
+#[cfg(test)]
+mod option_name_tests {
+  use super::*;
+
+  #[test]
+  fn a_name_is_read_back_and_another_refused() {
+    for state in [
+      LoadState::Load,
+      LoadState::DomContentLoaded,
+      LoadState::NetworkIdle,
+      LoadState::Commit,
+    ] {
+      assert_eq!(state.as_str().parse::<LoadState>().unwrap(), state);
+    }
+    let refused = "laod".parse::<LoadState>().unwrap_err();
+    assert_eq!(
+      refused.to_string(),
+      "waitUntil: expected one of (load|domcontentloaded|networkidle|commit)"
+    );
+    assert_eq!(
+      LoadState::parse_option("state", "laod").unwrap_err().to_string(),
+      "state: expected one of (load|domcontentloaded|networkidle|commit)"
+    );
+  }
+
+  #[test]
+  fn an_option_bag_refuses_a_misspelt_name() {
+    let refused = serde_json::from_value::<GotoOptions>(serde_json::json!({ "waitUntil": "laod" })).unwrap_err();
+    assert_eq!(
+      refused.to_string(),
+      "waitUntil: expected one of (load|domcontentloaded|networkidle|commit)"
+    );
   }
 }
 

@@ -18,7 +18,7 @@ use crate::bindings::convert::serde_from_js;
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct JsMouseClickOptions {
-  button: Option<String>,
+  button: Option<ferridriver::options::MouseButton>,
   click_count: Option<u32>,
   delay: Option<u64>,
 }
@@ -72,7 +72,7 @@ impl MouseJs {
   ) -> rquickjs::Result<()> {
     let o = parse_click_options(&ctx, options)?;
     let opts = ferridriver::page::MouseClickOptions {
-      button: o.button.as_deref().map(ferridriver::options::MouseButton::from),
+      button: o.button,
       click_count: o.click_count,
       delay: o.delay,
     };
@@ -128,7 +128,7 @@ impl MouseJs {
   ) -> rquickjs::Result<()> {
     let o = parse_click_options(&ctx, options)?;
     let opts = ferridriver::page::MouseClickOptions {
-      button: o.button.as_deref().map(ferridriver::options::MouseButton::from),
+      button: o.button,
       click_count: None,
       delay: o.delay,
     };
@@ -152,7 +152,7 @@ impl MouseJs {
   ) -> rquickjs::Result<()> {
     let o = parse_click_options(&ctx, options)?;
     let opts = ferridriver::page::MouseDownOptions {
-      button: o.button.as_deref().map(ferridriver::options::MouseButton::from),
+      button: o.button,
       click_count: o.click_count,
     };
     call_site
@@ -175,7 +175,7 @@ impl MouseJs {
   ) -> rquickjs::Result<()> {
     let o = parse_click_options(&ctx, options)?;
     let opts = ferridriver::page::MouseUpOptions {
-      button: o.button.as_deref().map(ferridriver::options::MouseButton::from),
+      button: o.button,
       click_count: o.click_count,
     };
     call_site

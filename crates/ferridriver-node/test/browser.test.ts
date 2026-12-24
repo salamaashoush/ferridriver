@@ -828,7 +828,7 @@ for (const backend of BACKENDS) {
         caught = e;
       }
       expect(caught).not.toBeNull();
-      expect(String((caught as Error).message)).toContain("Unknown mouse button");
+      expect(String((caught as Error).message)).toContain("button: expected one of (left|right|middle)");
     });
 
     it("click rejects unknown modifier string", async () => {

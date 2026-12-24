@@ -377,6 +377,7 @@ impl BrowserType {
     context: crate::options::BrowserContextOptions,
     remote_downloads: Option<crate::download::RemoteDownloads>,
   ) -> Result<ContextRef> {
+    let context = context.checked()?;
     let plan = LaunchPlan {
       backend: BackendKind::CdpWs,
       kind: BrowserKind::Chromium,
@@ -437,6 +438,7 @@ impl BrowserType {
     resources: Option<&crate::BrowserResources>,
   ) -> Result<ContextRef> {
     let LaunchPersistentContextOptions { launch, context } = options;
+    let context = context.checked()?;
     if let Some(certs) = context.client_certificates.as_deref()
       && !certs.is_empty()
     {

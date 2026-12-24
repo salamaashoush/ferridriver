@@ -1167,9 +1167,11 @@ impl AnyPage {
   ///
   /// # Errors
   ///
-  /// Forwards the error of sending the media overrides; the page's previous overrides are kept when
+  /// `FerriError::InvalidOption` for a value its field does not have. Otherwise forwards the error
+  /// of sending the media overrides; the page's previous overrides are kept when
   /// it fails.
   pub async fn emulate_media(&self, update: &crate::options::EmulateMediaOptions) -> Result<()> {
+    let update = update.clone().checked()?;
     let mut emulation = self.media_emulation().lock().await;
     let updated = update.layered_over(&emulation.page);
     let previous = std::mem::replace(&mut emulation.page, updated);

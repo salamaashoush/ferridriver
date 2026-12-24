@@ -387,6 +387,18 @@ pub(super) async fn capture_page_ref_with_options(
   capture_target(page, None, options).await
 }
 
+fn capture_option<T: std::str::FromStr<Err = ferridriver::FerriError>>(
+  value: Option<&str>,
+) -> Result<Option<T>, TestFailure> {
+  value.map(str::parse).transpose().map_err(|error| TestFailure {
+    message: format!("toHaveScreenshot: {error}"),
+    stack: None,
+    diff: None,
+    screenshot: None,
+    error_context: None,
+  })
+}
+
 async fn capture_target(
   page: &ferridriver::Page,
   locator: Option<&Locator>,
@@ -420,23 +432,9 @@ async fn capture_target(
   // `animations ?? 'disabled'` and `scale ?? 'css'`
   // (`matchers/toMatchSnapshot.ts`), so a baseline does not depend on the
   // moment an animation was caught or on the device pixel ratio.
-  let animations = match options.animations.as_deref() {
-    Some("allow") => Some(AnimationsMode::Allow),
-    Some("disabled") | None => Some(AnimationsMode::Disabled),
-    _ => None,
-  };
-  // Playwright's default is `hide`; only an explicit `initial` keeps the
-  // caret.
-  let caret = match options.caret.as_deref() {
-    Some("initial") => Some(CaretMode::Initial),
-    Some("hide") => Some(CaretMode::Hide),
-    _ => None,
-  };
-  let scale = match options.scale.as_deref() {
-    Some("device") => Some(ScreenshotScale::Device),
-    Some("css") | None => Some(ScreenshotScale::Css),
-    _ => None,
-  };
+  let animations = capture_option(options.animations.as_deref())?.or(Some(AnimationsMode::Disabled));
+  let caret: Option<CaretMode> = capture_option(options.caret.as_deref())?;
+  let scale = capture_option(options.scale.as_deref())?.or(Some(ScreenshotScale::Css));
 
   let mask: Vec<Locator> = if options.mask.is_empty() {
     Vec::new()

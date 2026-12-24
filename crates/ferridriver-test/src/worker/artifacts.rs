@@ -649,7 +649,7 @@ pub(super) async fn capture_screenshot(
   let opts = ferridriver::options::ScreenshotOptions {
     full_page: Some(wanted.full_page.unwrap_or(true)),
     omit_background: wanted.omit_background,
-    format: Some("png".into()),
+    format: Some(ferridriver::options::ScreenshotFormat::Png),
     timeout: Some(u64::try_from(FAILURE_SCREENSHOT_TIMEOUT.as_millis()).unwrap_or(5_000)),
     ..Default::default()
   };

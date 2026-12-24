@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use crate::step::StepError;
+use ferridriver::options::LoadState;
 use ferridriver_bdd_macros::{step, when};
 use ferridriver_test::expect::{POLL_INTERVALS, expect};
 
@@ -49,24 +50,17 @@ async fn wait_for_hidden(world: &mut BrowserWorld, selector: String) {
 async fn wait_for_page_load(world: &mut BrowserWorld) {
   world
     .page()?
-    .wait_for_load_state(Some("load"))
+    .wait_for_load_state(Some(LoadState::Load))
     .await
     .map_err(|e| StepError::wrap("wait for page load", &e))?;
 }
 
 #[when("I wait for load state {string}")]
 async fn wait_for_load_state(world: &mut BrowserWorld, state: String) {
-  match state.as_str() {
-    "load" | "domcontentloaded" | "networkidle" => {},
-    _ => {
-      return Err(StepError::from(format!(
-        "unknown load state \"{state}\" (expected \"load\", \"domcontentloaded\", or \"networkidle\")"
-      )));
-    },
-  }
+  let state = LoadState::parse_option("state", &state).map_err(|e| StepError::from(e.to_string()))?;
   world
     .page()?
-    .wait_for_load_state(Some(&state))
+    .wait_for_load_state(Some(state))
     .await
     .map_err(|e| StepError::wrap(format!("wait for load state \"{state}\""), &e))?;
 }

@@ -337,9 +337,10 @@ context.clear_cookies().name("session").await?;
 ```
 
 Enumerated options are real enums (`LoadState`, `WaitState`,
-`ScreenshotFormat`, `Role`, `MouseButton`, ...) with `From<&str>` so
-string literals keep working; timeout/delay setters take untyped millisecond
-literals (`2_000`) or a `Duration`. Bindings and code that already hold a
+`ScreenshotFormat`, `Role`, `MouseButton`, ...). A name that is only known at
+run time goes through `name.parse()?`, which refuses one the option does not
+have; timeout/delay setters take untyped millisecond literals (`2_000`) or a
+`Duration`. Bindings and code that already hold a
 parsed option struct pass it wholesale with `.options(bag)` or
 `.maybe_options(maybe_bag)`.
 

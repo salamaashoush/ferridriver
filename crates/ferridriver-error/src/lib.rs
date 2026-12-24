@@ -93,6 +93,14 @@ pub enum FerriError {
   #[error("invalid argument {name:?}: {reason}")]
   InvalidArgument { name: String, reason: String },
 
+  /// An enumerated option was given a value it does not have. `expected`
+  /// lists the ones it does, separated by `|`.
+  #[error("{option}: expected one of ({expected})")]
+  InvalidOption {
+    option: &'static str,
+    expected: &'static str,
+  },
+
   /// Feature requested is valid Playwright API but not yet implemented for
   /// the active backend.
   #[error("unsupported operation: {0}")]

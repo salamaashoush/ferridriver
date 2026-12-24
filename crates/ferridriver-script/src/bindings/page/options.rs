@@ -152,8 +152,9 @@ pub(crate) fn parse_wait_for_navigation_options<'js>(
     timeout: opt_timeout_ms(options)?,
     url,
     wait_until: opt_str_field(options, "waitUntil")?
-      .as_deref()
-      .map(ferridriver::options::LoadState::from),
+      .map(|state| state.parse())
+      .transpose()
+      .into_js_with(ctx)?,
   })
 }
 
@@ -521,12 +522,12 @@ pub(super) fn parse_audit_options<'js>(
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct JsScreenshotOptions {
-  animations: Option<String>,
-  caret: Option<String>,
+  animations: Option<ferridriver::options::AnimationsMode>,
+  caret: Option<ferridriver::options::CaretMode>,
   clip: Option<JsClipRect>,
   full_page: Option<bool>,
   #[serde(rename = "type")]
-  format: Option<String>,
+  format: Option<ferridriver::options::ScreenshotFormat>,
   // `mask` is NOT decoded here: Playwright takes `Locator[]`, and a
   // `LocatorJs` class instance is not serde-deserialisable. It is read
   // manually from the options object via `parse_mask_locators` before
@@ -537,7 +538,7 @@ struct JsScreenshotOptions {
   omit_background: Option<bool>,
   path: Option<String>,
   quality: Option<i64>,
-  scale: Option<String>,
+  scale: Option<ferridriver::options::ScreenshotScale>,
   style: Option<String>,
   timeout: Option<u64>,
 }
@@ -603,17 +604,17 @@ pub(crate) fn parse_screenshot_options<'js>(
         crate::bindings::convert::writable(ctx, std::path::Path::new(path))?;
       }
       Ok(ferridriver::options::ScreenshotOptions {
-        animations: js.animations.as_deref().map(ferridriver::options::AnimationsMode::from),
-        caret: js.caret.as_deref().map(ferridriver::options::CaretMode::from),
+        animations: js.animations,
+        caret: js.caret,
         clip: js.clip.map(Into::into),
         full_page: js.full_page,
-        format: js.format.as_deref().map(ferridriver::options::ScreenshotFormat::from),
+        format: js.format,
         mask,
         mask_color: js.mask_color,
         omit_background: js.omit_background,
         path: js.path.map(std::path::PathBuf::from),
         quality: js.quality,
-        scale: js.scale.as_deref().map(ferridriver::options::ScreenshotScale::from),
+        scale: js.scale,
         style: js.style,
         timeout: js.timeout,
         auto_mask_secrets: None,
