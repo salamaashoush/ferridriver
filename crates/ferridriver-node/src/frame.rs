@@ -129,6 +129,6 @@ impl Frame {
     text: String,
     options: Option<crate::types::TypeOptions>,
   ) -> Result<()> {
-    self.inner.r#type(&selector, &text).bag(options)?.await.into_napi()
+    self.inner.type_text(&selector, &text).bag(options)?.await.into_napi()
   }
 }

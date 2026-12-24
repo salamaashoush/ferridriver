@@ -69,7 +69,7 @@ impl Keyboard {
     self
       .page
       .keyboard()
-      .r#type(&text)
+      .type_text(&text)
       .maybe_options(opts)
       .await
       .map_err(crate::error::to_napi)
@@ -117,7 +117,7 @@ impl Mouse {
     let step_count = steps
       .map(|s| u32::try_from(s).map_err(|_| napi::Error::from_reason("steps must be non-negative")))
       .transpose()?;
-    let mut action = self.page.mouse().r#move(x, y);
+    let mut action = self.page.mouse().move_to(x, y);
     if let Some(steps) = step_count {
       action = action.steps(steps);
     }

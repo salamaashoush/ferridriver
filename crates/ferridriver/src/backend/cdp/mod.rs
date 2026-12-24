@@ -686,7 +686,7 @@ pub struct CdpPageInner {
   /// `window.screen` is reported by the SAME override that carries the
   /// viewport, so every later `setViewportSize` has to re-send it or
   /// the screen silently collapses back onto the viewport.
-  context_screen: Arc<std::sync::Mutex<Option<crate::options::ScreenSize>>>,
+  context_screen: Arc<std::sync::Mutex<Option<crate::options::ViewportSize>>>,
   /// Frame tree captured during the per-page `enable_domains` parallel
   /// batch — `Page::with_context::seed_frame_cache` consumes this
   /// instead of paying a sequential `Page.getFrameTree` RTT once

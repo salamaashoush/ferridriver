@@ -818,7 +818,7 @@ macro_rules! qjs_impl {
           .scope(async move {
             let opts = $crate::bindings::convert::parse_type_options(&ctx, options)?;
             $crate::bindings::convert::FerriResultCtxExt::into_js_with(
-              self.inner.r#type(&selector, &text).maybe_options(opts).await,
+              self.inner.type_text(&selector, &text).maybe_options(opts).await,
               &ctx,
             )
           })

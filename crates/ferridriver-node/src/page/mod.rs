@@ -140,7 +140,7 @@ impl Page {
   pub fn request(&self) -> Result<crate::http_client::HttpClient> {
     let client = self
       .inner
-      .http_client()
+      .request()
       .ok_or_else(|| napi::Error::from_reason("page has no associated browser context"))?;
     Ok(crate::http_client::HttpClient::wrap(client))
   }
@@ -335,7 +335,7 @@ impl Page {
   ) -> Result<()> {
     self
       .inner
-      .r#type(&selector, &text)
+      .type_text(&selector, &text)
       .bag(options)?
       .await
       .map_err(crate::error::to_napi)
@@ -551,10 +551,10 @@ impl Page {
   pub async fn set_viewport_size(&self, size: crate::context::NapiViewportSize) -> Result<()> {
     self
       .inner
-      .set_viewport_size(
+      .set_viewport_size((
         crate::types::f64_to_i64(size.width),
         crate::types::f64_to_i64(size.height),
-      )
+      ))
       .await
       .map_err(crate::error::to_napi)
   }
@@ -582,7 +582,7 @@ impl Page {
   /// Move mouse to coordinates without clicking.
   #[napi]
   pub async fn move_mouse(&self, x: f64, y: f64) -> Result<()> {
-    self.inner.mouse().r#move(x, y).await.map_err(crate::error::to_napi)
+    self.inner.mouse().move_to(x, y).await.map_err(crate::error::to_napi)
   }
 
   /// Move mouse smoothly with bezier easing.
@@ -606,7 +606,12 @@ impl Page {
 
   #[napi]
   pub async fn type_str(&self, text: String) -> Result<()> {
-    self.inner.keyboard().r#type(&text).await.map_err(crate::error::to_napi)
+    self
+      .inner
+      .keyboard()
+      .type_text(&text)
+      .await
+      .map_err(crate::error::to_napi)
   }
 
   #[napi]
@@ -815,13 +820,10 @@ impl Page {
   /// `null` when no viewport emulation is applied.
   #[napi(ts_return_type = "{ width: number, height: number } | null")]
   pub fn viewport_size(&self) -> Option<crate::context::NapiViewportSize> {
-    self
-      .inner
-      .viewport_size()
-      .map(|(w, h)| crate::context::NapiViewportSize {
-        width: f64::from(i32::try_from(w).unwrap_or(i32::MAX)),
-        height: f64::from(i32::try_from(h).unwrap_or(i32::MAX)),
-      })
+    self.inner.viewport_size().map(|size| crate::context::NapiViewportSize {
+      width: f64::from(i32::try_from(size.width).unwrap_or(i32::MAX)),
+      height: f64::from(i32::try_from(size.height).unwrap_or(i32::MAX)),
+    })
   }
 
   #[napi]
@@ -1087,7 +1089,7 @@ impl Page {
       button: crate::types::parse_option(button.as_deref())?,
       click_count: None,
     };
-    mouse.r#move(x, y).await.map_err(crate::error::to_napi)?;
+    mouse.move_to(x, y).await.map_err(crate::error::to_napi)?;
     mouse.down().options(opts).await.map_err(crate::error::to_napi)
   }
 
@@ -1098,7 +1100,7 @@ impl Page {
       button: crate::types::parse_option(button.as_deref())?,
       click_count: None,
     };
-    mouse.r#move(x, y).await.map_err(crate::error::to_napi)?;
+    mouse.move_to(x, y).await.map_err(crate::error::to_napi)?;
     mouse.up().options(opts).await.map_err(crate::error::to_napi)
   }
 

@@ -78,7 +78,7 @@ async fn set_user_agent(world: &mut BrowserWorld, ua: String) {
 async fn set_viewport(world: &mut BrowserWorld, width: i64, height: i64) {
   world
     .page()?
-    .set_viewport_size(width, height)
+    .set_viewport_size((width, height))
     .await
     .map_err(|e| StepError::wrap("set viewport", &e))?;
 }

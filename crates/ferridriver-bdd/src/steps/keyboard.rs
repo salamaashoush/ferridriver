@@ -26,7 +26,7 @@ async fn type_text(world: &mut BrowserWorld, text: String) {
   world
     .page()?
     .keyboard()
-    .r#type(&text)
+    .type_text(&text)
     .await
     .map_err(|e| StepError::wrap(format!("type \"{text}\""), &e))?;
 }

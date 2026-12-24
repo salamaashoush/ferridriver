@@ -10,7 +10,7 @@ use ferridriver_cdp_proto::target::SetAutoAttach;
 
 use crate::backend::media::{MediaEmulation, MediaFeatures};
 use crate::error::Result;
-use crate::options::{EmulateMediaOptions, MediaOverride, ScreenSize, ViewportConfig};
+use crate::options::{EmulateMediaOptions, MediaOverride, ViewportConfig, ViewportSize};
 
 /// `navigator.maxTouchPoints` as Playwright has it. Chrome leaves it at 0
 /// on some channels when it is not told.
@@ -34,7 +34,7 @@ pub(super) const FOCUSED: SetFocusEmulationEnabled = SetFocusEmulationEnabled { 
 
 /// The metrics of a page of `config`, after Playwright's `_metricsOverride`
 /// in `crPage.ts`.
-pub(super) fn metrics(config: &ViewportConfig, screen: Option<ScreenSize>) -> SetDeviceMetricsOverride {
+pub(super) fn metrics(config: &ViewportConfig, screen: Option<ViewportSize>) -> SetDeviceMetricsOverride {
   let is_portrait = config.is_mobile && !config.is_landscape && config.width <= config.height;
   let screen_orientation = ScreenOrientation {
     r#type: if is_portrait {
@@ -50,7 +50,7 @@ pub(super) fn metrics(config: &ViewportConfig, screen: Option<ScreenSize>) -> Se
   // which is why the screen cannot be a command of its own: a second
   // override would replace the width, height, scale factor and mobile
   // flag this one just set.
-  let screen = screen.unwrap_or(ScreenSize {
+  let screen = screen.unwrap_or(ViewportSize {
     width: config.width,
     height: config.height,
   });

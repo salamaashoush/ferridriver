@@ -1131,7 +1131,10 @@ impl Worker {
     };
     let test_info = &run.test_info;
     let _ = std::fs::create_dir_all(&test_info.output_dir);
-    let (video_width, video_height) = self.config.video.frame_size(page.viewport_size());
+    let (video_width, video_height) = self
+      .config
+      .video
+      .frame_size(page.viewport_size().map(|size| (size.width, size.height)));
     let started = if self.config.video.mode.records_eagerly(attempt) {
       ferridriver::video::start_recording(&page, video_file(test_info, attempt), video_width, video_height, 80)
         .await

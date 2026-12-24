@@ -636,12 +636,24 @@ impl From<ViewportConfig> for ViewportOption {
   }
 }
 
-/// `window.screen` size emulation (when viewport is set). Mirrors
-/// `screen: { width, height }` — types.d.ts:22539.
+/// The size of a page area in CSS pixels, which a viewport and an emulated
+/// `window.screen` have: `(1280, 720)` does as well.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ScreenSize {
+pub struct ViewportSize {
   pub width: i64,
   pub height: i64,
+}
+
+impl From<(i64, i64)> for ViewportSize {
+  fn from((width, height): (i64, i64)) -> Self {
+    Self { width, height }
+  }
+}
+
+impl From<ViewportSize> for ViewportOption {
+  fn from(size: ViewportSize) -> Self {
+    Self::from((size.width, size.height))
+  }
 }
 
 /// A single `localStorage` entry — `{ name, value }`.
@@ -896,6 +908,14 @@ pub struct NewPageOptions {
   pub window: bool,
 }
 
+/// Playwright: the argument of `browserContext.cookies(urls?)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CookiesOptions {
+  /// Only the cookies a request to one of these would carry. All of them
+  /// when empty.
+  pub urls: Vec<String>,
+}
+
 /// Playwright's `page.route(url, handler, { times })`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RouteOptions {
@@ -984,7 +1004,7 @@ pub struct BrowserContextOptions {
   pub record_har: Option<RecordHarOptions>,
   pub record_video: Option<RecordVideoOptions>,
   pub reduced_motion: MediaOverride,
-  pub screen: Option<ScreenSize>,
+  pub screen: Option<ViewportSize>,
   pub service_workers: Option<ServiceWorkerPolicy>,
   pub storage_state: Option<StorageStateInput>,
   pub strict_selectors: Option<bool>,

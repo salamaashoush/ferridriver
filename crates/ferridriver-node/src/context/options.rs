@@ -375,7 +375,7 @@ impl NapiBrowserContextOptions {
       }),
       fps: rv.fps,
     });
-    let screen = self.screen.map(|s| fo::ScreenSize {
+    let screen = self.screen.map(|s| fo::ViewportSize {
       width: crate::types::f64_to_i64(s.width),
       height: crate::types::f64_to_i64(s.height),
     });

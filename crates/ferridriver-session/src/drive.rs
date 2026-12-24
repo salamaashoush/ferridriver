@@ -76,7 +76,7 @@ pub(crate) async fn input(browser: &Browser, context: &str, args: serde_json::Va
   let mouse = page.mouse();
   let keyboard = page.keyboard();
   let result = match event {
-    InputEvent::MouseMove { x, y } => mouse.r#move(x, y).await,
+    InputEvent::MouseMove { x, y } => mouse.move_to(x, y).await,
     InputEvent::MouseDown {
       x,
       y,
@@ -86,7 +86,7 @@ pub(crate) async fn input(browser: &Browser, context: &str, args: serde_json::Va
       let button = button(name.as_deref())?;
       // Each command reaches a fresh page handle, so the pointer is put
       // where the press happens rather than trusted to be there.
-      mouse.r#move(x, y).await.map_err(|e| e.to_string())?;
+      mouse.move_to(x, y).await.map_err(|e| e.to_string())?;
       mouse
         .down()
         .options(MouseDownOptions {
@@ -102,7 +102,7 @@ pub(crate) async fn input(browser: &Browser, context: &str, args: serde_json::Va
       click_count,
     } => {
       let button = button(name.as_deref())?;
-      mouse.r#move(x, y).await.map_err(|e| e.to_string())?;
+      mouse.move_to(x, y).await.map_err(|e| e.to_string())?;
       mouse
         .up()
         .options(MouseUpOptions {
@@ -112,7 +112,7 @@ pub(crate) async fn input(browser: &Browser, context: &str, args: serde_json::Va
         .await
     },
     InputEvent::MouseWheel { x, y, delta_x, delta_y } => {
-      mouse.r#move(x, y).await.map_err(|e| e.to_string())?;
+      mouse.move_to(x, y).await.map_err(|e| e.to_string())?;
       mouse.wheel(delta_x, delta_y).await
     },
     // A viewer on another layout sends characters the US keyboard has no
@@ -292,7 +292,7 @@ impl Drop for PagesWatch {
 async fn viewport(page: &Page) -> (u32, u32) {
   let emulated = page
     .viewport_size()
-    .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)));
+    .and_then(|size| Some((u32::try_from(size.width).ok()?, u32::try_from(size.height).ok()?)));
   if let Some(size) = emulated {
     return size;
   }
@@ -344,7 +344,7 @@ impl Cast {
     self
       .page
       .viewport_size()
-      .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
+      .and_then(|size| Some((u32::try_from(size.width).ok()?, u32::try_from(size.height).ok()?)))
       .unwrap_or(self.viewport)
   }
 
@@ -509,7 +509,7 @@ fn spawn_settle_capture(
     let png = capture_page.inner().take_screenshot(capture).await.ok()?;
     let vp = capture_page
       .viewport_size()
-      .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
+      .and_then(|size| Some((u32::try_from(size.width).ok()?, u32::try_from(size.height).ok()?)))
       .unwrap_or(fallback_vp);
     Some((expected_seq, png, vp))
   })

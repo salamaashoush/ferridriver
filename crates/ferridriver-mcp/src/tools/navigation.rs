@@ -261,7 +261,7 @@ impl McpServer {
         width: device.viewport.width,
         height: device.viewport.height,
       };
-      options.screen = device.screen.map(|screen| ferridriver::options::ScreenSize {
+      options.screen = device.screen.map(|screen| ferridriver::options::ViewportSize {
         width: screen.width,
         height: screen.height,
       });
@@ -289,10 +289,10 @@ impl McpServer {
     match size.viewport()? {
       Some(ViewportOverride::Window) => {
         let window = ViewportConfig::default();
-        page.set_window_size(window.width, window.height).await
+        page.set_window_size((window.width, window.height)).await
       },
       Some(ViewportOverride::Maximized) => page.maximize_window().await,
-      Some(ViewportOverride::Size(size)) if !emulates => page.set_viewport_size(size.width, size.height).await,
+      Some(ViewportOverride::Size(size)) if !emulates => page.set_viewport_size((size.width, size.height)).await,
       _ => Box::pin(page.apply_context_options(options)).await,
     }
     .map_err(Self::err)

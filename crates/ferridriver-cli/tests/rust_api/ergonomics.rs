@@ -173,7 +173,7 @@ pub(crate) async fn conversions(browser: &Browser) -> anyhow::Result<()> {
   let page = context.new_page().await?;
   page.goto(format!("{ORIGIN}/")).await?;
 
-  let (first, second) = (one.display().to_string(), two.display().to_string());
+  let second = two.display().to_string();
   let chosen = async || {
     page
       .evaluate::<Vec<String>>("() => [...document.querySelector('input').files].map(file => file.name)")
@@ -277,5 +277,70 @@ pub(crate) async fn nothing(page: &Page) -> anyhow::Result<()> {
   }
   ensure!(page.evaluate::<u8>("() => window.told").await? == 7);
   ensure!(page.evaluate::<u8>("() => 'text'").await.is_err());
+  Ok(())
+}
+
+/// Names without `r#`, and one shape for the size of a viewport.
+pub(crate) async fn names(browser: &Browser) -> anyhow::Result<()> {
+  let context = browser.new_context().viewport((640, 480)).base_url(ORIGIN).await?;
+  context
+    .route(format!("{ORIGIN}/**"), |route| {
+      let html = "<input style='position:fixed;left:0;top:0'><script>onmousemove = event => window.at = [event.x, event.y]</script>";
+      route.fulfill().content_type("text/html").body(html)
+    })
+    .await?;
+  let page = context.new_page().await?;
+  page.goto("/").await?;
+
+  let size = page.viewport_size().ok_or_else(|| anyhow::anyhow!("no viewport"))?;
+  ensure!((size.width, size.height) == (640, 480), "{size:?}");
+  page.set_viewport_size((500, 400)).await?;
+  ensure!(page.evaluate::<(i64, i64)>("() => [innerWidth, innerHeight]").await? == (500, 400));
+  page.set_viewport_size(size).await?;
+  ensure!(page.viewport_size() == Some(size));
+
+  page.mouse().move_to(200.0, 100.0).await?;
+  ensure!(page.evaluate::<(f64, f64)>("() => window.at").await? == (200.0, 100.0));
+  let field = page.locator("input");
+  field.focus().await?;
+  page.keyboard().type_text("by key").await?;
+  ensure!(field.input_value().await? == "by key");
+  field.clear().await?;
+  page.type_text("input", "by page").await?;
+  ensure!(field.input_value().await? == "by page");
+  field.clear().await?;
+  field.type_text("by locator").await?;
+  ensure!(field.input_value().await? == "by locator");
+
+  let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+  let address = server.local_addr()?;
+  let serving = tokio::spawn(async move {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let (mut stream, _) = server.accept().await?;
+    let mut request = vec![0; 4096];
+    let read = stream.read(&mut request).await?;
+    stream
+      .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+      .await?;
+    std::io::Result::Ok(String::from_utf8_lossy(&request[..read]).to_lowercase())
+  });
+  let own = format!("http://{address}/");
+  context
+    .add_cookies([
+      CookieData::new("kept", "yes").url(&own),
+      CookieData::new("other", "no").url("http://other.test"),
+    ])
+    .await?;
+  ensure!(context.request().get(&own).await?.status() == 204);
+  let sent = serving.await??;
+  ensure!(sent.contains("cookie: kept=yes"), "{sent}");
+  ensure!(context.cookies().await?.len() == 2);
+  for of_own in [
+    context.cookies().urls([&own]).await?,
+    context.request().cookies().urls([&own]).await?,
+  ] {
+    ensure!(of_own.len() == 1 && of_own[0].name == "kept", "{of_own:?}");
+  }
+  context.close().await?;
   Ok(())
 }

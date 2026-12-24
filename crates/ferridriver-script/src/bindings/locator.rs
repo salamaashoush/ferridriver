@@ -577,7 +577,7 @@ crate::bindings::macros::qjs_impl! {
       call_site
         .scope(async move {
           let opts = crate::bindings::convert::parse_type_options(&ctx, options)?;
-          self.inner.r#type(&text).maybe_options(opts).await.into_js_with(&ctx)
+          self.inner.type_text(&text).maybe_options(opts).await.into_js_with(&ctx)
         })
         .await
     }

@@ -6,14 +6,14 @@ use ferridriver_webkit_proto::{network, page};
 use super::{WebKitPage, navigator_platform_for};
 use crate::backend::webkit::DEFAULT_USER_AGENT;
 use crate::backend::webkit::connection::Prepared;
-use crate::options::{BrowserContextOptions, ScreenSize, ViewportConfig};
+use crate::options::{BrowserContextOptions, ViewportConfig, ViewportSize};
 
 /// The settings of the page's context that are the process's to keep.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ProcessSettings {
   user_agent: Option<String>,
   timezone: Option<String>,
-  screen: Option<ScreenSize>,
+  screen: Option<ViewportSize>,
   offline: Option<bool>,
   bypass_csp: Option<bool>,
 }

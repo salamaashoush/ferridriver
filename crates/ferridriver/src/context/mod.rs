@@ -649,7 +649,7 @@ impl BrowserContext {
       // Firefox opens every page in a window of its own, Chromium the pages of a context in one.
       && (options.window || page.inner().kind() == crate::backend::BackendKind::Bidi || self.state.read().await.open_page_count(&composite) == 1)
     {
-      page.set_window_size(size.width, size.height).await?;
+      page.set_window_size((size.width, size.height)).await?;
     }
 
     if !(plan.no_defaults && ctx_opts.is_none()) {

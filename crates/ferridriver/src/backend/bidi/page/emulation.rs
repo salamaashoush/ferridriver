@@ -207,7 +207,7 @@ impl BidiPage {
     // `screen` / `viewport` is set, and `isMobile` only decides the
     // orientation it reports.
     if let Some(screen) = opts.screen.or_else(|| {
-      opts.resolved_viewport().map(|vp| crate::options::ScreenSize {
+      opts.resolved_viewport().map(|vp| crate::options::ViewportSize {
         width: vp.width,
         height: vp.height,
       })
@@ -385,7 +385,7 @@ impl BidiPage {
     Ok(())
   }
 
-  async fn emulate_screen(&self, screen: crate::options::ScreenSize, is_mobile: bool) -> Result<()> {
+  async fn emulate_screen(&self, screen: crate::options::ViewportSize, is_mobile: bool) -> Result<()> {
     let portrait = is_mobile || screen.height >= screen.width;
     let orientation = if portrait {
       ScreenOrientation {

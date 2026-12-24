@@ -113,18 +113,18 @@ impl<'a> Keyboard<'a> {
   ///
   /// Returns an error if the typing dispatch fails.
   #[track_caller]
-  pub fn r#type(&self, text: impl AsRef<str>) -> crate::action::Action<'a, KeyboardTypeOptions, ()> {
-    self.type_action(text.as_ref())
+  pub fn type_text(&self, text: impl AsRef<str>) -> crate::action::Action<'a, KeyboardTypeOptions, ()> {
+    self.type_text_action(text.as_ref())
   }
 
   #[track_caller]
-  fn type_action(&self, text: &str) -> crate::action::Action<'a, KeyboardTypeOptions, ()> {
+  fn type_text_action(&self, text: &str) -> crate::action::Action<'a, KeyboardTypeOptions, ()> {
     let page = self.page;
     let text = text.to_string();
     crate::action::Action::new(move |opts| Box::pin(async move { Self { page }.type_impl(&text, Some(opts)).await }))
   }
 
-  /// Implementation of [`Self::r#type`].
+  /// Implementation of [`Self::type_text`].
   pub(crate) async fn type_impl(&self, text: &str, opts: Option<KeyboardTypeOptions>) -> Result<()> {
     self
       .page
@@ -236,7 +236,7 @@ impl<'a> Mouse<'a> {
   ///
   /// Returns an error if the mouse move dispatch fails.
   #[track_caller]
-  pub fn r#move(&self, x: f64, y: f64) -> crate::action::Action<'a, MouseMoveOptions, ()> {
+  pub fn move_to(&self, x: f64, y: f64) -> crate::action::Action<'a, MouseMoveOptions, ()> {
     let page = self.page;
     crate::action::Action::new(move |opts: MouseMoveOptions| {
       Box::pin(async move { Self { page }.move_impl(x, y, opts.steps).await })

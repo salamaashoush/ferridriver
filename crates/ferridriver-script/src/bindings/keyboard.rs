@@ -148,7 +148,7 @@ impl KeyboardJs {
         self
           .page
           .keyboard()
-          .r#type(&text)
+          .type_text(&text)
           .maybe_options(opts)
           .await
           .into_js_with(&ctx)

@@ -26,24 +26,31 @@ impl CookieJar {
 }
 
 impl BrowserContext {
-  /// Playwright: `browserContext.cookies(urls?)`. The cookies a request
-  /// to any of `urls` would carry; all of them without one.
+  /// Playwright: `browserContext.cookies(urls?)`. All cookies of the
+  /// context, or with `urls` set those a request to any of them would carry.
+  ///
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(context: BrowserContext) -> Result<()> {
+  /// let all = context.cookies().await?;
+  /// let sent = context.cookies().urls(["https://example.com/account"]).await?;
+  /// # Ok(())
+  /// # }
+  /// ```
   ///
   /// # Errors
   ///
   /// Returns an error for a URL that does not parse, or if the context
   /// does not exist or its cookies cannot be read.
-  pub async fn cookies_for(&self, urls: impl IntoIterator<Item = impl Into<String>>) -> Result<Vec<CookieData>> {
-    let urls: Vec<String> = urls.into_iter().map(Into::into).collect();
-    crate::http_client::cookies_for_urls(self.cookies().await?, &urls)
+  #[track_caller]
+  pub fn cookies(&self) -> crate::action::Action<'static, crate::options::CookiesOptions, Vec<CookieData>> {
+    let context = self.clone();
+    crate::action::Action::new(move |options: crate::options::CookiesOptions| {
+      Box::pin(async move { crate::http_client::cookies_for_urls(context.every_cookie().await?, &options.urls) })
+    })
   }
 
-  /// Get all cookies in this context.
-  ///
-  /// # Errors
-  ///
-  /// Returns an error if the context does not exist or cookie retrieval fails.
-  pub async fn cookies(&self) -> Result<Vec<CookieData>> {
+  pub(crate) async fn every_cookie(&self) -> Result<Vec<CookieData>> {
     self
       .traced("cookies", serde_json::json!({}), async {
         if let Some((cdp, ctx_id)) = self.cdp_cookie_target(false).await? {
@@ -410,7 +417,7 @@ impl BrowserContext {
   /// identically — the Playwright `page.request === context.request`
   /// identity holds semantically, not by object identity.
   #[must_use]
-  pub fn http_client(&self) -> crate::http_client::HttpClient {
+  pub fn request(&self) -> crate::http_client::HttpClient {
     let context = self.clone();
     crate::http_client::HttpClient::context_bound(std::sync::Arc::new(self.clone()))
       .with_context(self.clone())
@@ -626,7 +633,7 @@ pub(super) fn state_credentials(state: &serde_json::Value) -> Result<Vec<crate::
 }
 
 /// The browser side of the context-bound HTTP client
-/// ([`BrowserContext::http_client`]): cookie reads/writes go through the
+/// ([`BrowserContext::request`]): cookie reads/writes go through the
 /// context's cookie surface, defaults come live from the stored context
 /// options (so `setExtraHTTPHeaders` after client creation is visible,
 /// matching Playwright's per-request `_defaultOptions()` read).

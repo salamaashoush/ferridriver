@@ -165,7 +165,7 @@ impl ContextHandle for crate::context::BrowserContext {
   }
 
   fn cookies(&self) -> futures::future::BoxFuture<'_, crate::error::Result<Vec<crate::backend::CookieData>>> {
-    Box::pin(self.cookies())
+    Box::pin(self.every_cookie())
   }
 
   fn add_cookies(
@@ -662,18 +662,8 @@ impl HttpClient {
     crate::tracing::Tracing::for_http_client(self.tracing.clone())
   }
 
-  /// The cookies this client sends: the browser context's for a bound client,
-  /// this client's own jar otherwise.
-  ///
-  /// # Errors
-  ///
-  /// Returns an error if the context's cookies cannot be read.
-  pub async fn cookies(&self) -> crate::error::Result<Vec<crate::backend::CookieData>> {
-    self.cookies_for(std::iter::empty::<String>()).await
-  }
-
-  /// Playwright: `apiRequestContext.cookies(urls?)`. The cookies a
-  /// request to any of `urls` would carry, or every cookie without one:
+  /// Playwright: `apiRequestContext.cookies(urls?)`. The cookies this client
+  /// sends, or with `urls` set those a request to any of them would carry:
   /// the browser context's for a bound client, this client's own jar
   /// otherwise.
   ///
@@ -681,12 +671,15 @@ impl HttpClient {
   ///
   /// Returns an error for a URL that does not parse, or if the context's
   /// cookies cannot be read.
-  pub async fn cookies_for(
-    &self,
-    urls: impl IntoIterator<Item = impl Into<String>>,
-  ) -> crate::error::Result<Vec<crate::backend::CookieData>> {
-    let urls: Vec<String> = urls.into_iter().map(Into::into).collect();
-    let all = match &self.mode {
+  #[track_caller]
+  pub fn cookies(&self) -> crate::action::Action<'_, crate::options::CookiesOptions, Vec<crate::backend::CookieData>> {
+    crate::action::Action::new(move |options: crate::options::CookiesOptions| {
+      Box::pin(async move { cookies_for_urls(self.every_cookie().await?, &options.urls) })
+    })
+  }
+
+  async fn every_cookie(&self) -> crate::error::Result<Vec<crate::backend::CookieData>> {
+    Ok(match &self.mode {
       ClientMode::ContextBound(bound) => match &bound.context {
         Some(context) => match context.cookies().await {
           Ok(cookies) => cookies,
@@ -697,8 +690,7 @@ impl HttpClient {
         None => Vec::new(),
       },
       ClientMode::Standalone(standalone) => standalone.jar.all(),
-    };
-    cookies_for_urls(all, &urls)
+    })
   }
 
   /// Playwright: `apiRequestContext.addCookies(cookies)`.

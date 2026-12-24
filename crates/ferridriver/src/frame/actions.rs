@@ -155,16 +155,20 @@ impl Frame {
   ///
   /// Returns an error if the element is not found or typing fails.
   #[track_caller]
-  pub fn r#type(
+  pub fn type_text(
     &self,
     selector: impl AsRef<str>,
     text: impl AsRef<str>,
   ) -> crate::action::Action<'static, crate::options::TypeOptions, ()> {
-    self.type_action(selector.as_ref(), text.as_ref())
+    self.type_text_action(selector.as_ref(), text.as_ref())
   }
 
   #[track_caller]
-  fn type_action(&self, selector: &str, text: &str) -> crate::action::Action<'static, crate::options::TypeOptions, ()> {
+  fn type_text_action(
+    &self,
+    selector: &str,
+    text: &str,
+  ) -> crate::action::Action<'static, crate::options::TypeOptions, ()> {
     let frame = self.clone();
     let selector = selector.to_string();
     let text = text.to_string();

@@ -215,7 +215,7 @@ impl Locator {
   pub async fn type_text(&self, text: String, options: Option<crate::types::TypeOptions>) -> Result<()> {
     self
       .inner
-      .r#type(&text)
+      .type_text(&text)
       .bag(options)?
       .await
       .map_err(crate::error::to_napi)
@@ -225,7 +225,7 @@ impl Locator {
   pub async fn type_alias(&self, text: String, options: Option<crate::types::TypeOptions>) -> Result<()> {
     self
       .inner
-      .r#type(&text)
+      .type_text(&text)
       .bag(options)?
       .await
       .map_err(crate::error::to_napi)

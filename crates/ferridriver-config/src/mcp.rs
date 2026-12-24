@@ -351,7 +351,7 @@ impl McpConfig {
       viewport,
       screen: device
         .and_then(|device| device.screen)
-        .map(|screen| ferridriver::options::ScreenSize {
+        .map(|screen| ferridriver::options::ViewportSize {
           width: screen.width,
           height: screen.height,
         }),

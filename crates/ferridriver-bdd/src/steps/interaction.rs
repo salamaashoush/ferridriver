@@ -47,7 +47,7 @@ async fn clear(world: &mut BrowserWorld, selector: String) {
 #[when("I type {string} into {string}")]
 async fn type_into(world: &mut BrowserWorld, text: String, selector: String) {
   super::selector_locator(world, &selector)?
-    .r#type(&text)
+    .type_text(&text)
     .await
     .map_err(|e| StepError::wrap(format!("type \"{text}\" into \"{selector}\""), &e))?;
 }

@@ -121,12 +121,12 @@ impl ElementHandle {
   ///
   /// Forwards Locator's `type` error.
   #[track_caller]
-  pub fn type_str(&self, text: impl AsRef<str>) -> crate::action::Action<'static, crate::options::TypeOptions, ()> {
-    self.type_str_action(text.as_ref())
+  pub fn type_text(&self, text: impl AsRef<str>) -> crate::action::Action<'static, crate::options::TypeOptions, ()> {
+    self.type_text_action(text.as_ref())
   }
 
   #[track_caller]
-  fn type_str_action(&self, text: &str) -> crate::action::Action<'static, crate::options::TypeOptions, ()> {
+  fn type_text_action(&self, text: &str) -> crate::action::Action<'static, crate::options::TypeOptions, ()> {
     let handle = self.clone();
     let text = text.to_string();
     crate::action::Action::new(move |opts| Box::pin(async move { handle.type_str_impl(&text, Some(opts)).await }))

@@ -112,7 +112,7 @@ impl BrowserContext {
   /// (`page.request` returns the same context-bound client).
   #[napi(getter)]
   pub fn request(&self) -> crate::http_client::HttpClient {
-    crate::http_client::HttpClient::wrap(self.inner.http_client())
+    crate::http_client::HttpClient::wrap(self.inner.request())
   }
 
   /// Playwright: `browserContext.newCDPSession(page)`. Attaches a raw
@@ -179,7 +179,7 @@ impl BrowserContext {
   /// URLs, only the cookies a request to one of them would carry.
   #[napi(ts_args_type = "urls?: string | string[]")]
   pub async fn cookies(&self, urls: Option<napi::Either<String, Vec<String>>>) -> Result<Vec<CookieData>> {
-    let cookies = self.inner.cookies_for(cookie_urls(urls)).await.into_napi()?;
+    let cookies = self.inner.cookies().urls(cookie_urls(urls)).await.into_napi()?;
     Ok(cookies.iter().map(CookieData::from).collect())
   }
 

@@ -683,7 +683,7 @@ impl Screencast {
       ));
     }
 
-    let (width, height) = options.resolved_size(self.page.viewport_size());
+    let (width, height) = options.resolved_size(self.page.viewport_size().map(|size| (size.width, size.height)));
     let quality = options.resolved_quality();
     let fps = options.resolved_fps();
     let explicit_fps = options.fps.map(|f| normalize_fps(Some(f)));
@@ -728,7 +728,7 @@ impl Screencast {
           let (viewport_width, viewport_height) = resolve_viewport_dimensions(
             frame.device_width,
             frame.device_height,
-            page_ref.viewport_size(),
+            page_ref.viewport_size().map(|size| (size.width, size.height)),
             (width, height),
           );
           on_frame(ScreencastFrame {

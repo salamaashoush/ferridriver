@@ -713,7 +713,7 @@ impl BrowserContext {
           block_private,
         };
         let registration = crate::route::RegisteredRoute::context_scoped(matcher.clone(), handler, times)
-          .with_client(Some(self.http_client()))
+          .with_client(Some(self.request()))
           .with_net_guard(Some(net_guard));
         let handler_id = registration.handler_id();
         Box::pin(self.install_context_route(registration)).await?;

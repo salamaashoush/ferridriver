@@ -18,7 +18,7 @@ async fn move_mouse(world: &mut BrowserWorld, x: i64, y: i64) {
   world
     .page()?
     .mouse()
-    .r#move(super::pixels(x)?, super::pixels(y)?)
+    .move_to(super::pixels(x)?, super::pixels(y)?)
     .await
     .map_err(|e| StepError::wrap(format!("move mouse to ({x},{y})"), &e))?;
 }
@@ -47,7 +47,7 @@ async fn scroll_wheel_up(world: &mut BrowserWorld, delta: i64) {
 async fn drag_coordinates(world: &mut BrowserWorld, x1: i64, y1: i64, x2: i64, y2: i64) {
   let mouse = world.page()?.mouse();
   mouse
-    .r#move(super::pixels(x1)?, super::pixels(y1)?)
+    .move_to(super::pixels(x1)?, super::pixels(y1)?)
     .await
     .map_err(|e| StepError::wrap(format!("move to ({x1},{y1})"), &e))?;
   mouse
@@ -55,7 +55,7 @@ async fn drag_coordinates(world: &mut BrowserWorld, x1: i64, y1: i64, x2: i64, y
     .await
     .map_err(|e| StepError::wrap(format!("mouse down at ({x1},{y1})"), &e))?;
   mouse
-    .r#move(super::pixels(x2)?, super::pixels(y2)?)
+    .move_to(super::pixels(x2)?, super::pixels(y2)?)
     .steps(10u32)
     .await
     .map_err(|e| StepError::wrap(format!("move to ({x2},{y2})"), &e))?;

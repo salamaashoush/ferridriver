@@ -305,7 +305,7 @@ pub(super) fn build_context_options(
     ferridriver_config::browser::ViewportOverride::option,
   );
   opts.device_scale_factor = ctx_config.device_scale_factor;
-  opts.screen = ctx_config.screen.as_ref().map(|s| ferridriver::options::ScreenSize {
+  opts.screen = ctx_config.screen.as_ref().map(|s| ferridriver::options::ViewportSize {
     width: s.width,
     height: s.height,
   });

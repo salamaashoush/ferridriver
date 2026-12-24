@@ -491,7 +491,7 @@ async fn restore(page: &Page, hidden: HiddenOverlay) {
 
 /// `_originalViewportSize`: the emulated viewport, else the window's.
 async fn original_viewport_size(page: &Page) -> Result<Size> {
-  if let Some((width, height)) = page.viewport_size() {
+  if let Some(crate::options::ViewportSize { width, height }) = page.viewport_size() {
     let side = |v: i64| f64::from(i32::try_from(v).unwrap_or(i32::MAX));
     return Ok(Size {
       width: side(width),

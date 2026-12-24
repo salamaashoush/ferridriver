@@ -358,8 +358,8 @@ impl Page {
   /// `this.request = this._browserContext.request`). `None` only for a
   /// page constructed without a context handle.
   #[must_use]
-  pub fn http_client(&self) -> Option<crate::http_client::HttpClient> {
-    self.context().map(crate::context::BrowserContext::http_client)
+  pub fn request(&self) -> Option<crate::http_client::HttpClient> {
+    self.context().map(crate::context::BrowserContext::request)
   }
 
   /// Playwright: `page.opener(): Promise<null | Page>` —
@@ -694,12 +694,13 @@ impl Page {
   /// viewport (types.d.ts; client keeps `_viewportSize`, never queries
   /// the browser). `None` when no viewport emulation is applied.
   #[must_use]
-  pub fn viewport_size(&self) -> Option<(i64, i64)> {
-    *self
+  pub fn viewport_size(&self) -> Option<crate::options::ViewportSize> {
+    let tracked = self
       .shared
       .viewport
       .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    tracked.map(Into::into)
   }
 
   /// Seed the tracked viewport with the emulation the page was created

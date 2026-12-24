@@ -342,6 +342,10 @@ impl<T> Action<'_, crate::route::FulfillOptions, T> {
   }
 }
 
+action_options!(crate::options::CookiesOptions {
+  strs urls: String,
+});
+
 action_options!(crate::options::GrantPermissionsOptions {
   opt origin: String,
 });
@@ -777,7 +781,7 @@ action_options!(crate::options::BrowserContextOptions {
   opt record_har: crate::options::RecordHarOptions,
   opt record_video: crate::options::RecordVideoOptions,
   raw reduced_motion: crate::options::MediaOverride,
-  opt screen: crate::options::ScreenSize,
+  opt screen: crate::options::ViewportSize,
   opt service_workers: crate::options::ServiceWorkerPolicy,
   opt storage_state: crate::options::StorageStateInput,
   opt strict_selectors: bool,

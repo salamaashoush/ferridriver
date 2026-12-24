@@ -83,7 +83,7 @@ crate::bindings::macros::qjs_impl! {
   #[qjs(get, rename = "request")]
   #[must_use]
   pub fn request(&self) -> crate::bindings::http_client::HttpClientJs {
-    crate::bindings::http_client::HttpClientJs::new(Arc::new(self.inner.http_client()))
+    crate::bindings::http_client::HttpClientJs::new(Arc::new(self.inner.request()))
   }
 
   /// Playwright: `browserContext.newCDPSession(page)`. Attaches a raw
@@ -132,7 +132,7 @@ crate::bindings::macros::qjs_impl! {
     call_site
       .scope(async move {
         let urls = cookie_urls(&ctx, urls.0)?;
-        let cookies = self.inner.cookies_for(&urls).await.into_js_with(&ctx)?;
+        let cookies = self.inner.cookies().urls(&urls).await.into_js_with(&ctx)?;
         serde_to_js(&ctx, &cookies)
       })
       .await

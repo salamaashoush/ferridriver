@@ -144,7 +144,7 @@ impl ElementHandle {
 
   #[napi]
   pub async fn type_str(&self, text: String, options: Option<crate::types::TypeOptions>) -> Result<()> {
-    crate::abort::Bag::bag(self.inner.type_str(&text), options)?
+    crate::abort::Bag::bag(self.inner.type_text(&text), options)?
       .await
       .into_napi()
   }

@@ -617,10 +617,10 @@ crate::bindings::macros::qjs_impl! {
   pub fn viewport_size<'js>(&self, ctx: rquickjs::Ctx<'js>) -> rquickjs::Result<rquickjs::Value<'js>> {
     match self.inner.viewport_size() {
       None => Ok(rquickjs::Value::new_null(ctx)),
-      Some((w, h)) => {
+      Some(size) => {
         let obj = rquickjs::Object::new(ctx.clone())?;
-        obj.set("width", w)?;
-        obj.set("height", h)?;
+        obj.set("width", size.width)?;
+        obj.set("height", size.height)?;
         Ok(obj.into_value())
       },
     }
@@ -667,7 +667,7 @@ crate::bindings::macros::qjs_impl! {
   /// Throws when the `APIRequestContext` instance cannot be created in this context.
   #[qjs(get, rename = "request")]
   pub fn request<'js>(&self, ctx: rquickjs::Ctx<'js>) -> rquickjs::Result<rquickjs::Value<'js>> {
-    let Some(client) = self.inner.http_client() else {
+    let Some(client) = self.inner.request() else {
       return Ok(rquickjs::Value::new_null(ctx));
     };
     let wrapper = crate::bindings::http_client::HttpClientJs::new(std::sync::Arc::new(client));
@@ -781,7 +781,7 @@ crate::bindings::macros::qjs_impl! {
           height: i64,
         }
         let s: Size = crate::bindings::convert::serde_from_js(&ctx, size)?;
-        self.inner.set_viewport_size(s.width, s.height).await.into_js_with(&ctx)
+        self.inner.set_viewport_size((s.width, s.height)).await.into_js_with(&ctx)
       })
       .await
   }

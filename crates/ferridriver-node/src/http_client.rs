@@ -597,7 +597,8 @@ impl HttpClient {
   ) -> Result<Vec<crate::types::CookieData>> {
     let cookies = self
       .inner
-      .cookies_for(crate::context::cookie_urls(urls))
+      .cookies()
+      .urls(crate::context::cookie_urls(urls))
       .await
       .into_napi()?;
     Ok(cookies.iter().map(crate::types::CookieData::from).collect())

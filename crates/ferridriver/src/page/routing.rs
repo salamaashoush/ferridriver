@@ -72,7 +72,7 @@ impl Page {
       block_private,
     };
     let registration = crate::route::RegisteredRoute::new(matcher.clone(), handler, times)
-      .with_client(self.http_client())
+      .with_client(self.request())
       .with_net_guard(Some(net_guard));
     let handler_id = registration.handler_id();
     self.shared.inner.route(registration).await?;

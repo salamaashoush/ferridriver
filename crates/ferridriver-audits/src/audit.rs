@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use ferridriver::accessibility::{AccessibilityOptions, AccessibilityReport};
 use ferridriver::coverage::{CssCoverageEntry, JsCoverageEntry};
 use ferridriver::error::{FerriError, Result};
-use ferridriver::options::LoadState;
+use ferridriver::options::{LoadState, ViewportSize};
 use ferridriver::page::Page;
 
 use crate::page::PageAudits as _;
@@ -684,11 +684,11 @@ pub(crate) async fn audit_impl(page: &Page, opts: AuditOptions) -> Result<Unifie
   let saved_viewport = if opts.emulate_viewport {
     let current = page.viewport_size();
     let (target_w, target_h) = preset_viewport(opts.preset);
-    let target = (i64::from(target_w), i64::from(target_h));
+    let target = ViewportSize::from((i64::from(target_w), i64::from(target_h)));
     if current == Some(target) {
       None
     } else {
-      page.set_viewport_size(target.0, target.1).await?;
+      page.set_viewport_size(target).await?;
       current
     }
   } else {
@@ -697,8 +697,8 @@ pub(crate) async fn audit_impl(page: &Page, opts: AuditOptions) -> Result<Unifie
 
   let outcome = Box::pin(run_audit_body(page, opts)).await;
 
-  if let Some((prev_w, prev_h)) = saved_viewport {
-    let _ = page.set_viewport_size(prev_w, prev_h).await;
+  if let Some(size) = saved_viewport {
+    let _ = page.set_viewport_size(size).await;
   }
 
   outcome

@@ -11,7 +11,7 @@
 //! back the remaining overrides.
 
 use ferridriver::options::{
-  BrowserContextOptions, EmulateMediaOptions, Geolocation, MediaOverride, ScreenSize, ViewportOption,
+  BrowserContextOptions, EmulateMediaOptions, Geolocation, MediaOverride, ViewportOption, ViewportSize as ScreenSize,
 };
 use ferridriver::{Browser, FerriError, Page};
 use rustc_hash::FxHashMap;
@@ -296,9 +296,9 @@ async fn apply(
     if !sized {
       options.viewport = ViewportOption::Null;
     } else if !has("viewport")
-      && let Some((width, height)) = page.viewport_size()
+      && let Some(size) = page.viewport_size()
     {
-      options.viewport = ViewportOption::Size { width, height };
+      options.viewport = size.into();
     }
     if options.viewport == ViewportOption::Null {
       Box::pin(page.inner().apply_context_options(&options)).await?;

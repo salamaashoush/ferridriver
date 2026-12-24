@@ -100,7 +100,7 @@ impl MouseJs {
     };
     call_site
       .scope(async move {
-        let mut action = self.page.mouse().r#move(x, y);
+        let mut action = self.page.mouse().move_to(x, y);
         if let Some(steps) = steps {
           action = action.steps(steps);
         }

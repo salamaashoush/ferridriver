@@ -269,12 +269,12 @@ impl Locator {
   ///
   /// Returns an error if the element cannot be found or key dispatch fails.
   #[track_caller]
-  pub fn r#type(&self, text: impl AsRef<str>) -> crate::action::Action<'static, crate::options::TypeOptions, ()> {
-    self.type_action(text.as_ref())
+  pub fn type_text(&self, text: impl AsRef<str>) -> crate::action::Action<'static, crate::options::TypeOptions, ()> {
+    self.type_text_action(text.as_ref())
   }
 
   #[track_caller]
-  fn type_action(&self, text: &str) -> crate::action::Action<'static, crate::options::TypeOptions, ()> {
+  fn type_text_action(&self, text: &str) -> crate::action::Action<'static, crate::options::TypeOptions, ()> {
     let locator = self.clone();
     let text = text.to_string();
     crate::action::Action::new(move |opts| Box::pin(async move { locator.type_impl(&text, Some(opts)).await }))

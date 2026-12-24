@@ -244,12 +244,17 @@ impl Page {
 
   // ── Viewport ────────────────────────────────────────────────────────────
 
-  /// Set the viewport size by width and height.
+  /// Set the viewport size: `page.set_viewport_size((1280, 720))`.
   ///
   /// # Errors
   ///
   /// Returns an error if the viewport emulation fails.
-  pub async fn set_viewport_size(&self, width: i64, height: i64) -> Result<()> {
+  pub async fn set_viewport_size(&self, size: impl Into<crate::options::ViewportSize>) -> Result<()> {
+    self.emulate_viewport_size(size.into()).await
+  }
+
+  async fn emulate_viewport_size(&self, size: crate::options::ViewportSize) -> Result<()> {
+    let crate::options::ViewportSize { width, height } = size;
     self
       .traced(
         "setViewportSize",
@@ -282,10 +287,15 @@ impl Page {
   /// # Errors
   ///
   /// Returns an error if the browser refuses to change the viewport.
-  pub async fn set_window_size(&self, width: i64, height: i64) -> Result<()> {
+  pub async fn set_window_size(&self, size: impl Into<crate::options::ViewportSize>) -> Result<()> {
+    self.fit_window(size.into()).await
+  }
+
+  async fn fit_window(&self, size: crate::options::ViewportSize) -> Result<()> {
     if !self.shared.inner.has_own_window() {
-      return self.set_viewport_size(width, height).await;
+      return self.emulate_viewport_size(size).await;
     }
+    let crate::options::ViewportSize { width, height } = size;
     self.shared.inner.fill_window(Some((width, height))).await?;
     self.set_cached_viewport(None);
     Ok(())

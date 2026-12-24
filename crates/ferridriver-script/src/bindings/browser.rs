@@ -586,7 +586,7 @@ impl JsBrowserContextOptions {
       }),
       fps: rv.fps.map(crate::bindings::convert::f64_to_u32),
     });
-    let screen = self.screen.map(|s| fo::ScreenSize {
+    let screen = self.screen.map(|s| fo::ViewportSize {
       width: s.width,
       height: s.height,
     });

@@ -312,7 +312,7 @@ async fn options(browser: &Browser) -> anyhow::Result<()> {
   context
     .set_http_credentials(HttpCredentials::new("ada", "secret"))
     .await?;
-  let shown = format!("{browser:?} {context:?} {page:?} {:?}", context.http_client());
+  let shown = format!("{browser:?} {context:?} {page:?} {:?}", context.request());
   ensure!(shown.contains("options.test") && !shown.contains("secret"), "{shown}");
   context.clear_http_credentials().await?;
   context.close().await?;
@@ -520,8 +520,8 @@ async fn types(browser: &Browser) -> anyhow::Result<()> {
   page
     .evaluate::<()>("() => localStorage.setItem('theme', 'dark')")
     .await?;
-  ensure!(context.cookies_for([ORIGIN]).await?.len() == 1);
-  ensure!(context.cookies_for(["http://elsewhere.test"]).await?.is_empty());
+  ensure!(context.cookies().urls([ORIGIN]).await?.len() == 1);
+  ensure!(context.cookies().urls(["http://elsewhere.test"]).await?.is_empty());
   let whole = context.storage_state().await?;
   let own = page.storage_state().await?;
   ensure!(own.origins == whole.origins && own.cookies.len() == 1, "{own:?}");
@@ -899,6 +899,7 @@ async fn drives(browser: BrowserType) -> anyhow::Result<()> {
     .context("conversions")?;
   Box::pin(ergonomics::references(&context)).await.context("references")?;
   Box::pin(ergonomics::nothing(&page)).await.context("nothing")?;
+  Box::pin(ergonomics::names(&browser)).await.context("names")?;
   browser.close().await?;
   Ok(())
 }

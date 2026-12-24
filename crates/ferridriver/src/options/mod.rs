@@ -1018,11 +1018,11 @@ pub use action::{
   UnrouteBehavior, ViewportConfig, WaitForFunctionOptions,
 };
 pub use context::{
-  BrowserContextOptions, FrameSelector, Geolocation, GrantPermissionsOptions, HighlightStyle, HttpCredentials,
-  HttpCredentialsSend, IndexedDbDatabase, IndexedDbIndex, IndexedDbRecord, IndexedDbStore, NameValue,
+  BrowserContextOptions, CookiesOptions, FrameSelector, Geolocation, GrantPermissionsOptions, HighlightStyle,
+  HttpCredentials, HttpCredentialsSend, IndexedDbDatabase, IndexedDbIndex, IndexedDbRecord, IndexedDbStore, NameValue,
   NetworkConditions, NewPageOptions, OpfsEntry, OpfsEntryKind, OriginState, ProxyConfig, RecordHarContent,
-  RecordHarMode, RecordHarOptions, RouteOptions, ScreenSize, ServiceWorkerPolicy, StorageState, StorageStateInput,
-  StorageStateOptions, ViewportOption, WebStorageKind, matching_http_credentials,
+  RecordHarMode, RecordHarOptions, RouteOptions, ServiceWorkerPolicy, StorageState, StorageStateInput,
+  StorageStateOptions, ViewportOption, ViewportSize, WebStorageKind, matching_http_credentials,
 };
 pub(crate) use launch::construct_url_with_base;
 pub use launch::{
