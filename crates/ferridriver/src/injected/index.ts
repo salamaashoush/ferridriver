@@ -749,13 +749,13 @@ function waitForChange(budgetMs: number): Promise<boolean> {
   });
 }
 
-const polls = new Map<number, () => void>();
+const waits = new Map<number, () => void>();
 
 /**
  * Playwright's `waitForFunctionExpression` loop (`server/frames.ts`): call
  * `source` every animation frame, or every `polling` milliseconds, until it
  * answers with something truthy, and resolve with that very answer. The host
- * ends a wait it gave up on with `stopPolling(id)`.
+ * ends a wait it gave up on with `stopWaiting(id)`.
  */
 function pollFunction(
   id: number,
@@ -765,12 +765,12 @@ function pollFunction(
   arg: unknown,
 ): Promise<unknown> {
   const builtins = (window as any).__pwClock?.builtins ?? initialBuiltins;
-  stopPolling(id);
+  stopWaiting(id);
   return new Promise((resolve, reject) => {
     const stop = () => resolve(undefined);
-    polls.set(id, stop);
+    waits.set(id, stop);
     const next = () => {
-      if (polls.get(id) !== stop) return;
+      if (waits.get(id) !== stop) return;
       try {
         let answer = source(arg);
         if (isFunction === null && typeof answer === 'function') answer = answer(arg);
@@ -783,15 +783,33 @@ function pollFunction(
       } catch (error) {
         reject(error);
       }
-      polls.delete(id);
+      waits.delete(id);
     };
     next();
   });
 }
 
-function stopPolling(id: number): void {
-  const stop = polls.get(id);
-  polls.delete(id);
+/**
+ * Write a frame's `setContent` and, with `load`, resolve once it has loaded.
+ *
+ * `document.open()` removes a listener added before it, and with nothing to
+ * load the event fires inside `document.close()`, so the listener goes on
+ * between the two.
+ */
+function writeContent(id: number, html: string, load: boolean): Promise<void> | undefined {
+  document.open();
+  document.write(html);
+  const loaded = load ? new Promise<void>(resolve => {
+    waits.set(id, resolve);
+    window.addEventListener('load', () => stopWaiting(id), { once: true });
+  }) : undefined;
+  document.close();
+  return loaded;
+}
+
+function stopWaiting(id: number): void {
+  const stop = waits.get(id);
+  waits.delete(id);
   stop?.();
 }
 
@@ -1302,8 +1320,9 @@ if (!(window.__fd instanceof Object)) {
     waitForState,
     waitForChange,
     pollFunction,
-    stopPolling,
-    isPolling: (id: number) => polls.has(id),
+    writeContent,
+    stopWaiting,
+    isWaiting: (id: number) => waits.has(id),
     selectOption,
     selectOptions,
     getOptions,

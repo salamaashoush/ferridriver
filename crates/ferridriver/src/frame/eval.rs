@@ -215,39 +215,26 @@ impl Frame {
     };
     let is_function = is_function.map_or("null", |is| if is { "true" } else { "false" });
     let main = self.is_main_frame();
-    let mut poll = PagePoll::new(self, main);
+    let mut poll = PageWait::new(self, main);
     let id = poll.id;
     let poll_js = format!("arg => window.__fd.pollFunction({id}, {interval}, {is_function}, {source}, arg)");
     let waited = crate::operation_budget::scoped(timeout, || format!("waiting for function: {fn_source}"), async {
       let mut events = self.page.events().subscribe();
       loop {
         let frame = self.live(main);
-        let mut attempt = std::pin::pin!(self.page.traced_as(
+        let attempt = self.page.traced_as(
           "Frame",
           "evaluateHandle",
           serde_json::json!({ "expression": fn_source }),
           frame.evaluate_handle_untraced(&poll_js, arg.clone(), Some(true)),
-        ));
-        let settled = loop {
-          tokio::select! {
-            biased;
-            settled = &mut attempt => break Some(settled),
-            left = self.document_left(main, &mut events) => left?,
-          }
-          // WebKit never answers a call whose document went away. The page
-          // answers in order, so once it says that nothing polls here, an
-          // answer to the attempt has come or never will.
-          let polling = frame
-            .backend_eval_expr(&format!("!!window.__fd && window.__fd.isPolling({id})"))
-            .await;
-          if !matches!(polling, Ok(Some(serde_json::Value::Bool(true)))) {
-            break attempt.as_mut().now_or_never();
-          }
+        );
+        let settled = match frame.settled_in_its_document(main, &mut events, id, attempt).await {
+          // A frame can go before the event that says so: the event tells.
+          Err(crate::error::FerriError::TargetClosed { .. }) if !main && !self.page.is_closed() => None,
+          settled => settled?,
         };
-        match settled {
-          Some(Err(e)) if left_its_document(&e) => {},
-          Some(settled) => return settled,
-          None => {},
+        if let Some(answer) = settled {
+          return Ok(answer);
         }
         if let Ok(left) = tokio::time::timeout(pause, self.document_left(main, &mut events)).await {
           left?;
@@ -260,6 +247,40 @@ impl Frame {
       _ => poll.settled(),
     }
     waited
+  }
+
+  /// The answer of `call`, which waits in the page under `id`, or `None`
+  /// when the document it was made in went away first.
+  ///
+  /// `WebKit` never answers a call whose document is gone, so a navigation
+  /// seen while it runs has the page asked whether it still waits. The page
+  /// answers in order: once it says no, an answer to the call has come or
+  /// never will.
+  pub(super) async fn settled_in_its_document<T>(
+    &self,
+    main: bool,
+    events: &mut crate::events::EventSubscription<crate::events::PageEvent>,
+    id: u64,
+    call: impl std::future::Future<Output = Result<T>>,
+  ) -> Result<Option<T>> {
+    let mut call = std::pin::pin!(call);
+    let settled = loop {
+      tokio::select! {
+        biased;
+        settled = &mut call => break Some(settled),
+        left = self.document_left(main, events) => left?,
+      }
+      let waiting = self
+        .backend_eval_expr(&format!("!!window.__fd && window.__fd.isWaiting({id})"))
+        .await;
+      if !matches!(waiting, Ok(Some(serde_json::Value::Bool(true)))) {
+        break call.as_mut().now_or_never();
+      }
+    };
+    match settled {
+      Some(Err(e)) if left_its_document(&e) => Ok(None),
+      settled => settled.transpose(),
+    }
   }
 
   /// Playwright: `frame.$eval(selector, pageFunction, arg?): Promise<R>`
@@ -512,6 +533,12 @@ impl Frame {
   }
 }
 
+/// Names a wait to the page it runs in.
+pub(super) fn next_wait_id() -> u64 {
+  static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+  NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether an evaluation ended because its document did.
 fn left_its_document(error: &crate::error::FerriError) -> bool {
   let message = error.to_string();
@@ -524,24 +551,23 @@ fn left_its_document(error: &crate::error::FerriError) -> bool {
 /// A `pollFunction` running in a frame. It is told to stop when the wait it
 /// belongs to is given up, also by dropping it, so that the caller's function
 /// is not called any more.
-struct PagePoll {
+struct PageWait {
   frame: Frame,
   main: bool,
   id: u64,
   running: bool,
 }
 
-impl PagePoll {
+impl PageWait {
   /// How long a page that does not answer holds back the error of the wait.
   /// The order to stop is on the wire by then, ahead of whatever comes next.
   const STOP_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
 
   fn new(frame: &Frame, main: bool) -> Self {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     Self {
       frame: frame.clone(),
       main,
-      id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+      id: next_wait_id(),
       running: true,
     }
   }
@@ -551,23 +577,23 @@ impl PagePoll {
   }
 
   async fn stop(&mut self) {
-    let _ = tokio::time::timeout(Self::STOP_GRACE, stop_polling(self.frame.live(self.main), self.id)).await;
+    let _ = tokio::time::timeout(Self::STOP_GRACE, stop_waiting(self.frame.live(self.main), self.id)).await;
     self.settled();
   }
 }
 
-impl Drop for PagePoll {
+impl Drop for PageWait {
   fn drop(&mut self) {
     if self.running
       && let Ok(runtime) = tokio::runtime::Handle::try_current()
     {
-      runtime.spawn(stop_polling(self.frame.live(self.main), self.id));
+      runtime.spawn(stop_waiting(self.frame.live(self.main), self.id));
     }
   }
 }
 
-async fn stop_polling(frame: Frame, id: u64) {
-  let stop = format!("window.__fd && window.__fd.stopPolling({id})");
+async fn stop_waiting(frame: Frame, id: u64) {
+  let stop = format!("window.__fd && window.__fd.stopWaiting({id})");
   let _ = frame.backend_eval_expr(&stop).await;
 }
 

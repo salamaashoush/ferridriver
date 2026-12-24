@@ -511,44 +511,23 @@ impl Frame {
         need_frame_tree = true;
         // Chromium reports `complete` for a document rewritten this way while
         // its images are still loading, though its `load` event still waits
-        // for them. A listener added before `document.open()` is removed by
-        // it, and with nothing to load the event fires inside
-        // `document.close()`, so the listener goes on between the two. The
-        // event leaves a mark that is read back.
+        // for them, so it is the event that is waited for.
         let load = matches!(
           wait_until,
           crate::options::LoadState::Load | crate::options::LoadState::NetworkIdle
         );
-        self
-          .evaluate_untraced(
-            "({ html, mark }) => { \
-             delete window[mark]; \
-             document.open(); document.write(html); \
-             window.addEventListener('load', () => { window[mark] = true; }, { once: true }); \
-             document.close(); \
-           }",
-            crate::protocol::argument_from_serde(&serde_json::json!({ "html": html, "mark": SET_CONTENT_MARK }))?,
-            Some(true),
-          )
-          .await?;
-        if load {
-          loop {
-            // Read in the world the mark was set in.
-            let loaded = self
-              .evaluate_untraced(
-                "mark => { const loaded = window[mark] === true; if (loaded) delete window[mark]; return loaded; }",
-                crate::protocol::argument_from_serde(SET_CONTENT_MARK)?,
-                Some(true),
-              )
-              .await?;
-            if matches!(loaded, crate::protocol::SerializedValue::Bool(true)) {
-              break;
-            }
-            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
-              return Err(timed_out());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-          }
+        let id = super::eval::next_wait_id();
+        let mut events = self.page.events().subscribe();
+        let write = format!("html => window.__fd.writeContent({id}, html, {load})");
+        let write = self.evaluate_untraced(&write, crate::protocol::argument_from_serde(html)?, Some(true));
+        let written = Box::pin(self.settled_in_its_document(false, &mut events, id, write)).await?;
+        // The content navigated the frame before it had loaded: the document
+        // that followed is the one to wait for.
+        if written.is_none() && load {
+          let timeout = Some(remaining_timeout(deadline).ok_or_else(timed_out)?);
+          self
+            .wait_for_load_state_impl(Some("load"), crate::options::WaitForLoadStateOptions { timeout })
+            .await?;
         }
         (wait_until == crate::options::LoadState::NetworkIdle).then_some("networkidle")
       };
@@ -743,9 +722,6 @@ impl Frame {
 
   // -- Mouse / pointer ---------------------------------------------------
 }
-
-/// The window property a child frame's `load` sets after `setContent`.
-const SET_CONTENT_MARK: &str = "__fdSetContentLoaded";
 
 /// `timeout_ms` from now, or `None` for `0`, which is no timeout.
 pub(super) fn deadline_after(timeout_ms: u64) -> Option<tokio::time::Instant> {
