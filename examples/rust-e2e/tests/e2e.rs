@@ -59,7 +59,7 @@ async fn fills_a_form(page: &Page) -> ferridriver_test::Result<()> {
   page
     .goto("data:text/html,<input id='name'><button id='go'>Go</button><p id='out'></p>")
     .await?;
-  step("fill name and submit", || async {
+  step("fill name and submit", async {
     page.fill("#name", "ferris").timeout(2_000).await?;
     page
       .eval::<()>(
@@ -68,7 +68,7 @@ async fn fills_a_form(page: &Page) -> ferridriver_test::Result<()> {
       )
       .await?;
     page.locator("#go").click().await?;
-    Ok::<_, TestFailure>(())
+    Ok(())
   })
   .await?;
   expect(page.locator("#out"))

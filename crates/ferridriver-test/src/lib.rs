@@ -140,33 +140,38 @@ pub fn current_test_info() -> Option<std::sync::Arc<model::TestInfo>> {
 /// Run `body` as a named test step recorded on the active test's [`TestInfo`]
 /// (surfaced in reporters, HTML reports, and traces).
 ///
+/// ```ignore
+/// step("sign in", async {
+///     page.goto("/login").await?;
+///     page.locator("#email").fill("user@example.com").await?;
+///     Ok(())
+/// })
+/// .await?;
+/// ```
+///
 /// When called outside an active test, executes `body` directly without step
 /// recording.
 ///
 /// # Errors
 ///
 /// Returns the [`TestFailure`] produced by `body` or by step execution.
-pub async fn step<T, E, F, Fut>(title: impl Into<String>, body: F) -> std::result::Result<T, TestFailure>
+pub async fn step<T, Fut>(title: impl Into<String>, body: Fut) -> Result<T>
 where
   T: Send + 'static,
-  E: Into<TestFailure>,
-  F: FnOnce() -> Fut + Send,
-  Fut: std::future::Future<Output = std::result::Result<T, E>> + Send,
+  Fut: std::future::Future<Output = Result<T>> + Send,
 {
-  let title = title.into();
   let info = CURRENT_TEST_INFO.try_with(std::sync::Arc::clone).ok();
   let Some(info) = info else {
-    return body().await.map_err(Into::into);
+    return body.await;
   };
-  let spec = step::StepSpec::new(title);
+  let spec = step::StepSpec::new(title.into());
   let failure_slot: std::sync::Arc<std::sync::Mutex<Option<TestFailure>>> =
     std::sync::Arc::new(std::sync::Mutex::new(None));
   let slot = std::sync::Arc::clone(&failure_slot);
   let result = step::run(info.as_ref(), spec, move |_run| async move {
-    match body().await {
+    match body.await {
       Ok(value) => Ok(value),
-      Err(err) => {
-        let failure: TestFailure = err.into();
+      Err(failure) => {
         let message = failure.message.clone();
         *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(failure);
         Err(step::StepBodyError::new("Error", message))
@@ -455,7 +460,7 @@ mod lib_tests {
   async fn step_records_nested_step_when_inside_test_info_scope() {
     let info = std::sync::Arc::new(model::TestInfo::new_anonymous());
     let val = with_current_test_info(std::sync::Arc::clone(&info), async {
-      step("compute answer", || async { Ok::<_, TestFailure>(42_u32) }).await
+      step("compute answer", async { Ok(42_u32) }).await
     })
     .await
     .expect("step succeeds");
@@ -467,9 +472,7 @@ mod lib_tests {
     }
 
     // Outside a test scope, step runs the body directly.
-    let outside = step("outside", || async { Ok::<_, TestFailure>(7_u32) })
-      .await
-      .expect("outside step");
+    let outside = step("outside", async { Ok(7_u32) }).await.expect("outside step");
     assert_eq!(outside, 7);
   }
 }

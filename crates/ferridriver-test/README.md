@@ -175,7 +175,7 @@ either an infallible `T` / `Fixture<T>` or `Result<T, E>` /
 errors keep their Playwright class name, assertion failures their diff.
 `Context` adds an explanation (`.context("cart total")?`, also on `Option`),
 and `TestFailure::msg("...")` builds a failure from text. Wrap logical actions
-in `step("title", || async { ... }).await?` to record nested steps in reporters
+in `step("title", async { ... }).await?` to record nested steps in reporters
 and traces.
 
 ## Hooks

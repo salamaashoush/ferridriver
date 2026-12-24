@@ -95,11 +95,11 @@ async fn login_flow(page: &Page, request: &HttpClient) -> ferridriver_test::Resu
     let seed = request.post("/api/seed").await?;
     expect(&seed).to_be_ok()?;
 
-    step("submit credentials", || async {
+    step("submit credentials", async {
         page.goto("/login").await?;
         page.locator("#email").fill("user@example.com").await?;
         page.locator("button[type=submit]").click().await?;
-        Ok::<_, TestFailure>(())
+        Ok(())
     })
     .await?;
 

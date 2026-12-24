@@ -273,9 +273,9 @@ mod payment_flow {
 
     #[ferritest]
     async fn initiate(page: &Page) -> ferridriver_test::Result<()> {
-        step("submit payment", || async {
+        step("submit payment", async {
             page.get_by_role("button").name("Pay").click().await?;
-            Ok::<_, TestFailure>(())
+            Ok(())
         })
         .await?;
         Ok(())

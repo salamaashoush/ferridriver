@@ -225,7 +225,7 @@ async fn adds_todo_via_ui_verifies_api_and_in_process_state(
   page: &Page,
   todo_app: &TodoApp,
 ) -> ferridriver_test::Result<()> {
-  step("add a todo through the browser UI", || async {
+  step("add a todo through the browser UI", async {
     page.goto(&todo_app.url("/")).await?;
     expect(page.get_by_role("heading")).to_have_text("Axum Todos").await?;
     page.locator("#todo-title").fill("Ship Rust E2E").timeout(2_000).await?;
@@ -234,11 +234,11 @@ async fn adds_todo_via_ui_verifies_api_and_in_process_state(
       .timeout(2_000)
       .to_have_text("Ship Rust E2E")
       .await?;
-    Ok::<_, TestFailure>(())
+    Ok(())
   })
   .await?;
 
-  let api_todos = step("verify JSON API using shared Rust Todo type", || async {
+  let api_todos = step("verify JSON API using shared Rust Todo type", async {
     let resp = todo_app.request().get("/api/todos").await?;
     expect(&resp).to_be_ok()?;
     expect(&resp).to_have_status(200)?;
@@ -247,7 +247,7 @@ async fn adds_todo_via_ui_verifies_api_and_in_process_state(
     assert_eq!(todos.len(), 1);
     assert_eq!(todos[0].title, "Ship Rust E2E");
     assert!(!todos[0].done);
-    Ok::<_, TestFailure>(todos)
+    Ok(todos)
   })
   .await?;
 
