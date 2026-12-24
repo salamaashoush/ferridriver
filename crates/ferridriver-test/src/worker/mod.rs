@@ -316,22 +316,12 @@ impl Worker {
       ..
     } = run;
     errors.extend(Box::pin(self.leave_scopes(&mut active, |_| false)).await);
-    errors.extend(
-      self
-        .bounded("worker's fixtures", worker_pool.teardown_all())
-        .await
-        .err(),
-    );
+    errors.extend(worker_pool.teardown_within(self.hook_timeout()).await.err());
     // Global fixture pools are owned and torn down once by the runner after
     // all workers finish; a worker only tears down a caller-supplied Worker
     // root pool.
     if root_fixture_pool.scope() != FixtureScope::Global {
-      errors.extend(
-        self
-          .bounded("worker's fixtures", root_fixture_pool.teardown_all())
-          .await
-          .err(),
-      );
+      errors.extend(root_fixture_pool.teardown_within(self.hook_timeout()).await.err());
     }
     errors.extend(self.close_browser(&browser_handle).await);
 
@@ -474,12 +464,7 @@ impl Worker {
     let needs_fresh_browser = result.retire;
 
     let mut teardown_errors = Box::pin(self.leave_scopes(&mut active, |_| false)).await;
-    teardown_errors.extend(
-      self
-        .bounded("worker's fixtures", worker_pool.teardown_all())
-        .await
-        .err(),
-    );
+    teardown_errors.extend(worker_pool.teardown_within(self.hook_timeout()).await.err());
     for err in &teardown_errors {
       tracing::warn!(target: "ferridriver::worker", "single-test teardown error: {err}");
     }
@@ -2130,8 +2115,8 @@ impl WarmWorker {
     self.suites.clear();
     let mut errors = Box::pin(self.worker.leave_scopes(&mut self.active, |_| false)).await;
     self.active = ActiveScopes::default();
-    let fixtures = self.worker_fixture_pool.teardown_all();
-    errors.extend(self.worker.bounded("worker's fixtures", fixtures).await.err());
+    let fixtures = self.worker_fixture_pool.teardown_within(self.worker.hook_timeout());
+    errors.extend(fixtures.await.err());
     errors
   }
 
@@ -2217,8 +2202,8 @@ impl WarmWorker {
   pub async fn shutdown(mut self) -> ferridriver::Result<()> {
     let mut errors = self.let_go().await;
     if self.owns_global_pool || self.root_fixture_pool.scope() != FixtureScope::Global {
-      let fixtures = self.root_fixture_pool.teardown_all();
-      errors.extend(self.worker.bounded("worker's fixtures", fixtures).await.err());
+      let fixtures = self.root_fixture_pool.teardown_within(self.worker.hook_timeout());
+      errors.extend(fixtures.await.err());
     }
     errors.extend(self.worker.close_browser(&self.browser_handle).await);
 

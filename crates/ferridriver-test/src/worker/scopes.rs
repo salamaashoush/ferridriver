@@ -212,12 +212,7 @@ impl Worker {
           errors.push(format!("afterAll failed for '{}': {e}", scope.key));
         }
       }
-      errors.extend(
-        self
-          .bounded(&format!("fixtures of '{}'", scope.key), pool.teardown_all())
-          .await
-          .err(),
-      );
+      errors.extend(pool.teardown_within(self.hook_timeout()).await.err());
       let close = async {
         resources.close().await;
         Ok(())

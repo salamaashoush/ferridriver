@@ -201,6 +201,9 @@ pub struct TestRunner {
   /// Programmatically seeded `FixtureScope::Global` fixture values (e.g.
   /// registered via [`crate::app::Harness::fixture`]).
   seeded_global_fixtures: Arc<FxHashMap<String, Arc<dyn std::any::Any + Send + Sync>>>,
+  /// The `Global` fixtures of the run this one is a project of, which sets
+  /// them up before its projects and tears them down after.
+  run_globals: Option<Arc<FixturePool>>,
   /// Where the run this one is a project of keeps its own files; its
   /// config's `outputDir` is the project's.
   run_output_dir: Option<std::path::PathBuf>,
@@ -364,6 +367,7 @@ impl TestRunner {
       project_roster: None,
       timings: None,
       seeded_global_fixtures: Arc::new(FxHashMap::default()),
+      run_globals: None,
       run_output_dir: None,
       app_servers: Arc::default(),
       list_format,
@@ -600,6 +604,7 @@ impl TestRunner {
       project_roster: None,
       timings: self.timings.clone(),
       seeded_global_fixtures: Arc::clone(&self.seeded_global_fixtures),
+      run_globals: self.run_globals.clone(),
       run_output_dir: self.run_output_dir.clone(),
       app_servers: Arc::clone(&self.app_servers),
       list_format: self.list_format,
@@ -1012,14 +1017,13 @@ impl TestRunner {
       self.emit_run_started(&event_bus, &plan, total_tests, num_workers);
     }
 
-    let global_pool = self.build_global_pool(custom_fixtures);
+    let global_pool = match &self.run_globals {
+      Some(shared) => Arc::clone(shared),
+      None => self.build_global_pool(custom_fixtures),
+    };
     let start = Instant::now();
 
-    let ready = tokio::select! {
-      ready = self.set_up_global_scope(&global_pool) => ready,
-      () = self.run_stop.interrupted() => Err(crate::model::TestFailure::msg("the run timed out")),
-    };
-    if let Err(e) = ready {
+    if let Err(e) = self.set_up_global_scope(&global_pool).await {
       self.tear_down_global_scope(&global_pool, &event_bus).await;
       servers.stop().await;
       Self::report_setup_failure(
@@ -1036,7 +1040,7 @@ impl TestRunner {
       match Box::pin(self.run_workers(&plan, &event_bus, Arc::clone(&global_pool), num_workers, &project)).await {
         Ok(workers) => workers,
         Err(summary) => {
-          let _ = global_pool.teardown_all().await;
+          self.tear_down_global_scope(&global_pool, &event_bus).await;
           servers.stop().await;
           return summary;
         },
@@ -1364,8 +1368,19 @@ impl TestRunner {
     global_pool
   }
 
-  /// Resolve `Global`-scoped `auto` fixtures once and run all global setup hooks.
+  /// Resolve `Global`-scoped `auto` fixtures once and run all global setup
+  /// hooks, unless the run around this one did.
   async fn set_up_global_scope(&self, global_pool: &FixturePool) -> Result<(), crate::model::TestFailure> {
+    if self.run_globals.is_some() {
+      return Ok(());
+    }
+    tokio::select! {
+      ready = self.resolve_global_scope(global_pool) => ready,
+      () = self.run_stop.interrupted() => Err(crate::model::TestFailure::msg("the run timed out")),
+    }
+  }
+
+  async fn resolve_global_scope(&self, global_pool: &FixturePool) -> Result<(), crate::model::TestFailure> {
     for name in global_pool.auto_fixture_names_for(FixtureScope::Global) {
       let pool = global_pool.clone();
       crate::worker::run_caught(async move { pool.resolve(&name).await.map_err(crate::model::TestFailure::from) })
@@ -1375,10 +1390,15 @@ impl TestRunner {
   }
 
   /// Run global teardown hooks and tear down the shared `Global` fixture pool
-  /// once after all workers finish. Returns `true` if any cleanup failed.
+  /// once after all workers finish, unless the run around this one does.
+  /// Returns `true` if any cleanup failed.
   async fn tear_down_global_scope(&self, global_pool: &FixturePool, event_bus: &EventBus) -> bool {
+    if self.run_globals.is_some() {
+      return false;
+    }
     let mut failed = self.report_global_teardown(global_pool, event_bus).await;
-    if let Err(err) = global_pool.teardown_all().await {
+    let limit = std::time::Duration::from_millis(self.config.timeout);
+    if let Err(err) = global_pool.teardown_within(limit).await {
       failed = true;
       tracing::error!(target: "ferridriver::runner", "global fixture teardown failed: {err}");
       event_bus.emit(ReporterEvent::RunError {

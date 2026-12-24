@@ -213,6 +213,9 @@ struct FixturePoolInner {
   /// Teardown stack: LIFO order for cleanup. `std::sync::Mutex` — only locked briefly.
   teardown_stack: std::sync::Mutex<Vec<Arc<Teardown>>>,
   teardown_lock: tokio::sync::Mutex<()>,
+  /// What failed so far, kept past a [`FixturePool::teardown_all`] that is
+  /// cancelled.
+  teardown_errors: std::sync::Mutex<Vec<String>>,
   /// Parent pool (for cross-scope access).
   parent: Option<FixturePool>,
   /// This pool's scope.
@@ -235,6 +238,7 @@ impl FixturePool {
         slots,
         teardown_stack: std::sync::Mutex::new(Vec::new()),
         teardown_lock: tokio::sync::Mutex::new(()),
+        teardown_errors: std::sync::Mutex::new(Vec::new()),
         parent: None,
         scope,
       }),
@@ -260,6 +264,7 @@ impl FixturePool {
         slots: Arc::clone(&self.inner.slots),
         teardown_stack: std::sync::Mutex::new(Vec::new()),
         teardown_lock: tokio::sync::Mutex::new(()),
+        teardown_errors: std::sync::Mutex::new(Vec::new()),
         parent: Some(self.clone()),
         scope,
       }),
@@ -305,6 +310,7 @@ impl FixturePool {
         slots,
         teardown_stack: std::sync::Mutex::new(Vec::new()),
         teardown_lock: tokio::sync::Mutex::new(()),
+        teardown_errors: std::sync::Mutex::new(Vec::new()),
         parent: Some(self.clone()),
         scope,
       }),
@@ -332,6 +338,7 @@ impl FixturePool {
         slots,
         teardown_stack: std::sync::Mutex::new(Vec::new()),
         teardown_lock: tokio::sync::Mutex::new(()),
+        teardown_errors: std::sync::Mutex::new(Vec::new()),
         parent: Some(self.clone()),
         scope,
       }),
@@ -510,7 +517,6 @@ impl FixturePool {
   /// fixture teardown failed or panicked.
   pub async fn teardown_all(&self) -> ferridriver::Result<()> {
     let _cleanup = self.inner.teardown_lock.lock().await;
-    let mut errors: Vec<String> = Vec::new();
     loop {
       let item = self
         .inner
@@ -526,7 +532,9 @@ impl FixturePool {
       let result = future.await;
       pending.take();
       if let Err(error) = result {
-        errors.push(format!("fixture '{}' teardown failed: {error}", item.name));
+        self
+          .teardown_errors()
+          .push(format!("fixture '{}' teardown failed: {error}", item.name));
       }
       self
         .inner
@@ -539,6 +547,7 @@ impl FixturePool {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|entry| !Arc::ptr_eq(entry, &item));
     }
+    let errors = std::mem::take(&mut *self.teardown_errors());
     if errors.is_empty() {
       Ok(())
     } else {
@@ -548,18 +557,52 @@ impl FixturePool {
 }
 
 impl FixturePool {
+  fn teardown_errors(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+    let errors = self.inner.teardown_errors.lock();
+    errors.unwrap_or_else(std::sync::PoisonError::into_inner)
+  }
+
+  /// [`Self::teardown_all`], giving up on a fixture that holds it for longer
+  /// than `limit` (zero for no limit) and going on with the ones under it.
+  ///
+  /// # Errors
+  ///
+  /// What every fixture that failed or got stuck left to say, joined.
+  pub(crate) async fn teardown_within(&self, limit: std::time::Duration) -> Result<(), String> {
+    if limit.is_zero() {
+      return self.teardown_all().await.map_err(|e| e.to_string());
+    }
+    let mut errors = Vec::new();
+    loop {
+      if let Ok(ended) = ferridriver::pause::run_within(limit, self.teardown_all()).await {
+        errors.extend(ended.err().map(|e| e.to_string()));
+        break;
+      }
+      let stuck = self.abandon_teardown().unwrap_or_default();
+      errors.push(format!(
+        "Tearing down fixture '{stuck}' exceeded the timeout of {}ms.",
+        limit.as_millis()
+      ));
+    }
+    if errors.is_empty() {
+      Ok(())
+    } else {
+      Err(errors.join("; "))
+    }
+  }
+
   /// Give up on the fixture [`Self::teardown_all`] was cancelled in, so
-  /// that the next call goes on with the ones under it.
-  pub(crate) fn abandon_teardown(&self) {
+  /// that the next call goes on with the ones under it. Answers its name.
+  pub(crate) fn abandon_teardown(&self) -> Option<String> {
     let hung = self
       .inner
       .teardown_stack
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
       .pop();
-    if let Some(hung) = hung {
-      tracing::warn!(target: "ferridriver::fixture", fixture = hung.name, "gave up tearing down the fixture");
-    }
+    let hung = hung?;
+    tracing::warn!(target: "ferridriver::fixture", fixture = hung.name, "gave up tearing down the fixture");
+    Some(hung.name.clone())
   }
 }
 

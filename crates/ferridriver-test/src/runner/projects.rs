@@ -235,6 +235,7 @@ impl TestRunner {
       Ok(planned) => planned,
       Err(message) => {
         eprintln!("Error: {message}");
+        shared_servers.stop().await;
         return ExecuteSummary {
           exit_code: exit::USAGE,
           ..Default::default()
@@ -279,6 +280,7 @@ impl TestRunner {
         num_workers,
         hooks: &hooks,
         bus: &bus,
+        globals: &scope.pool,
       },
       &mut plans,
       ProjectSchedule::new(prereqs, scheduled),
@@ -521,6 +523,7 @@ impl TestRunner {
     };
     let mut sub_runner = self.with_run_options(Arc::new(project_config), overrides);
     sub_runner.suppress_run_boundary = true;
+    sub_runner.run_globals = Some(Arc::clone(cx.globals));
     sub_runner.run_output_dir = Some(self.config.output_dir.clone());
     sub_runner.set_app_servers(Vec::new());
     // Once per run, around every project.
@@ -542,7 +545,7 @@ impl TestRunner {
       shared_servers,
       project_servers: None,
     };
-    let error = match self.run_global_setup(&scope.pool).await {
+    let error = match self.set_up_global_scope(&scope.pool).await {
       Ok(()) => match crate::server::WebServerManager::start(project_servers).await {
         Ok(servers) => {
           scope.project_servers = Some(servers);
@@ -562,7 +565,7 @@ impl TestRunner {
     if let Some(servers) = scope.project_servers {
       servers.stop().await;
     }
-    let failed = self.report_global_teardown(&scope.pool, bus).await;
+    let failed = self.tear_down_global_scope(&scope.pool, bus).await;
     scope.shared_servers.stop().await || failed
   }
 
@@ -1008,6 +1011,7 @@ struct ProjectRunContext<'a> {
   num_workers: u32,
   hooks: &'a ProjectHooks<'a>,
   bus: &'a EventBus,
+  globals: &'a Arc<crate::fixture::FixturePool>,
 }
 
 /// Where the ready-set scheduler stands.

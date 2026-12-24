@@ -33,7 +33,7 @@ flowchart TB
   class T fdEmerald
 ```
 
-- **`Global` (`FixtureScope::Global`)**: Instantiated at most once per test run and shared across every worker (guarded by per-fixture setup locks so concurrent workers never initialize it twice). Torn down in LIFO order after all workers finish. Values can also be seeded before the run via `Harness::fixture("name", value)` or `Harness::fixture_arc("name", arc)`.
+- **`Global` (`FixtureScope::Global`)**: Instantiated at most once per test run and shared across every worker of every project (guarded by per-fixture setup locks so concurrent workers never initialize it twice). Torn down in LIFO order after all workers finish; one that takes longer than the test timeout is given up on and fails the run. Values can also be seeded before the run via `Harness::fixture("name", value)` or `Harness::fixture_arc("name", arc)`.
 - **`Worker` (`FixtureScope::Worker`)**: One instance per parallel worker, reused across all tests dispatched to that worker, and torn down in LIFO order on worker shutdown.
 - **`Test` (`FixtureScope::Test`, default)**: Fresh instance per test, torn down in LIFO order right after the test body and `#[after_each]` hooks finish.
 
