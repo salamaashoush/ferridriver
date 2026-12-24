@@ -510,7 +510,7 @@ impl BrowserState {
 
   /// Drop every per-context registry entry for `composite`.
   ///
-  /// Thirteen registries are keyed by composite session key, and context
+  /// The registries are keyed by composite session key, and context
   /// names come from a process-wide counter that never reuses a value, so
   /// without this each one grows by an entry for every context the process
   /// ever opens. The costs are not uniform: a `storageState` bag holds the
@@ -538,6 +538,9 @@ impl BrowserState {
     drop_key(&self.har_recorders, composite);
     drop_key(&self.context_har_updates, composite);
     drop_key(&self.context_relays, composite);
+    drop_key(&self.context_debuggers, composite);
+    drop_key(&self.context_traces_dir, composite);
+    drop_key(&self.web_bot_auth_signers, composite);
     self
       .clock_installed
       .lock()

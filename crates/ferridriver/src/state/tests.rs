@@ -103,6 +103,18 @@ mod state_tests {
 
   use super::*;
 
+  #[tokio::test]
+  async fn a_closed_context_leaves_nothing_behind() {
+    let state = BrowserState::with_plan(ConnectMode::Launch, crate::options::LaunchPlan::default());
+    let _ = state.get_or_create_context_debugger("one:closed");
+    state.set_context_traces_dir("one:closed", "traces".into());
+    let _ = state.get_or_create_context_debugger("one:open");
+    state.purge_context_registries("one:closed").await;
+    let debuggers = state.context_debuggers.lock().unwrap();
+    assert_eq!(debuggers.keys().collect::<Vec<_>>(), ["one:open"]);
+    assert!(state.context_traces_dir.lock().unwrap().is_empty());
+  }
+
   #[test]
   fn pin_ws_authority_rewrites_advertised_localhost_host() {
     let addr = "127.0.0.1:9222".parse().unwrap();
