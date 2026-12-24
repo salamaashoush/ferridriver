@@ -57,7 +57,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   // that commit. Ending the trace at `load` captures a trace with no
   // paint metrics in it at all.
   page
-    .evaluate(
+    .evaluate_serialized(
       "Promise.all([...document.images].map(i => i.complete ? 0 : new Promise(r => { i.onload = r; i.onerror = r; })))\
          .then(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(1)))))",
       ferridriver::protocol::serializers::SerializedArgument::default(),
@@ -69,7 +69,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   // report.
   if std::env::args().nth(3).as_deref() == Some("interact") {
     page
-      .evaluate(
+      .evaluate_serialized(
         "(() => { const b = document.createElement('button'); b.id='thrash'; b.textContent='go';\
            b.onclick = () => { const d = document.createElement('div');\
              for (let i = 0; i < 4000; i++) { d.style.width = i + 'px'; void d.offsetHeight;\
@@ -81,7 +81,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
       .await?;
     page.click("#thrash").await?;
     page
-      .evaluate(
+      .evaluate_serialized(
         "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(1))))",
         ferridriver::protocol::serializers::SerializedArgument::default(),
         None,

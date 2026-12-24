@@ -834,7 +834,7 @@ impl Locator {
         let handle = crate::element_handle::ElementHandle::from_any_element(page_arc, el).await?;
         let result = handle
           .as_js_handle()
-          .evaluate(source, event_init.clone(), Some(true))
+          .evaluate_serialized(source, event_init.clone(), Some(true))
           .await;
         let _ = handle.dispose().await;
         result.map(|_| ())

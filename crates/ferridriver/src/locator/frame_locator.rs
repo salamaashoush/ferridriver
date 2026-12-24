@@ -552,7 +552,7 @@ pub(super) async fn aria_frame_offset(frame: &crate::frame::Frame, boxes: Option
   };
   let inset = owner
     .as_js_handle()
-    .evaluate(
+    .evaluate_serialized(
       "iframe => window.__fd.iframeContentOffset(iframe)",
       crate::protocol::SerializedArgument::default(),
       Some(true),
@@ -680,7 +680,7 @@ pub(super) async fn render_aria_snapshot(frame: &crate::frame::Frame, json: &[se
       .map_err(|e| crate::error::FerriError::Json(e.to_string()))?;
   let js = format!("() => window.__fd.renderAriaSnapshot(JSON.parse({literal}))");
   let rendered = frame
-    .evaluate(&js, crate::protocol::SerializedArgument::default(), Some(true))
+    .evaluate_serialized(&js, crate::protocol::SerializedArgument::default(), Some(true))
     .await?;
   Ok(rendered.as_str().map_or_default(str::to_owned))
 }
@@ -708,7 +708,7 @@ async fn aria_child_snapshot(
   let mark_js = format!("() => window.__fd.markIframeByAriaRef({ref_json}, \"{ARIA_FRAME_ATTR}\")");
   let marked = matches!(
     frame
-      .evaluate(&mark_js, crate::protocol::SerializedArgument::default(), Some(true))
+      .evaluate_serialized(&mark_js, crate::protocol::SerializedArgument::default(), Some(true))
       .await?,
     crate::protocol::SerializedValue::Bool(true)
   );
@@ -756,7 +756,7 @@ async fn aria_child_snapshot(
     }}"
   );
   let raw_s = child_frame
-    .evaluate(&body_js, crate::protocol::SerializedArgument::default(), Some(true))
+    .evaluate_serialized(&body_js, crate::protocol::SerializedArgument::default(), Some(true))
     .await?
     .as_str()
     .map_or_default(std::string::ToString::to_string);

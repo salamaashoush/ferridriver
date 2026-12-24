@@ -436,11 +436,6 @@ action_options!(crate::options::AddStyleTagOptions {
   opt url: String,
 });
 
-action_options!(crate::options::WaitForFunctionOptions {
-  opt polling: crate::options::Polling,
-  ms timeout: u64,
-});
-
 action_options!(crate::options::WaitForLoadStateOptions {
   ms timeout: u64,
 });

@@ -1156,7 +1156,7 @@ crate::bindings::macros::qjs_impl! {
         )?;
         let result = self
           .inner
-          .evaluate(&source, serialized, is_fn)
+          .evaluate_serialized(&source, serialized, is_fn)
           .maybe_options(crate::bindings::convert::evaluate_options(options.0.as_ref())?)
           .await
           .into_js_with(&ctx)?;
@@ -1196,7 +1196,7 @@ crate::bindings::macros::qjs_impl! {
         };
         self
           .inner
-          .wait_for_function(&source, serialized, is_fn, parsed.timeout)
+          .wait_for_function_serialized(&source, serialized, is_fn, parsed.timeout)
           .await
           .into_js_with(&ctx)
       })
@@ -1233,7 +1233,7 @@ crate::bindings::macros::qjs_impl! {
         )?;
         let handle = self
           .inner
-          .evaluate_handle(&source, serialized, is_fn)
+          .evaluate_handle_serialized(&source, serialized, is_fn)
           .maybe_options(crate::bindings::convert::evaluate_options(options.0.as_ref())?)
           .await
           .into_js_with(&ctx)?;
@@ -1263,7 +1263,7 @@ crate::bindings::macros::qjs_impl! {
         let serialized = crate::bindings::convert::quickjs_arg_to_serialized(&ctx, arg.0)?;
         let result = self
           .inner
-          .evaluate_all(&source, serialized, is_fn)
+          .evaluate_all_serialized(&source, serialized, is_fn)
           .await
           .into_js_with(&ctx)?;
         crate::bindings::convert::serialized_value_to_quickjs(&ctx, &result)

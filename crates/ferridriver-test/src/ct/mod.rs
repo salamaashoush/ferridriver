@@ -110,7 +110,7 @@ pub async fn mount(
   );
 
   let eval_result = page
-    .evaluate(&js, ferridriver::protocol::SerializedArgument::default(), None)
+    .evaluate_serialized(&js, ferridriver::protocol::SerializedArgument::default(), None)
     .await;
   eval_result.map_err(|e| TestFailure {
     message: format!("mount failed: {e}"),
@@ -131,7 +131,7 @@ pub async fn mount(
 /// Returns a [`TestFailure`] when the unmount script cannot be evaluated.
 pub async fn unmount(page: &ferridriver::Page) -> Result<(), TestFailure> {
   page
-    .evaluate(
+    .evaluate_serialized(
       "() => { if (window.__ferriUnmount) window.__ferriUnmount(); }",
       ferridriver::protocol::SerializedArgument::default(),
       None,

@@ -424,7 +424,7 @@ async fn mask_elements(page: &Page, request: &Request<'_>) -> Result<bool> {
   let arg = crate::protocol::argument_from_serde(&color)?;
   for locator in request.mask {
     let applied = locator
-      .evaluate_all(
+      .evaluate_all_serialized(
         "(elements, color) => window.__fd._injected.addMaskedElements(elements, color)",
         arg.clone(),
         Some(true),

@@ -531,7 +531,7 @@ pub(crate) async fn analyze_performance_impl(page: &Page, opts: PerformanceOptio
   // FCP/LCP paint markers commit before ending the trace. Never fail the
   // audit if the page/frame closed mid-settle.
   if let Ok(arg) = ferridriver::protocol::serializers::argument_from_serde(&opts.settle_frames) {
-    let _ = page.evaluate(SETTLE_FRAMES_JS, arg, Some(true)).await;
+    let _ = page.evaluate_serialized(SETTLE_FRAMES_JS, arg, Some(true)).await;
   }
 
   let raw_bytes = match page.stop_tracing_raw().await {

@@ -702,7 +702,7 @@ impl Frame {
             remaining.min(std::time::Duration::from_secs(5))
           },
         };
-        match tokio::time::timeout(attempt_cap, self.live(main).eval::<bool>(js)).await {
+        match tokio::time::timeout(attempt_cap, self.live(main).evaluate::<bool>(js)).await {
           Ok(Ok(true)) => return Ok(()),
           Ok(Ok(false) | Err(_)) => {
             // Transient evaluate failure (document destroyed mid-wait);

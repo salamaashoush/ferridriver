@@ -50,7 +50,7 @@ async fn read_as_served(
         .await?;
       page.goto(&format!("{ORIGIN}/")).await?;
       let read = page
-        .evaluate(READING, SerializedArgument::default(), Some(true))
+        .evaluate_serialized(READING, SerializedArgument::default(), Some(true))
         .await?
         .to_json_like()
         .context("the reading is JSON")?;

@@ -160,7 +160,7 @@ impl ElementHandle {
         self.ensure_live()?;
         self
           .js_handle
-          .evaluate("el => { el.focus(); }", empty_arg(), Some(true))
+          .evaluate_serialized("el => { el.focus(); }", empty_arg(), Some(true))
           .await
           .map(|_| ())
       })
@@ -453,7 +453,7 @@ impl ElementHandle {
     self.ensure_live()?;
     self
       .js_handle
-      .evaluate(
+      .evaluate_serialized(
         "el => { \
           if (!el) return; \
           el.focus(); \
@@ -536,7 +536,7 @@ impl ElementHandle {
     let arg = crate::protocol::argument_from_serde(&value)?;
     let raw = self
       .js_handle
-      .evaluate(
+      .evaluate_serialized(
         "(el, value) => { \
           if (!el || !el.isConnected) { \
             return { ok: false, error: 'element is not connected to a live document' }; \

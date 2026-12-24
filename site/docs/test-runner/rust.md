@@ -151,7 +151,9 @@ page.wait_for_url("**/dashboard").timeout(5_000).await?;
 let png = page.screenshot().full_page(true).await?;
 
 // Typed evaluate: serde on both sides.
-let count: u32 = page.eval("() => document.images.length").await?;
+let count: u32 = page.evaluate("() => document.images.length").await?;
+let ok: bool = page.evaluate("sel => !!document.querySelector(sel)").arg("#app").await?;
+page.evaluate::<()>("() => window.scrollTo(0, 0)").await?;
 
 // Network mocking with ergonomic JSON responses.
 page.route("**/api/status", |route| {

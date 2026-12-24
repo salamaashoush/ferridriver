@@ -1,7 +1,10 @@
 //! Locator content, DOM state queries, and evaluation.
 
+use crate::action::Action;
 use crate::error::Result;
-use crate::options::BoundingBox;
+use crate::evaluate::PageCall;
+use crate::js_handle::JSHandle;
+use crate::options::{BoundingBox, EvaluateOptions};
 use crate::selectors;
 
 use super::frame_locator::{aria_frame_offset, aria_merge_frame, aria_opts_json, parse_aria_raw, render_aria_snapshot};
@@ -463,8 +466,29 @@ impl Locator {
   /// Returns [`crate::error::FerriError::Timeout`] when the element
   /// cannot be resolved within the configured timeout, or forwards
   /// the page-side evaluate error.
+  ///
+  /// The argument and the options chain as setters: `.arg(&3)`,
+  /// `.timeout(5_000)`.
   #[track_caller]
-  pub fn evaluate(
+  pub fn evaluate<'a, T: serde::de::DeserializeOwned + 'a>(
+    &self,
+    fn_source: &str,
+  ) -> Action<'a, PageCall<EvaluateOptions>, T> {
+    let locator = self.clone();
+    let fn_source = fn_source.to_string();
+    crate::evaluate::call_for(move |arg, options| async move {
+      locator.evaluate_impl(&fn_source, arg, None, Some(options)).await
+    })
+  }
+
+  /// [`Self::evaluate`] for callers holding an already serialized argument
+  /// and an explicit function-or-expression flag (the bindings).
+  ///
+  /// # Errors
+  ///
+  /// See [`Self::evaluate`].
+  #[track_caller]
+  pub fn evaluate_serialized(
     &self,
     fn_source: &str,
     arg: crate::protocol::SerializedArgument,
@@ -475,42 +499,6 @@ impl Locator {
     crate::action::Action::new(move |opts| {
       Box::pin(async move { locator.evaluate_impl(&fn_source, arg, is_function, Some(opts)).await })
     })
-  }
-
-  /// Typed evaluate: run `fn_source` against the matched element and
-  /// deserialize the result via serde. Ergonomic wrapper over the
-  /// wire-level [`Self::evaluate`] for JSON-shaped values:
-  ///
-  /// ```ignore
-  /// let text: String = locator.eval("el => el.textContent").await?;
-  /// ```
-  ///
-  /// # Errors
-  ///
-  /// See [`Self::evaluate`], plus [`crate::error::FerriError::Json`] /
-  /// [`crate::error::FerriError::Evaluation`] when the result does not
-  /// decode into `T` (rich JS values need [`Self::evaluate_handle`]).
-  pub async fn eval<T: serde::de::DeserializeOwned>(&self, fn_source: &str) -> Result<T> {
-    let value = self
-      .evaluate(fn_source, crate::protocol::SerializedArgument::default(), None)
-      .await?;
-    crate::protocol::result_to_serde(&value)
-  }
-
-  /// [`Self::eval`] with a serde-serialized argument, passed to the page
-  /// function as its second parameter (`(el, arg) => ...`).
-  ///
-  /// # Errors
-  ///
-  /// See [`Self::eval`].
-  pub async fn eval_with<T: serde::de::DeserializeOwned>(
-    &self,
-    fn_source: &str,
-    arg: &(impl serde::Serialize + ?Sized),
-  ) -> Result<T> {
-    let arg = crate::protocol::argument_from_serde(arg)?;
-    let value = self.evaluate(fn_source, arg, None).await?;
-    crate::protocol::result_to_serde(&value)
   }
 
   pub(crate) async fn evaluate_impl(
@@ -532,7 +520,7 @@ impl Locator {
         let handle = crate::element_handle::ElementHandle::from_any_element(page_arc, el).await?;
         let result = handle
           .as_js_handle()
-          .evaluate(&fn_source, arg.clone(), is_function)
+          .evaluate_serialized(&fn_source, arg.clone(), is_function)
           .await;
         let _ = handle.dispose().await;
         result
@@ -551,7 +539,24 @@ impl Locator {
   ///
   /// [`crate::error::FerriError::timeout`] if the function never returns
   /// truthy within the timeout.
-  pub async fn wait_for_function(
+  #[track_caller]
+  pub fn wait_for_function(&self, fn_source: &str) -> Action<'static, PageCall<EvaluateOptions>, ()> {
+    let locator = self.clone();
+    let fn_source = fn_source.to_string();
+    crate::evaluate::call(move |arg, options: EvaluateOptions| async move {
+      locator
+        .wait_for_function_serialized(&fn_source, arg, None, options.timeout)
+        .await
+    })
+  }
+
+  /// [`Self::wait_for_function`] for callers holding an already serialized
+  /// argument (the bindings).
+  ///
+  /// # Errors
+  ///
+  /// See [`Self::wait_for_function`].
+  pub async fn wait_for_function_serialized(
     &self,
     fn_source: &str,
     arg: crate::protocol::SerializedArgument,
@@ -619,7 +624,22 @@ impl Locator {
   ///
   /// See [`Self::evaluate`].
   #[track_caller]
-  pub fn evaluate_handle(
+  pub fn evaluate_handle(&self, fn_source: &str) -> Action<'static, PageCall<EvaluateOptions>, JSHandle> {
+    let locator = self.clone();
+    let fn_source = fn_source.to_string();
+    crate::evaluate::call(move |arg, options| async move {
+      locator.evaluate_handle_impl(&fn_source, arg, None, Some(options)).await
+    })
+  }
+
+  /// [`Self::evaluate_handle`] for callers holding an already serialized
+  /// argument (the bindings).
+  ///
+  /// # Errors
+  ///
+  /// See [`Self::evaluate`].
+  #[track_caller]
+  pub fn evaluate_handle_serialized(
     &self,
     fn_source: &str,
     arg: crate::protocol::SerializedArgument,
@@ -655,7 +675,7 @@ impl Locator {
         let handle = crate::element_handle::ElementHandle::from_any_element(page_arc, el).await?;
         let result = handle
           .as_js_handle()
-          .evaluate_handle(&fn_source, arg.clone(), is_function)
+          .evaluate_handle_serialized(&fn_source, arg.clone(), is_function)
           .await;
         let _ = handle.dispose().await;
         result
@@ -674,7 +694,22 @@ impl Locator {
   /// # Errors
   ///
   /// Forwards page-side evaluate error.
-  pub async fn evaluate_all(
+  #[track_caller]
+  pub fn evaluate_all<'a, T: serde::de::DeserializeOwned + 'a>(&self, fn_source: &str) -> Action<'a, PageCall, T> {
+    let locator = self.clone();
+    let fn_source = fn_source.to_string();
+    crate::evaluate::call_for(
+      move |arg, ()| async move { locator.evaluate_all_serialized(&fn_source, arg, None).await },
+    )
+  }
+
+  /// [`Self::evaluate_all`] for callers holding an already serialized
+  /// argument (the bindings).
+  ///
+  /// # Errors
+  ///
+  /// See [`Self::evaluate_all`].
+  pub async fn evaluate_all_serialized(
     &self,
     fn_source: &str,
     arg: crate::protocol::SerializedArgument,
@@ -685,9 +720,9 @@ impl Locator {
     frame.page().inner().ensure_engine_injected().await?;
     let probe = format!("() => window.__fd.selAll({parts_json})");
     let array_handle = frame
-      .evaluate_handle(&probe, crate::protocol::SerializedArgument::default(), Some(true))
+      .evaluate_handle_serialized(&probe, crate::protocol::SerializedArgument::default(), Some(true))
       .await?;
-    let result = array_handle.evaluate(fn_source, arg, is_function).await;
+    let result = array_handle.evaluate_serialized(fn_source, arg, is_function).await;
     let _ = array_handle.dispose().await;
     result
   }

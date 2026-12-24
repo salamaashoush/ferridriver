@@ -160,7 +160,7 @@ impl JSHandleJs {
     )?;
     let result = self
       .inner
-      .evaluate(&source, serialized, is_fn)
+      .evaluate_serialized(&source, serialized, is_fn)
       .await
       .into_js_with(&ctx)?;
     serialized_value_to_quickjs(&ctx, &result)
@@ -192,7 +192,7 @@ impl JSHandleJs {
     )?;
     let handle = self
       .inner
-      .evaluate_handle(&source, serialized, is_fn)
+      .evaluate_handle_serialized(&source, serialized, is_fn)
       .await
       .into_js_with(&ctx)?;
     Ok(JSHandleJs::new(handle))

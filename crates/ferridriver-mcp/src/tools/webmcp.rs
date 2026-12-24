@@ -1151,7 +1151,7 @@ mod tests {
 
   async fn ran(server: &McpServer) -> Vec<String> {
     let seen = server.on_page(None, async |page, _| {
-      page.eval("() => window.ran").await.map_err(McpServer::err)
+      page.evaluate("() => window.ran").await.map_err(McpServer::err)
     });
     seen.await.unwrap()
   }

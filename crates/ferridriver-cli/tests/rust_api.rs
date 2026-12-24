@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
+use ferridriver::JSHandle;
 use ferridriver::backend::CookieData;
 use ferridriver::prelude::*;
 
@@ -15,10 +16,8 @@ const WAIT: u64 = 30_000;
 
 async fn answered(page: &Page, path: &str) -> Result<String> {
   page
-    .eval_with(
-      "path => fetch(path).then(answer => answer.text()).catch(() => 'nothing')",
-      &path,
-    )
+    .evaluate("path => fetch(path).then(answer => answer.text()).catch(() => 'nothing')")
+    .arg(path)
     .await
 }
 
@@ -60,7 +59,7 @@ async fn events(page: &Page) -> anyhow::Result<()> {
     .matching(|message| message.text() == "second")
     .timeout(WAIT);
   page
-    .eval::<Option<()>>("() => { console.log('first'); console.log('second'); }")
+    .evaluate::<()>("() => { console.log('first'); console.log('second'); }")
     .await?;
   ensure!(second.await?.text() == "second");
   let heard = tokio::time::timeout(Duration::from_millis(WAIT), async {
@@ -72,7 +71,7 @@ async fn events(page: &Page) -> anyhow::Result<()> {
   page.on_async(event::Dialog, |dialog| async move {
     let _ = dialog.accept(Some("Ada")).await;
   });
-  let named: String = page.eval("() => prompt('Who?')").await?;
+  let named: String = page.evaluate("() => prompt('Who?')").await?;
   ensure!(named == "Ada", "the prompt was answered {named:?}");
   Ok(())
 }
@@ -86,10 +85,10 @@ async fn values(context: &BrowserContext, page: &Page) -> anyhow::Result<()> {
       Ok(a + b)
     })
     .await?;
-  let sum: f64 = page.eval("() => window.add(20, 22)").await?;
+  let sum: f64 = page.evaluate("() => window.add(20, 22)").await?;
   ensure!((sum - 42.0).abs() < f64::EPSILON, "20 + 22 is {sum}");
   let refused: String = page
-    .eval("() => window.add(1, -1).catch(error => error.message)")
+    .evaluate("() => window.add(1, -1).catch(error => error.message)")
     .await?;
   ensure!(refused.contains("no subtraction"), "the page was told {refused:?}");
 
@@ -99,7 +98,7 @@ async fn values(context: &BrowserContext, page: &Page) -> anyhow::Result<()> {
       CookieData::new("theme", "dark").url(ORIGIN),
     ])
     .await?;
-  let cookies: String = page.eval("() => document.cookie").await?;
+  let cookies: String = page.evaluate("() => document.cookie").await?;
   ensure!(
     cookies.contains("beta=1") && cookies.contains("theme=dark"),
     "{cookies}"
@@ -113,6 +112,112 @@ async fn values(context: &BrowserContext, page: &Page) -> anyhow::Result<()> {
     headers.get("x-from").is_some_and(|value| value == "rust"),
     "{headers:?}"
   );
+  Ok(())
+}
+
+async fn page_functions(page: &Page) -> anyhow::Result<()> {
+  #[derive(serde::Serialize)]
+  struct Pick<'a> {
+    from: &'a JSHandle,
+    at: usize,
+  }
+
+  page
+    .set_content("<ul><li>one</li><li>two</li></ul><iframe srcdoc='<b>in</b>'></iframe>")
+    .await?;
+  let items: u32 = page
+    .evaluate("sel => document.querySelectorAll(sel).length")
+    .arg("li")
+    .await?;
+  ensure!(items == 2, "{items} items");
+  page.evaluate::<()>("() => { window.list = ['a', 'b', 'c']; }").await?;
+
+  let list = page.evaluate_handle("() => window.list").await?;
+  let same: bool = page.evaluate("list => list === window.list").arg(&list).await?;
+  ensure!(same, "the handle is not the object it points at");
+  let picked: (String, Option<String>) = page
+    .evaluate("([one, two]) => [one.from[one.at], two.from[two.at]]")
+    .arg(&[Pick { from: &list, at: 1 }, Pick { from: &list, at: 9 }])
+    .await?;
+  ensure!(picked == ("b".into(), None), "{picked:?}");
+  let joined: String = list.evaluate("(list, by) => list.join(by)").arg("+").await?;
+  ensure!(joined == "a+b+c", "{joined}");
+  let length = list.evaluate_handle("list => list.length").await?;
+  ensure!(
+    page.evaluate::<u8>("n => n + 1").arg(&length).await? == 4,
+    "a number by its handle"
+  );
+  list.dispose().await?;
+  let gone = page.evaluate::<bool>("list => !!list").arg(&list).await;
+  ensure!(
+    matches!(&gone, Err(error) if error.is_target_closed_error()),
+    "a handle disposed of: {gone:?}"
+  );
+
+  let texts: Vec<String> = page
+    .locator("li")
+    .evaluate_all("(els, end) => els.map(el => el.textContent + end)")
+    .arg("!")
+    .await?;
+  ensure!(texts == ["one!", "two!"], "{texts:?}");
+  let second = page.locator("li").nth(1);
+  let text: String = second
+    .evaluate("(el, end) => el.textContent + end")
+    .arg("?")
+    .timeout(WAIT)
+    .await?;
+  ensure!(text == "two?", "{text}");
+  let element = second.element_handle().await?;
+  let siblings: usize = element
+    .evaluate("(el, other) => el.compareDocumentPosition(other) & 2 ? el.parentNode.children.length : 0")
+    .arg(&page.locator("li").first().element_handle().await?)
+    .await?;
+  ensure!(siblings == 2, "{siblings} siblings");
+  let first: String = page
+    .eval_on_selector("li", "(li, end) => li.textContent + end")
+    .arg(".")
+    .await?;
+  ensure!(first == "one.", "{first}");
+
+  let frame = page.frame_locator("iframe").locator("b").element_handle().await?;
+  let inside: String = frame.evaluate("b => b.ownerDocument.body.innerHTML").await?;
+  ensure!(inside.contains("in"), "{inside}");
+
+  let worker = page.wait_for_event(event::Worker).timeout(WAIT);
+  page
+    .evaluate::<()>("() => { window.worker = new Worker('data:text/javascript,self.base = 40'); }")
+    .await?;
+  let sum: i32 = worker.await?.evaluate("n => self.base + n").arg(&2).await?;
+  ensure!(sum == 42, "the worker gave {sum}");
+
+  let refused = page
+    .evaluate::<u32>("() => document.querySelector('li').textContent")
+    .await;
+  let Err(FerriError::UnexpectedResult { value, expected, .. }) = &refused else {
+    anyhow::bail!("a text was taken for a number: {refused:?}");
+  };
+  ensure!((value.as_str(), expected.as_str()) == ("\"one\"", "u32"), "{refused:?}");
+  Ok(())
+}
+
+async fn waits(page: &Page) -> anyhow::Result<()> {
+  page
+    .evaluate::<()>("() => { window.calls = 0; setTimeout(() => { window.ready = { by: 3 }; }, 50); }")
+    .await?;
+  let ready = page
+    .wait_for_function("n => window.ready && window.ready.by === n && window.ready")
+    .arg(&3)
+    .polling(10)
+    .timeout(WAIT)
+    .await?;
+  let by: u8 = ready.evaluate("ready => ready.by").await?;
+  ensure!(by == 3, "{by}");
+  page
+    .locator("ul")
+    .wait_for_function("(ul, n) => ul.children.length === n && window.ready")
+    .arg(&2)
+    .timeout(WAIT)
+    .await?;
   Ok(())
 }
 
@@ -145,6 +250,8 @@ async fn drives(browser: BrowserType) -> anyhow::Result<()> {
   routes(&page).await.context("routes")?;
   events(&page).await.context("events")?;
   values(&context, &page).await.context("values")?;
+  page_functions(&page).await.context("page functions")?;
+  waits(&page).await.context("waits")?;
   browser.close().await?;
   Ok(())
 }
@@ -180,7 +287,7 @@ async fn a_permission_goes_to_the_origin_named() -> anyhow::Result<()> {
   for (origin, expected) in [("https://one.test", "granted"), ("https://two.test", "prompt")] {
     page.goto(&format!("{origin}/")).await?;
     let state: String = page
-      .eval(
+      .evaluate(
         "() => isSecureContext ? navigator.permissions.query({ name: 'geolocation' }).then(p => p.state) : 'insecure'",
       )
       .await?;

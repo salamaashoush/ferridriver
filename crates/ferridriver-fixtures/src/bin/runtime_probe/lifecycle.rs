@@ -140,7 +140,7 @@ impl Lifecycle {
         let page = self.page()?;
         let closed = page.inner().events().wait_for_event("close", 10_000);
         let evaluated = page
-          .evaluate("window.close()", SerializedArgument::default(), None)
+          .evaluate_serialized("window.close()", SerializedArgument::default(), None)
           .await;
         closed.await?;
         Ok(json!({ "evaluationError": evaluated.err().map(|error| error.to_string()) }))
@@ -148,7 +148,7 @@ impl Lifecycle {
       Action::Evaluate { expression } => Ok(json!(
         self
           .page()?
-          .evaluate(&expression, SerializedArgument::default(), None)
+          .evaluate_serialized(&expression, SerializedArgument::default(), None)
           .await?
           .to_json_like()
       )),

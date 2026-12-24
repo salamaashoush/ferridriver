@@ -61,6 +61,7 @@ pub use ferridriver_driver::disposable;
 pub mod download;
 pub mod element_handle;
 pub use ferridriver_error as error;
+pub mod evaluate;
 pub mod event;
 pub mod events;
 pub mod expect;

@@ -174,7 +174,7 @@ async fn profile_page_operations(b1: &ferridriver::Browser, iters: u32) -> anyho
     text_times.push(t.elapsed());
     let t = Instant::now();
     page
-      .evaluate("1+1", ferridriver::protocol::SerializedArgument::default(), None)
+      .evaluate_serialized("1+1", ferridriver::protocol::SerializedArgument::default(), None)
       .await?;
     eval_times.push(t.elapsed());
   }

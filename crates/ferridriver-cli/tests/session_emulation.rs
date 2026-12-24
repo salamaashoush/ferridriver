@@ -46,7 +46,7 @@ async fn shown(page: &Page, origin: &str) -> anyhow::Result<Value> {
   page.goto(origin).await?;
   Ok(
     page
-      .eval(
+      .evaluate(
         "() => ({ \
            viewport: document.documentElement.clientWidth !== 1280, \
            isMobile: document.documentElement.clientWidth === 980, \

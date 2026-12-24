@@ -20,7 +20,9 @@ pub(crate) async fn run(root: &Path, name: &str, expression: Option<&str>) -> Re
     let result = async {
       let page = browser.new_page_with_url(&server.url()).await?;
       if let Some(expression) = expression {
-        page.evaluate(expression, SerializedArgument::default(), None).await?;
+        page
+          .evaluate_serialized(expression, SerializedArgument::default(), None)
+          .await?;
       }
       let result = expect(&page.locator("#box")).to_have_screenshot(name).await;
       Ok::<_, anyhow::Error>(match result {

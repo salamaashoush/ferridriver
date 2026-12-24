@@ -25,7 +25,7 @@ async fn assert_storage_equals(
     let arg = arg.clone();
     let expr = expr.clone();
     async move {
-      p.evaluate(&expr, arg, Some(true))
+      p.evaluate_serialized(&expr, arg, Some(true))
         .await
         .ok()
         .and_then(|val| val.as_str().map(str::to_string))
@@ -40,7 +40,7 @@ async fn assert_storage_equals(
 async fn set_local_storage(world: &mut BrowserWorld, key: String, value: String) {
   world
     .page()?
-    .evaluate(
+    .evaluate_serialized(
       "([key, value]) => localStorage.setItem(key, value)",
       strings(&[&key, &value])?,
       Some(true),
@@ -53,7 +53,7 @@ async fn set_local_storage(world: &mut BrowserWorld, key: String, value: String)
 async fn remove_local_storage(world: &mut BrowserWorld, key: String) {
   world
     .page()?
-    .evaluate("([key]) => localStorage.removeItem(key)", strings(&[&key])?, Some(true))
+    .evaluate_serialized("([key]) => localStorage.removeItem(key)", strings(&[&key])?, Some(true))
     .await
     .map_err(|e| StepError::wrap(format!("remove localStorage \"{key}\""), &e))?;
 }
@@ -62,7 +62,7 @@ async fn remove_local_storage(world: &mut BrowserWorld, key: String) {
 async fn clear_local_storage(world: &mut BrowserWorld) {
   world
     .page()?
-    .evaluate(
+    .evaluate_serialized(
       "localStorage.clear()",
       ferridriver::protocol::SerializedArgument::default(),
       None,
@@ -75,7 +75,7 @@ async fn clear_local_storage(world: &mut BrowserWorld) {
 async fn set_session_storage(world: &mut BrowserWorld, key: String, value: String) {
   world
     .page()?
-    .evaluate(
+    .evaluate_serialized(
       "([key, value]) => sessionStorage.setItem(key, value)",
       strings(&[&key, &value])?,
       Some(true),
@@ -88,7 +88,7 @@ async fn set_session_storage(world: &mut BrowserWorld, key: String, value: Strin
 async fn remove_session_storage(world: &mut BrowserWorld, key: String) {
   world
     .page()?
-    .evaluate(
+    .evaluate_serialized(
       "([key]) => sessionStorage.removeItem(key)",
       strings(&[&key])?,
       Some(true),
@@ -101,7 +101,7 @@ async fn remove_session_storage(world: &mut BrowserWorld, key: String) {
 async fn clear_session_storage(world: &mut BrowserWorld) {
   world
     .page()?
-    .evaluate(
+    .evaluate_serialized(
       "sessionStorage.clear()",
       ferridriver::protocol::SerializedArgument::default(),
       None,

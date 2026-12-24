@@ -811,7 +811,7 @@ impl Locator {
 
   async fn all_strings(&self, fn_source: &str) -> Result<Vec<String>> {
     let value = self
-      .evaluate_all(fn_source, crate::protocol::SerializedArgument::default(), Some(true))
+      .evaluate_all_serialized(fn_source, crate::protocol::SerializedArgument::default(), Some(true))
       .await?;
     Ok(match value.to_json_like() {
       Some(serde_json::Value::Array(items)) => items

@@ -58,7 +58,7 @@ impl ElementHandle {
     let result = self
       .inner
       .as_js_handle()
-      .evaluate(&page_function.source, serialized, page_function.is_function)
+      .evaluate_serialized(&page_function.source, serialized, page_function.is_function)
       .await
       .into_napi()?;
     Ok(crate::serialize_out::Evaluated(result))
@@ -77,7 +77,7 @@ impl ElementHandle {
     let handle = self
       .inner
       .as_js_handle()
-      .evaluate_handle(&page_function.source, serialized, page_function.is_function)
+      .evaluate_handle_serialized(&page_function.source, serialized, page_function.is_function)
       .await
       .into_napi()?;
     Ok(crate::js_handle::JSHandle::wrap(handle))
@@ -165,7 +165,7 @@ impl ElementHandle {
     let serialized = crate::page::build_serialized_argument(arg)?;
     let result = self
       .inner
-      .eval_on_selector(&selector, &page_function.source, serialized)
+      .eval_on_selector_serialized(&selector, &page_function.source, serialized)
       .await
       .into_napi()?;
     Ok(crate::serialize_out::Evaluated(result))
@@ -185,7 +185,7 @@ impl ElementHandle {
     let serialized = crate::page::build_serialized_argument(arg)?;
     let result = self
       .inner
-      .eval_on_selector_all(&selector, &page_function.source, serialized)
+      .eval_on_selector_all_serialized(&selector, &page_function.source, serialized)
       .await
       .into_napi()?;
     Ok(crate::serialize_out::Evaluated(result))

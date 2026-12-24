@@ -102,7 +102,7 @@ async fn evaluate_in_frame(world: &mut BrowserWorld, expression: String) {
     .ok_or_else(|| StepError::from("no active frame -- use 'I switch to frame' first"))?;
   frame
     .0
-    .evaluate(&expression, ferridriver::protocol::SerializedArgument::default(), None)
+    .evaluate_serialized(&expression, ferridriver::protocol::SerializedArgument::default(), None)
     .await
     .map_err(|e| StepError::wrap("evaluate in frame", &e))?;
 }
@@ -114,7 +114,7 @@ async fn evaluate_in_frame_expect(world: &mut BrowserWorld, expression: String, 
     .ok_or_else(|| StepError::from("no active frame -- use 'I switch to frame' first"))?;
   let result = frame
     .0
-    .evaluate(&expression, ferridriver::protocol::SerializedArgument::default(), None)
+    .evaluate_serialized(&expression, ferridriver::protocol::SerializedArgument::default(), None)
     .await
     .map_err(|e| StepError::wrap("evaluate in frame", &e))?;
 

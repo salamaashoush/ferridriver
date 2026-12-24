@@ -26,8 +26,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::action::Action;
 use crate::element_handle::ElementHandle;
 use crate::error::{FerriError, Result};
+use crate::evaluate::PageCall;
 use crate::page::Page;
 use crate::protocol::HandleId;
 
@@ -358,6 +360,28 @@ impl JSHandle {
   }
 
   /// Playwright: `jsHandle.evaluate(pageFunction, arg?): Promise<R>`.
+  /// The function is called with the object, then with the argument:
+  ///
+  /// ```ignore
+  /// let nth: String = list.evaluate("(list, n) => list[n]").arg(&2).await?;
+  /// ```
+  ///
+  /// # Errors
+  ///
+  /// Forwards backend error on protocol failure / page-side exception,
+  /// [`crate::error::FerriError::TargetClosed`] when this handle is
+  /// already disposed, and
+  /// [`crate::error::FerriError::UnexpectedResult`] when the result does
+  /// not fit `T`.
+  #[track_caller]
+  pub fn evaluate<'a, T: serde::de::DeserializeOwned + 'a>(&self, fn_source: &str) -> Action<'a, PageCall, T> {
+    let handle = self.clone();
+    let fn_source = fn_source.to_string();
+    crate::evaluate::call_for(move |arg, ()| async move { handle.evaluate_serialized(&fn_source, arg, None).await })
+  }
+
+  /// [`Self::evaluate`] for callers holding an already serialized argument
+  /// and an explicit function-or-expression flag (the bindings).
   /// Matches Playwright's call site
   /// (`/tmp/playwright/packages/playwright-core/src/server/javascript.ts:161`):
   /// `evaluate(ctx, true, pageFunction, this, arg)` — the handle and
@@ -369,7 +393,7 @@ impl JSHandle {
   /// Forwards backend error on protocol failure / page-side exception,
   /// and [`crate::error::FerriError::TargetClosed`] when this handle
   /// is already disposed.
-  pub async fn evaluate(
+  pub async fn evaluate_serialized(
     &self,
     fn_source: &str,
     user_arg: crate::protocol::SerializedArgument,
@@ -416,7 +440,20 @@ impl JSHandle {
   /// # Errors
   ///
   /// See [`Self::evaluate`].
-  pub async fn evaluate_handle(
+  #[track_caller]
+  pub fn evaluate_handle(&self, fn_source: &str) -> Action<'static, PageCall, JSHandle> {
+    let handle = self.clone();
+    let fn_source = fn_source.to_string();
+    crate::evaluate::call(move |arg, ()| async move { handle.evaluate_handle_serialized(&fn_source, arg, None).await })
+  }
+
+  /// [`Self::evaluate_handle`] for callers holding an already serialized
+  /// argument (the bindings).
+  ///
+  /// # Errors
+  ///
+  /// See [`Self::evaluate`].
+  pub async fn evaluate_handle_serialized(
     &self,
     fn_source: &str,
     user_arg: crate::protocol::SerializedArgument,
@@ -480,7 +517,7 @@ impl JSHandle {
       return Ok(v.clone());
     }
     self
-      .evaluate("h => h", crate::protocol::SerializedArgument::default(), Some(true))
+      .evaluate_serialized("h => h", crate::protocol::SerializedArgument::default(), Some(true))
       .await
   }
 
@@ -501,7 +538,7 @@ impl JSHandle {
       serde_json::to_string(name).map_err(|e| FerriError::Backend(format!("getProperty name escape: {e}")))?;
     let expr = format!("h => h[{escaped}]");
     self
-      .evaluate_handle(&expr, crate::protocol::SerializedArgument::default(), Some(true))
+      .evaluate_handle_serialized(&expr, crate::protocol::SerializedArgument::default(), Some(true))
       .await
   }
 
@@ -521,7 +558,7 @@ impl JSHandle {
   pub async fn get_properties(&self) -> Result<Vec<(String, JSHandle)>> {
     use crate::protocol::SerializedValue;
     let keys_value = self
-      .evaluate(
+      .evaluate_serialized(
         "h => (h && typeof h === 'object') ? Object.keys(h) : []",
         crate::protocol::SerializedArgument::default(),
         Some(true),

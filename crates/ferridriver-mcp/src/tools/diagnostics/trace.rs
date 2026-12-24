@@ -212,7 +212,7 @@ impl McpServer {
         // Two animation frames so Chrome commits pending FCP/LCP paint markers
         // before Tracing.end.
         let _ = page
-          .evaluate(
+          .evaluate_serialized(
             "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(1))))",
             ferridriver::protocol::serializers::SerializedArgument::default(),
             None,

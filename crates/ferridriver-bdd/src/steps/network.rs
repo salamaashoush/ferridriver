@@ -262,7 +262,7 @@ async fn fetch_url(world: &mut BrowserWorld, url: String) {
   );
   let result = world
     .page()?
-    .evaluate(&js, ferridriver::protocol::SerializedArgument::default(), None)
+    .evaluate_serialized(&js, ferridriver::protocol::SerializedArgument::default(), None)
     .await
     .map_err(|e| StepError::wrap(format!("fetch \"{url}\""), &e))?;
   let result = result.as_string_lossy();

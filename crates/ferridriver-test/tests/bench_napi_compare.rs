@@ -154,7 +154,7 @@ fn make_eval_test(i: usize) -> TestCase {
         let url = data_url(&format!("<title>Eval {i}</title><div id='out'>{i}</div>"));
         page.goto(&url).await.map_err(|e| fail(e.to_string()))?;
         let v = page
-          .evaluate(
+          .evaluate_serialized(
             "document.getElementById('out')?.textContent",
             ferridriver::protocol::SerializedArgument::default(),
             None,

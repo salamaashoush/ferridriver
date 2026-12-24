@@ -503,7 +503,7 @@ impl Locator {
     let serialized = crate::page::build_evaluate_argument(arg, expose_functions)?;
     let result = self
       .inner
-      .evaluate(&page_function.source, serialized, page_function.is_function)
+      .evaluate_serialized(&page_function.source, serialized, page_function.is_function)
       .bag(options)?
       .await
       .into_napi()?;
@@ -525,7 +525,7 @@ impl Locator {
     let serialized = crate::page::build_evaluate_argument(arg, expose_functions)?;
     let handle = self
       .inner
-      .evaluate_handle(&page_function.source, serialized, page_function.is_function)
+      .evaluate_handle_serialized(&page_function.source, serialized, page_function.is_function)
       .bag(options)?
       .await
       .into_napi()?;
@@ -546,7 +546,7 @@ impl Locator {
     let serialized = crate::page::build_serialized_argument(arg)?;
     let result = self
       .inner
-      .evaluate_all(&page_function.source, serialized, page_function.is_function)
+      .evaluate_all_serialized(&page_function.source, serialized, page_function.is_function)
       .await
       .into_napi()?;
     Ok(crate::serialize_out::Evaluated(result))
@@ -571,7 +571,7 @@ impl Locator {
       signal,
       self
         .inner
-        .wait_for_function(&page_function.source, serialized, page_function.is_function, timeout),
+        .wait_for_function_serialized(&page_function.source, serialized, page_function.is_function, timeout),
     )
     .await
   }

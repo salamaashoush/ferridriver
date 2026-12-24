@@ -213,7 +213,7 @@ impl Page {
       "(() => {{ const result = []; for (let i = 0; i < {storage}.length; i++) {{ const name = {storage}.key(i); if (name !== null) result.push({{ name, value: {storage}.getItem(name) ?? '' }}); }} return result; }})()"
     );
     let value = self
-      .evaluate(&expr, crate::protocol::SerializedArgument::default(), Some(false))
+      .evaluate_serialized(&expr, crate::protocol::SerializedArgument::default(), Some(false))
       .await?;
     let json = value.to_json_like().unwrap_or(serde_json::Value::Array(Vec::new()));
     Ok(serde_json::from_value(json).unwrap_or_default())
@@ -229,7 +229,7 @@ impl Page {
     let storage = web_storage_global(kind);
     let expr = format!("{storage}.getItem({})", web_storage_js_string(name));
     let value = self
-      .evaluate(&expr, crate::protocol::SerializedArgument::default(), Some(false))
+      .evaluate_serialized(&expr, crate::protocol::SerializedArgument::default(), Some(false))
       .await?;
     Ok(match value.to_json_like() {
       Some(serde_json::Value::String(s)) => Some(s),
@@ -255,7 +255,7 @@ impl Page {
       web_storage_js_string(value)
     );
     self
-      .evaluate(&expr, crate::protocol::SerializedArgument::default(), Some(false))
+      .evaluate_serialized(&expr, crate::protocol::SerializedArgument::default(), Some(false))
       .await?;
     Ok(())
   }
@@ -269,7 +269,7 @@ impl Page {
     let storage = web_storage_global(kind);
     let expr = format!("{storage}.removeItem({})", web_storage_js_string(name));
     self
-      .evaluate(&expr, crate::protocol::SerializedArgument::default(), Some(false))
+      .evaluate_serialized(&expr, crate::protocol::SerializedArgument::default(), Some(false))
       .await?;
     Ok(())
   }
@@ -284,7 +284,7 @@ impl Page {
     let storage = web_storage_global(kind);
     let expr = format!("{storage}.clear()");
     self
-      .evaluate(&expr, crate::protocol::SerializedArgument::default(), Some(false))
+      .evaluate_serialized(&expr, crate::protocol::SerializedArgument::default(), Some(false))
       .await?;
     Ok(())
   }

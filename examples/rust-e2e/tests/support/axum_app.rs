@@ -296,7 +296,7 @@ async fn seeds_via_api_navigates_and_intercepts_json_route(
     .await?;
 
   let mocked_title: String = page
-    .eval("async () => { const r = await fetch('/api/todos'); const d = await r.json(); return d[0].title; }")
+    .evaluate("async () => { const r = await fetch('/api/todos'); const d = await r.json(); return d[0].title; }")
     .await?;
   assert_eq!(mocked_title, "Mocked from Rust");
   Ok(())

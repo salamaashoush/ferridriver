@@ -575,7 +575,7 @@ macro_rules! napi_selector_surface {
         let result = $crate::error::IntoNapi::into_napi(
           self
             .inner
-            .evaluate(&page_function.source, serialized, page_function.is_function)
+            .evaluate_serialized(&page_function.source, serialized, page_function.is_function)
             .await,
         )?;
         Ok($crate::serialize_out::Evaluated(result))
@@ -593,7 +593,7 @@ macro_rules! napi_selector_surface {
         let handle = $crate::error::IntoNapi::into_napi(
           self
             .inner
-            .evaluate_handle(&page_function.source, serialized, page_function.is_function)
+            .evaluate_handle_serialized(&page_function.source, serialized, page_function.is_function)
             .await,
         )?;
         Ok($crate::js_handle::JSHandle::wrap(handle))
@@ -614,7 +614,7 @@ macro_rules! napi_selector_surface {
         let result = $crate::error::IntoNapi::into_napi(
           self
             .inner
-            .eval_on_selector(&selector, &page_function.source, serialized, page_function.is_function)
+            .eval_on_selector_serialized(&selector, &page_function.source, serialized, page_function.is_function)
             .await,
         )?;
         Ok($crate::serialize_out::Evaluated(result))
@@ -635,7 +635,7 @@ macro_rules! napi_selector_surface {
         let result = $crate::error::IntoNapi::into_napi(
           self
             .inner
-            .eval_on_selector_all(&selector, &page_function.source, serialized, page_function.is_function)
+            .eval_on_selector_all_serialized(&selector, &page_function.source, serialized, page_function.is_function)
             .await,
         )?;
         Ok($crate::serialize_out::Evaluated(result))

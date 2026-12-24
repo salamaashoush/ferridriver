@@ -668,16 +668,17 @@ impl Page {
     );
     let include_markdown = options.include_markdown.unwrap_or(true);
     let include_aria = options.include_aria.unwrap_or(true);
-    let dom_fut = handle
-      .as_js_handle()
-      .evaluate(&dom_fn, crate::protocol::SerializedArgument::default(), Some(true));
+    let dom_fut =
+      handle
+        .as_js_handle()
+        .evaluate_serialized(&dom_fn, crate::protocol::SerializedArgument::default(), Some(true));
     let md_fut = async {
       if !include_markdown {
         return None;
       }
       handle
         .as_js_handle()
-        .evaluate(
+        .evaluate_serialized(
           SCOPED_MARKDOWN_JS,
           crate::protocol::SerializedArgument::default(),
           Some(true),

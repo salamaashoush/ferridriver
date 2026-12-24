@@ -108,7 +108,7 @@ impl JSHandle {
       crate::page::build_evaluate_argument(arg, options.and_then(|o| o.expose_functions).unwrap_or(false))?;
     let result = self
       .inner
-      .evaluate(&page_function.source, serialized, page_function.is_function)
+      .evaluate_serialized(&page_function.source, serialized, page_function.is_function)
       .await
       .into_napi()?;
     Ok(crate::serialize_out::Evaluated(result))
@@ -126,7 +126,7 @@ impl JSHandle {
       crate::page::build_evaluate_argument(arg, options.and_then(|o| o.expose_functions).unwrap_or(false))?;
     let handle = self
       .inner
-      .evaluate_handle(&page_function.source, serialized, page_function.is_function)
+      .evaluate_handle_serialized(&page_function.source, serialized, page_function.is_function)
       .await
       .into_napi()?;
     Ok(JSHandle::wrap(handle))

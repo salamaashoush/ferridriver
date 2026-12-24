@@ -39,7 +39,7 @@ pub(crate) async fn check_page_quality_impl(
 
   // Run `/robots.txt` fetch concurrently with DOM gathering when needed so
   // the extra origin request does not add a serial round-trip.
-  let gather_fut = page.evaluate(
+  let gather_fut = page.evaluate_serialized(
     crate::gather_source(),
     ferridriver::protocol::SerializedArgument::default(),
     Some(true),
@@ -155,7 +155,7 @@ return JSON.stringify(await Promise.race([fetched, deadline]) ?? {{ status: null
     url = serde_json::to_string(&robots_url).ok()?
   );
   let value = page
-    .evaluate(
+    .evaluate_serialized(
       &source,
       ferridriver::protocol::SerializedArgument::default(),
       Some(true),

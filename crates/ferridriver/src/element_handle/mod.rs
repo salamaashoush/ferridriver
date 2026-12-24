@@ -14,8 +14,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::action::Action;
 use crate::backend::AnyElement;
 use crate::error::{FerriError, Result};
+use crate::evaluate::PageCall;
 use crate::js_handle::{HandleRemote, JSHandle, disposed_error};
 use crate::page::Page;
 use crate::protocol::{SerializedArgument, SerializedValue, SpecialValue};
@@ -243,7 +245,7 @@ impl ElementHandle {
     self.ensure_live()?;
     let result = self
       .js_handle
-      .evaluate("el => el.innerHTML", empty_arg(), Some(true))
+      .evaluate_serialized("el => el.innerHTML", empty_arg(), Some(true))
       .await?;
     expect_string(&result, "innerHTML")
   }
@@ -257,7 +259,7 @@ impl ElementHandle {
     self.ensure_live()?;
     let result = self
       .js_handle
-      .evaluate("el => el.innerText", empty_arg(), Some(true))
+      .evaluate_serialized("el => el.innerText", empty_arg(), Some(true))
       .await?;
     expect_string(&result, "innerText")
   }
@@ -271,7 +273,7 @@ impl ElementHandle {
     self.ensure_live()?;
     let result = self
       .js_handle
-      .evaluate("el => el.textContent", empty_arg(), Some(true))
+      .evaluate_serialized("el => el.textContent", empty_arg(), Some(true))
       .await?;
     Ok(expect_optional_string(&result))
   }
@@ -290,7 +292,10 @@ impl ElementHandle {
     // we inline.
     let escaped = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".into());
     let expr = format!("el => el.getAttribute({escaped})");
-    let result = self.js_handle.evaluate(&expr, empty_arg(), Some(true)).await?;
+    let result = self
+      .js_handle
+      .evaluate_serialized(&expr, empty_arg(), Some(true))
+      .await?;
     Ok(expect_optional_string(&result))
   }
 
@@ -306,7 +311,7 @@ impl ElementHandle {
     self.ensure_live()?;
     let result = self
       .js_handle
-      .evaluate(
+      .evaluate_serialized(
         "el => {\
           if (el.nodeName === 'INPUT' || el.nodeName === 'TEXTAREA' || el.nodeName === 'SELECT') return el.value || '';\
           throw new Error('Node is not an HTMLInputElement or HTMLTextAreaElement or HTMLSelectElement');\
@@ -322,7 +327,10 @@ impl ElementHandle {
 
   async fn eval_bool(&self, expr: &str, what: &str) -> Result<bool> {
     self.ensure_live()?;
-    let result = self.js_handle.evaluate(expr, empty_arg(), Some(true)).await?;
+    let result = self
+      .js_handle
+      .evaluate_serialized(expr, empty_arg(), Some(true))
+      .await?;
     expect_bool(&result, what)
   }
 
@@ -420,7 +428,7 @@ impl ElementHandle {
     self.ensure_live()?;
     let result = self
       .js_handle
-      .evaluate(
+      .evaluate_serialized(
         &format!("el => ({}).call(el)", crate::screenshotter::MAIN_FRAME_BOX_FN),
         empty_arg(),
         Some(true),
@@ -457,6 +465,29 @@ impl ElementHandle {
     }
   }
 
+  /// Playwright: `elementHandle.evaluate(pageFunction, arg?): Promise<R>`.
+  /// The function is called with the element, then with the argument.
+  ///
+  /// # Errors
+  ///
+  /// See [`JSHandle::evaluate`].
+  #[track_caller]
+  pub fn evaluate<'a, T: serde::de::DeserializeOwned + 'a>(&self, fn_source: &str) -> Action<'a, PageCall, T> {
+    self.js_handle.evaluate(fn_source)
+  }
+
+  /// Playwright: `elementHandle.evaluateHandle(pageFunction, arg?):
+  /// Promise<JSHandle>`: [`Self::evaluate`] with the result kept in the
+  /// page.
+  ///
+  /// # Errors
+  ///
+  /// See [`JSHandle::evaluate`].
+  #[track_caller]
+  pub fn evaluate_handle(&self, fn_source: &str) -> Action<'static, PageCall, JSHandle> {
+    self.js_handle.evaluate_handle(fn_source)
+  }
+
   // ── $eval / $$eval (Playwright: elementHandle.$eval / $$eval) ──────────
 
   /// Playwright: `elementHandle.$eval(selector, pageFunction, arg?): Promise<R>`
@@ -469,7 +500,26 @@ impl ElementHandle {
   ///
   /// Returns [`FerriError::Evaluation`] when the selector matches
   /// nothing or the user function throws.
-  pub async fn eval_on_selector(
+  #[track_caller]
+  pub fn eval_on_selector<'a, T: serde::de::DeserializeOwned + 'a>(
+    &self,
+    selector: &str,
+    fn_source: &str,
+  ) -> Action<'a, PageCall, T> {
+    let element = self.clone();
+    let (selector, fn_source) = (selector.to_string(), fn_source.to_string());
+    crate::evaluate::call_for(move |arg, ()| async move {
+      element.eval_on_selector_serialized(&selector, &fn_source, arg).await
+    })
+  }
+
+  /// [`Self::eval_on_selector`] for callers holding an already
+  /// serialized argument (the bindings).
+  ///
+  /// # Errors
+  ///
+  /// See [`Self::eval_on_selector`].
+  pub async fn eval_on_selector_serialized(
     &self,
     selector: &str,
     fn_source: &str,
@@ -488,9 +538,9 @@ impl ElementHandle {
     );
     let match_handle = self
       .js_handle
-      .evaluate_handle(&probe, SerializedArgument::default(), Some(true))
+      .evaluate_handle_serialized(&probe, SerializedArgument::default(), Some(true))
       .await?;
-    let result = match_handle.evaluate(fn_source, arg, None).await;
+    let result = match_handle.evaluate_serialized(fn_source, arg, None).await;
     // Best-effort intermediate cleanup — do not let a dispose error
     // mask the primary outcome.
     let _ = match_handle.dispose().await;
@@ -508,7 +558,28 @@ impl ElementHandle {
   ///
   /// Returns an error only when the user function throws or the
   /// protocol call fails.
-  pub async fn eval_on_selector_all(
+  #[track_caller]
+  pub fn eval_on_selector_all<'a, T: serde::de::DeserializeOwned + 'a>(
+    &self,
+    selector: &str,
+    fn_source: &str,
+  ) -> Action<'a, PageCall, T> {
+    let element = self.clone();
+    let (selector, fn_source) = (selector.to_string(), fn_source.to_string());
+    crate::evaluate::call_for(move |arg, ()| async move {
+      element
+        .eval_on_selector_all_serialized(&selector, &fn_source, arg)
+        .await
+    })
+  }
+
+  /// [`Self::eval_on_selector_all`] for callers holding an already
+  /// serialized argument (the bindings).
+  ///
+  /// # Errors
+  ///
+  /// See [`Self::eval_on_selector_all`].
+  pub async fn eval_on_selector_all_serialized(
     &self,
     selector: &str,
     fn_source: &str,
@@ -520,9 +591,9 @@ impl ElementHandle {
     let probe = format!("el => Array.from(el.querySelectorAll({sel_escaped}))");
     let array_handle = self
       .js_handle
-      .evaluate_handle(&probe, SerializedArgument::default(), Some(true))
+      .evaluate_handle_serialized(&probe, SerializedArgument::default(), Some(true))
       .await?;
-    let result = array_handle.evaluate(fn_source, arg, None).await;
+    let result = array_handle.evaluate_serialized(fn_source, arg, None).await;
     let _ = array_handle.dispose().await;
     result
   }
@@ -546,7 +617,7 @@ impl ElementHandle {
     let expr = format!("el => el.querySelector({sel_escaped})");
     let handle = self
       .js_handle
-      .evaluate_handle(&expr, SerializedArgument::default(), Some(true))
+      .evaluate_handle_serialized(&expr, SerializedArgument::default(), Some(true))
       .await?;
     if let Some(eh) = handle.as_element() {
       return Ok(Some(eh));
@@ -574,7 +645,7 @@ impl ElementHandle {
     let expr = format!("el => Array.from(el.querySelectorAll({sel_escaped}))");
     let array_handle = self
       .js_handle
-      .evaluate_handle(&expr, SerializedArgument::default(), Some(true))
+      .evaluate_handle_serialized(&expr, SerializedArgument::default(), Some(true))
       .await?;
     // The array's own enumerable properties are its numeric indices;
     // each indexed property handle is a DOM element. Non-element
@@ -624,7 +695,7 @@ impl ElementHandle {
     // and matches Playwright's output for the top document.
     let owner_ok = self
       .js_handle
-      .evaluate(
+      .evaluate_serialized(
         "el => !!(el && el.isConnected && el.ownerDocument)",
         SerializedArgument::default(),
         Some(true),
@@ -689,7 +760,7 @@ impl ElementHandle {
     }
     let probe = self
       .js_handle
-      .evaluate(
+      .evaluate_serialized(
         "el => { \
           if (!el) return null; \
           const tag = el.tagName; \
@@ -802,7 +873,7 @@ impl ElementHandle {
 
           let outcome = self
             .js_handle
-            .evaluate(&probe_expr, SerializedArgument::default(), Some(true))
+            .evaluate_serialized(&probe_expr, SerializedArgument::default(), Some(true))
             .await?;
           if let SerializedValue::Str(s) = &outcome {
             if s == "done" {
@@ -882,7 +953,7 @@ impl ElementHandle {
           // trip. Dispose intermediates eagerly on null.
           let result = self
             .js_handle
-            .evaluate_handle(&probe_expr, SerializedArgument::default(), Some(true))
+            .evaluate_handle_serialized(&probe_expr, SerializedArgument::default(), Some(true))
             .await?;
           if let Some(eh) = result.as_element() {
             return Ok(Some(eh));
@@ -908,7 +979,7 @@ impl ElementHandle {
     let expr = format!("el => {{ el.setAttribute('data-fd-eh', '{nonce}'); return '{nonce}'; }}");
     let _ = self
       .js_handle
-      .evaluate(&expr, SerializedArgument::default(), Some(true))
+      .evaluate_serialized(&expr, SerializedArgument::default(), Some(true))
       .await?;
     Ok(nonce)
   }
@@ -919,7 +990,7 @@ impl ElementHandle {
   pub(super) async fn temp_untag(&self) {
     let _ = self
       .js_handle
-      .evaluate(
+      .evaluate_serialized(
         "el => { if (el && el.removeAttribute) el.removeAttribute('data-fd-eh'); }",
         SerializedArgument::default(),
         Some(true),

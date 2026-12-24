@@ -299,7 +299,7 @@ async fn e2e_console_storm(n: u64, chunk: u64) -> std::io::Result<()> {
     while issued < n {
       let batch = chunk.min(n - issued);
       page
-        .evaluate(
+        .evaluate_serialized(
           &format!(
             "for (let i = {issued}; i < {}; i++) console.log('storm-' + i);",
             issued + batch

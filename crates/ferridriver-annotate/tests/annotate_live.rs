@@ -109,7 +109,7 @@ impl Fixture {
   async fn js(&self, body: &str) -> TestResult {
     self
       .page
-      .eval::<bool>(&format!("async () => {{ {body}; return true; }}"))
+      .evaluate::<bool>(&format!("async () => {{ {body}; return true; }}"))
       .await?;
     Ok(())
   }
@@ -119,10 +119,7 @@ impl Fixture {
     let (x, y): (f64, f64) = self
       .page
       .locator(selector)
-      .eval_with(
-        "(el) => { const r = el.getBoundingClientRect(); return [r.x + 3, r.y + 3]; }",
-        &(),
-      )
+      .evaluate("(el) => { const r = el.getBoundingClientRect(); return [r.x + 3, r.y + 3]; }")
       .await?;
     Ok((x, y))
   }
@@ -595,7 +592,7 @@ async fn css_provenance_survives_navigation_and_reports_effective_values() -> Te
   let computed: FxHashMap<_, _> = css.computed.iter().cloned().collect();
   let shorthands: Vec<String> = fx
     .page
-    .eval("() => ['padding', 'margin', 'gap', 'border-radius'].map((p) => getComputedStyle(document.querySelector('button')).getPropertyValue(p))")
+    .evaluate("() => ['padding', 'margin', 'gap', 'border-radius'].map((p) => getComputedStyle(document.querySelector('button')).getPropertyValue(p))")
     .await?;
   let reported: Vec<String> = ["padding", "margin", "gap", "borderRadius"]
     .map(|p| computed[p].clone())
@@ -660,7 +657,7 @@ async fn synthesized_locators_match_the_pinned_element() -> TestResult {
     let matched: String = fx
       .page
       .locator(&locator)
-      .eval_with("(el) => el.tagName.toLowerCase()", &())
+      .evaluate("(el) => el.tagName.toLowerCase()")
       .await?;
     assert_eq!(matched, selector, "{locator}");
   }
@@ -756,7 +753,7 @@ async fn verify_tells_an_edit_from_no_edit() -> TestResult {
   assert_eq!(status(&report), PinVerifyStatus::Verified, "{report:?}");
   assert!(report.passed);
   assert!(report.pins[0].pixel_diff_percent.is_some_and(|pct| pct > 0.0));
-  assert_eq!(fx.page.eval::<f64>("() => scrollY").await?, 0.0);
+  assert_eq!(fx.page.evaluate::<f64>("() => scrollY").await?, 0.0);
 
   // Invisible, but what the note asked for.
   let link = {
@@ -1008,7 +1005,9 @@ async fn verify_compares_pixels_at_double_density() -> TestResult {
      <i style='display:block;width:20px;height:20px;background:#eee'></i></div><div style='height:2000px'></div>",
   );
   page.goto(&fx.url("/")).await?;
-  page.eval::<bool>("() => { scrollTo(0, 600); return true; }").await?;
+  page
+    .evaluate::<bool>("() => { scrollTo(0, 600); return true; }")
+    .await?;
   let options = AnnotateOptions {
     artifact_dir: Some(fx.artifacts.path().to_owned()),
     ..AnnotateOptions::default()
@@ -1027,7 +1026,7 @@ async fn verify_compares_pixels_at_double_density() -> TestResult {
   assert_eq!(status(&report), PinVerifyStatus::Unchanged);
 
   page
-    .eval::<bool>("() => { document.querySelector('i').style.background = '#333'; return true; }")
+    .evaluate::<bool>("() => { document.querySelector('i').style.background = '#333'; return true; }")
     .await?;
   let report = page.verify_annotations(&batch, &verify).await?;
   // 20x20 of the 200x80 card with its 24px margin, cut off by the viewport on the left.
@@ -1224,7 +1223,7 @@ async fn mobile_check_leaves_viewport_and_scale_factor_alone() -> TestResult {
   );
   page.goto(&fx.url("/wide")).await?;
   let read = "() => [innerWidth, innerHeight, devicePixelRatio]";
-  let before: Vec<f64> = page.eval(read).await?;
+  let before: Vec<f64> = page.evaluate(read).await?;
   let batch = page
     .submit_annotations(
       vec![pin_at((12.0, 12.0), "tweak", AnnotationIntent::Question)],
@@ -1243,6 +1242,6 @@ async fn mobile_check_leaves_viewport_and_scale_factor_alone() -> TestResult {
     .await?;
   assert_eq!(report.guardrails.mobile_horizontal_overflow, Some(true));
   assert!((before[2] - 2.0).abs() < f64::EPSILON, "{before:?}");
-  assert_eq!(page.eval::<Vec<f64>>(read).await?, before);
+  assert_eq!(page.evaluate::<Vec<f64>>(read).await?, before);
   fx.close().await
 }

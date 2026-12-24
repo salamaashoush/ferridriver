@@ -215,7 +215,7 @@ async fn probe_frames(page: &Page, x: f64, y: f64, choice: Option<usize>) -> Res
       y: point.1,
       choice,
     };
-    let result: ProbeResult = frame.eval_with(PICKER_PROBE_FN, &arg).await?;
+    let result: ProbeResult = frame.evaluate(PICKER_PROBE_FN).arg(&arg).await?;
     match result {
       ProbeResult::None => {
         return Ok(if choice.is_some() {

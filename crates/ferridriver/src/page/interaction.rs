@@ -553,22 +553,12 @@ impl Page {
   pub fn wait_for_function(
     &self,
     fn_source: &str,
-  ) -> crate::action::Action<'static, crate::options::WaitForFunctionOptions, crate::js_handle::JSHandle> {
+  ) -> crate::action::Action<
+    'static,
+    crate::evaluate::PageCall<crate::options::WaitForFunctionOptions>,
+    crate::js_handle::JSHandle,
+  > {
     self.main_frame().wait_for_function(fn_source)
-  }
-
-  /// [`Self::wait_for_function`] with a serde-serialized argument.
-  ///
-  /// # Errors
-  ///
-  /// See [`crate::frame::Frame::wait_for_function_with`].
-  #[track_caller]
-  pub fn wait_for_function_with(
-    &self,
-    fn_source: &str,
-    arg: &(impl serde::Serialize + ?Sized),
-  ) -> crate::action::Action<'static, crate::options::WaitForFunctionOptions, crate::js_handle::JSHandle> {
-    self.main_frame().wait_for_function_with(fn_source, arg)
   }
 
   /// [`Self::wait_for_function`] for callers holding an already

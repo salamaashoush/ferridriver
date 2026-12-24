@@ -417,7 +417,7 @@ impl MountedStory {
     let js = build_story_update_script(&request)?;
     self
       .page
-      .evaluate(&js, ferridriver::protocol::SerializedArgument::default(), None)
+      .evaluate_serialized(&js, ferridriver::protocol::SerializedArgument::default(), None)
       .await
       .map_err(|e| TestFailure::msg(format!("story `{}` update failed: {e}", self.story_id)))?;
     Ok(())
@@ -437,7 +437,7 @@ impl MountedStory {
     let js = build_story_unmount_script(&request)?;
     self
       .page
-      .evaluate(&js, ferridriver::protocol::SerializedArgument::default(), None)
+      .evaluate_serialized(&js, ferridriver::protocol::SerializedArgument::default(), None)
       .await
       .map_err(|e| TestFailure::msg(format!("story `{}` unmount failed: {e}", self.story_id)))?;
     Ok(())
@@ -498,7 +498,7 @@ pub async fn mount_story_with_options(
 
   let js = build_story_mount_script(&request)?;
   page
-    .evaluate(&js, ferridriver::protocol::SerializedArgument::default(), None)
+    .evaluate_serialized(&js, ferridriver::protocol::SerializedArgument::default(), None)
     .await
     .map_err(|e| TestFailure::msg(format!("mount_story `{story_id}` failed: {e}")))?;
 

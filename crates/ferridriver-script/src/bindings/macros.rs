@@ -430,7 +430,7 @@ macro_rules! qjs_impl {
               )?,
             )?;
             let result = $crate::bindings::convert::FerriResultCtxExt::into_js_with(
-              self.inner.evaluate(&source, serialized, is_fn).await,
+              self.inner.evaluate_serialized(&source, serialized, is_fn).await,
               &ctx,
             )?;
             $crate::bindings::convert::serialized_value_to_quickjs(&ctx, &result)
@@ -464,7 +464,7 @@ macro_rules! qjs_impl {
               )?,
             )?;
             let handle = $crate::bindings::convert::FerriResultCtxExt::into_js_with(
-              self.inner.evaluate_handle(&source, serialized, is_fn).await,
+              self.inner.evaluate_handle_serialized(&source, serialized, is_fn).await,
               &ctx,
             )?;
             Ok($crate::bindings::js_handle::JSHandleJs::new(handle))
@@ -491,7 +491,7 @@ macro_rules! qjs_impl {
             let (source, is_fn) = $crate::bindings::convert::extract_page_function(&ctx, page_function)?;
             let serialized = $crate::bindings::convert::quickjs_arg_to_serialized(&ctx, arg.0)?;
             let result = $crate::bindings::convert::FerriResultCtxExt::into_js_with(
-              self.inner.eval_on_selector(&selector, &source, serialized, is_fn).await,
+              self.inner.eval_on_selector_serialized(&selector, &source, serialized, is_fn).await,
               &ctx,
             )?;
             $crate::bindings::convert::serialized_value_to_quickjs(&ctx, &result)
@@ -518,7 +518,7 @@ macro_rules! qjs_impl {
             let (source, is_fn) = $crate::bindings::convert::extract_page_function(&ctx, page_function)?;
             let serialized = $crate::bindings::convert::quickjs_arg_to_serialized(&ctx, arg.0)?;
             let result = $crate::bindings::convert::FerriResultCtxExt::into_js_with(
-              self.inner.eval_on_selector_all(&selector, &source, serialized, is_fn).await,
+              self.inner.eval_on_selector_all_serialized(&selector, &source, serialized, is_fn).await,
               &ctx,
             )?;
             $crate::bindings::convert::serialized_value_to_quickjs(&ctx, &result)

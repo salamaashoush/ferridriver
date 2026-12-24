@@ -477,7 +477,7 @@ impl<'a> Subject<'a> {
 async fn read_page_state(page: &Page) -> Result<PageState> {
   let mut attempts = 0;
   loop {
-    match page.eval(READ_PAGE_STATE_JS).await {
+    match page.evaluate(READ_PAGE_STATE_JS).await {
       Err(_) if attempts < 20 && !page.is_closed() => {
         attempts += 1;
         tokio::time::sleep(CHANGE_POLL_INTERVAL).await;
@@ -882,7 +882,7 @@ async fn prepare_view(page: &Page, pin: &Annotation, document: &mut f64, anywher
     && ((baseline.scroll_x - state.scroll_x).abs() > 1.0 || (baseline.scroll_y - state.scroll_y).abs() > 1.0)
   {
     scroll_to(page, (baseline.scroll_x, baseline.scroll_y)).await;
-    state = page.eval(READ_PAGE_STATE_JS).await.unwrap_or(state);
+    state = page.evaluate(READ_PAGE_STATE_JS).await.unwrap_or(state);
   }
   state
 }
@@ -1518,13 +1518,17 @@ async fn settle_page(page: &Page, settle_timeout_ms: u64) {
   let bounded_ms = settle_timeout_ms.max(100);
   if let Ok(arg) = ferridriver::protocol::serializers::argument_from_serde(&bounded_ms) {
     let wall_limit = Duration::from_millis(bounded_ms.saturating_add(500));
-    let _ = tokio::time::timeout(wall_limit, page.evaluate(SETTLE_FOR_VERIFY_JS, arg, Some(true))).await;
+    let _ = tokio::time::timeout(
+      wall_limit,
+      page.evaluate_serialized(SETTLE_FOR_VERIFY_JS, arg, Some(true)),
+    )
+    .await;
   }
 }
 
 async fn scroll_to(page: &Page, position: (f64, f64)) {
   if let Ok(arg) = ferridriver::protocol::serializers::argument_from_serde(&position)
-    && let Err(error) = page.evaluate(SCROLL_TO_JS, arg, Some(true)).await
+    && let Err(error) = page.evaluate_serialized(SCROLL_TO_JS, arg, Some(true)).await
   {
     tracing::debug!(target: "ferridriver::annotate::verify", %error, "could not restore the capture scroll position");
   }
@@ -1611,7 +1615,7 @@ async fn relocate(page: &Page, subject: &Subject<'_>) -> RelocateOutcome {
         siblings: &before.siblings,
       }),
     };
-    let info: ElementInspection = match locator.eval_with(&inspect, &arg).await {
+    let info: ElementInspection = match locator.evaluate(&inspect).arg(&arg).await {
       Ok(info) => info,
       Err(error) => {
         failure = Some(error.to_string());
@@ -1723,7 +1727,7 @@ async fn frame_origin(page: &Page, frame_path: &[String]) -> (f64, f64) {
   for (depth, iframe) in frame_path.iter().enumerate() {
     let parents = frame_path.get(..depth).unwrap_or_default();
     let (x, y): (f64, f64) = scoped_locator(page, parents, iframe)
-      .eval_with(FRAME_ORIGIN_JS, &())
+      .evaluate(FRAME_ORIGIN_JS)
       .await
       .unwrap_or_default();
     origin.0 += x;
@@ -1887,7 +1891,7 @@ async fn check_mobile_overflow(page: &Page) -> Result<bool> {
   }
   let overflow = async {
     wait_one_frame(page).await?;
-    page.eval::<bool>(CHECK_DOC_OVERFLOW_JS).await
+    page.evaluate::<bool>(CHECK_DOC_OVERFLOW_JS).await
   }
   .await;
   if let Some(cdp) = page.inner().as_cdp() {
@@ -1901,7 +1905,7 @@ async fn check_mobile_overflow(page: &Page) -> Result<bool> {
 
 async fn wait_one_frame(page: &Page) -> Result<()> {
   page
-    .evaluate(
+    .evaluate_serialized(
       WAIT_ONE_FRAME_JS,
       ferridriver::protocol::SerializedArgument::default(),
       Some(true),

@@ -47,7 +47,7 @@ async fn lists_seeded_users(
     .goto("data:text/html,<ul><li>alice</li><li>bob</li></ul><h1>Users</h1>")
     .await?;
   expect(page.get_by_role("heading")).to_have_text("Users").await?;
-  let count: usize = page.eval("() => document.querySelectorAll('li').length").await?;
+  let count: usize = page.evaluate("() => document.querySelectorAll('li').length").await?;
   assert_eq!(count, seeded_users.len());
   assert_eq!(default_labels.len(), 2);
   Ok(())
@@ -62,7 +62,7 @@ async fn fills_a_form(page: &Page) -> ferridriver_test::Result<()> {
   step("fill name and submit", async {
     page.fill("#name", "ferris").timeout(2_000).await?;
     page
-      .eval::<()>(
+      .evaluate::<()>(
         "() => document.querySelector('#go').addEventListener('click', () => { \
            document.querySelector('#out').textContent = document.querySelector('#name').value; })",
       )
@@ -93,7 +93,7 @@ async fn captures_console_from_click(page: &Page) -> ferridriver_test::Result<()
 #[ferritest_each(data = ["alice length" => ("alice", 5), "bob length" => ("bob", 3)])]
 async fn name_lengths(page: &Page, name: &str, len: usize) -> ferridriver_test::Result<()> {
   page.goto(&format!("data:text/html,<p>{name}</p>")).await?;
-  let text: String = page.locator("p").eval("el => el.textContent").await?;
+  let text: String = page.locator("p").evaluate("el => el.textContent").await?;
   assert_eq!(text.len(), len);
   Ok(())
 }
@@ -232,10 +232,11 @@ async fn script_tags_function_waits_and_json_fulfill(page: &Page) -> ferridriver
     .wait_for_function("() => window.ready === 'yes'")
     .polling(50)
     .await?;
-  let flag: String = page.eval("() => window.ready").await?;
+  let flag: String = page.evaluate("() => window.ready").await?;
   assert_eq!(flag, "yes");
   page
-    .wait_for_function_with("n => document.querySelectorAll('p').length === n", &1)
+    .wait_for_function("n => document.querySelectorAll('p').length === n")
+    .arg(&1)
     .timeout(2_000)
     .await?;
   Ok(())
@@ -269,7 +270,7 @@ mod on_a_phone {
     page
       .goto("data:text/html,<meta name=viewport content=width=device-width>")
       .await?;
-    let width: u32 = page.eval("() => window.innerWidth").await?;
+    let width: u32 = page.evaluate("() => window.innerWidth").await?;
     assert_eq!(width, 390);
     Ok(())
   }

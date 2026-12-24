@@ -1025,7 +1025,7 @@ async fn verify_secret_element_handle(
 ) -> Result<(), SecretFillError> {
   let probe_val = element
     .as_js_handle()
-    .evaluate(
+    .evaluate_serialized(
       "el => { \
         const doc = el && el.ownerDocument; \
         const win = doc && doc.defaultView; \

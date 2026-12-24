@@ -330,7 +330,7 @@ page.route("**/api/health", |route| {
 .await?;
 
 page.wait_for_function("() => window.appReady").polling(100).await?;
-page.wait_for_function_with("n => document.querySelectorAll('li').length === n", &3).await?;
+page.wait_for_function("n => document.querySelectorAll('li').length === n").arg(&3).await?;
 page.add_script_tag().content("window.seed = 1").await?;
 context.clear_cookies().name("session").await?;
 ```
@@ -343,12 +343,27 @@ have; timeout/delay setters take untyped millisecond literals (`2_000`) or a
 parsed option struct pass it wholesale with `.options(bag)` or
 `.maybe_options(maybe_bag)`.
 
-Typed evaluate wraps the wire protocol with serde on both sides:
+`evaluate` takes any `Serialize` value as the argument and gives any
+`Deserialize` type back, on `Page`, `Frame`, `Locator`, `JSHandle`,
+`ElementHandle` and `Worker`:
 
 ```rust
-let count: u32 = page.eval("() => document.images.length").await?;
-let ok: bool = page.eval_with("sel => !!document.querySelector(sel)", &"#app").await?;
-let text: String = locator.eval("el => el.textContent").await?;
+let count: u32 = page.evaluate("() => document.images.length").await?;
+let ok: bool = page.evaluate("sel => !!document.querySelector(sel)").arg("#app").await?;
+let text: String = locator.evaluate("el => el.textContent").await?;
+let prices: Vec<f64> = rows.evaluate_all("(els, key) => els.map(el => +el.dataset[key])").arg("price").await?;
+page.evaluate::<()>("() => window.scrollTo(0, 0)").await?;
+```
+
+`()` is the type of a script that returns nothing. A result that does not fit
+the type is `FerriError::UnexpectedResult`, which shows both.
+
+What has no JSON form stays in the page behind a handle, which goes back in as
+an argument, alone or inside one:
+
+```rust
+let list = page.evaluate_handle("() => window.list").await?;
+let nth: Option<String> = page.evaluate("([list, n]) => list[n]").arg(&(&list, 2)).await?;
 ```
 
 Event waits arm before the triggering action runs, so nothing races:

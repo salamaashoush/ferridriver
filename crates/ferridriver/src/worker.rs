@@ -8,7 +8,9 @@
 
 use std::sync::Arc;
 
+use crate::action::Action;
 use crate::error::{FerriError, Result};
+use crate::evaluate::PageCall;
 use crate::js_handle::{EvaluateResult, HandleRemote, JSHandle};
 use crate::protocol::{HandleId, SerializedArgument, SerializedValue};
 
@@ -202,8 +204,22 @@ impl Worker {
   /// # Errors
   ///
   /// Returns an error if `arg` holds functions or foreign-realm handles, the
-  /// function throws, or the worker closes first.
-  pub async fn evaluate(
+  /// function throws, the worker closes first, or the result does not fit
+  /// `T`.
+  #[track_caller]
+  pub fn evaluate<'a, T: serde::de::DeserializeOwned + 'a>(&self, fn_source: &str) -> Action<'a, PageCall, T> {
+    let worker = self.clone();
+    let fn_source = fn_source.to_string();
+    crate::evaluate::call_for(move |arg, ()| async move { worker.evaluate_serialized(&fn_source, arg, None).await })
+  }
+
+  /// [`Self::evaluate`] for callers holding an already serialized argument
+  /// and an explicit function-or-expression flag (the bindings).
+  ///
+  /// # Errors
+  ///
+  /// See [`Self::evaluate`].
+  pub async fn evaluate_serialized(
     &self,
     fn_source: &str,
     arg: SerializedArgument,
@@ -240,7 +256,20 @@ impl Worker {
   ///
   /// Returns an error if `arg` holds functions or foreign-realm handles, the
   /// function throws, or the worker closes first.
-  pub async fn evaluate_handle(
+  #[track_caller]
+  pub fn evaluate_handle(&self, fn_source: &str) -> Action<'static, PageCall, JSHandle> {
+    let worker = self.clone();
+    let fn_source = fn_source.to_string();
+    crate::evaluate::call(move |arg, ()| async move { worker.evaluate_handle_serialized(&fn_source, arg, None).await })
+  }
+
+  /// [`Self::evaluate_handle`] for callers holding an already serialized
+  /// argument (the bindings).
+  ///
+  /// # Errors
+  ///
+  /// See [`Self::evaluate_handle`].
+  pub async fn evaluate_handle_serialized(
     &self,
     fn_source: &str,
     arg: SerializedArgument,
@@ -417,7 +446,7 @@ mod tests {
 
     // Remote-backed handle
     let handle = worker
-      .evaluate_handle("() => ({ x: 1 })", SerializedArgument::default(), Some(true))
+      .evaluate_handle_serialized("() => ({ x: 1 })", SerializedArgument::default(), Some(true))
       .await
       .unwrap();
     assert!(handle.page().is_none());
@@ -428,7 +457,7 @@ mod tests {
     assert!(matches!(val, SerializedValue::Str(ref s) if s == "from-remote"));
 
     let evaluated = handle
-      .evaluate("(obj, n) => obj.x + n", SerializedArgument::default(), Some(true))
+      .evaluate_serialized("(obj, n) => obj.x + n", SerializedArgument::default(), Some(true))
       .await
       .unwrap();
     assert!(matches!(evaluated, SerializedValue::Number(n) if (n - 42.0).abs() < f64::EPSILON));
@@ -445,7 +474,7 @@ mod tests {
 
     // Primitive-backed handle short-circuits json_value and dispose without remote release.
     let prim = worker
-      .evaluate_handle("() => /* primitive */ 7", SerializedArgument::default(), Some(true))
+      .evaluate_handle_serialized("() => /* primitive */ 7", SerializedArgument::default(), Some(true))
       .await
       .unwrap();
     assert!(matches!(prim.json_value().await.unwrap(), SerializedValue::Number(n) if (n - 7.0).abs() < f64::EPSILON));
@@ -456,7 +485,7 @@ mod tests {
     worker.did_close();
     assert!(
       worker
-        .evaluate_handle("() => ({})", SerializedArgument::default(), Some(true))
+        .evaluate_handle_serialized("() => ({})", SerializedArgument::default(), Some(true))
         .await
         .unwrap_err()
         .is_target_closed_error()

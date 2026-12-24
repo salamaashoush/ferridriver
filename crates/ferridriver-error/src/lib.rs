@@ -124,6 +124,16 @@ pub enum FerriError {
   #[error("evaluation error: {0}")]
   Evaluation(String),
 
+  /// What a page function returned does not fit the type it was asked for.
+  #[error("the result {value} does not fit {expected}: {reason}")]
+  UnexpectedResult {
+    /// The value as text, cut where it is long.
+    value: String,
+    /// The name of the type.
+    expected: String,
+    reason: String,
+  },
+
   /// Snapshot read/write/compare failure.
   #[error("snapshot error: {0}")]
   Snapshot(String),

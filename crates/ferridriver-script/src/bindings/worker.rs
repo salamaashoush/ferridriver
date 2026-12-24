@@ -266,7 +266,7 @@ impl WorkerJs {
     let serialized = crate::bindings::convert::quickjs_arg_to_serialized(&ctx, arg.0)?;
     let result = self
       .inner
-      .evaluate(&source, serialized, is_function)
+      .evaluate_serialized(&source, serialized, is_function)
       .await
       .into_js_with(&ctx)?;
     crate::bindings::convert::serialized_value_to_quickjs(&ctx, &result)
@@ -289,7 +289,7 @@ impl WorkerJs {
     let serialized = crate::bindings::convert::quickjs_arg_to_serialized(&ctx, arg.0)?;
     let handle = self
       .inner
-      .evaluate_handle(&source, serialized, is_function)
+      .evaluate_handle_serialized(&source, serialized, is_function)
       .await
       .into_js_with(&ctx)?;
     Ok(crate::bindings::js_handle::JSHandleJs::new(handle))

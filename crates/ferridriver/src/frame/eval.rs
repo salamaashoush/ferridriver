@@ -2,7 +2,11 @@
 
 use futures::FutureExt as _;
 
+use crate::action::Action;
 use crate::error::Result;
+use crate::evaluate::PageCall;
+use crate::js_handle::JSHandle;
+use crate::options::WaitForFunctionOptions;
 
 use super::Frame;
 
@@ -10,7 +14,28 @@ impl Frame {
   // ── Evaluation (frame-scoped) ────────────────────────────────────────
 
   /// Playwright: `frame.evaluate(pageFunction, arg?): Promise<R>`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/frame.ts:196`).
+  /// (`packages/playwright-core/src/client/frame.ts`). See
+  /// [`crate::evaluate`].
+  ///
+  /// ```ignore
+  /// let count: u32 = frame.evaluate("() => document.images.length").await?;
+  /// let hit: bool = frame.evaluate("sel => !!document.querySelector(sel)").arg("#app").await?;
+  /// ```
+  ///
+  /// # Errors
+  ///
+  /// Returns a [`crate::error::FerriError`] on page-side exception or
+  /// protocol failure, [`crate::error::FerriError::UnexpectedResult`] when
+  /// the result does not fit `T`.
+  #[track_caller]
+  pub fn evaluate<'a, T: serde::de::DeserializeOwned + 'a>(&self, fn_source: &str) -> Action<'a, PageCall, T> {
+    let frame = self.clone();
+    let fn_source = fn_source.to_string();
+    crate::evaluate::call_for(move |arg, ()| async move { frame.evaluate_serialized(&fn_source, arg, None).await })
+  }
+
+  /// [`Self::evaluate`] for callers holding an already serialized argument
+  /// and an explicit function-or-expression flag (the bindings).
   ///
   /// Runs `fn_source` in this frame's execution context with `arg`
   /// serialised through the isomorphic wire protocol. Main-frame calls
@@ -21,7 +46,7 @@ impl Frame {
   ///
   /// Returns a [`crate::error::FerriError`] on page-side exception or
   /// protocol failure.
-  pub async fn evaluate(
+  pub async fn evaluate_serialized(
     &self,
     fn_source: &str,
     arg: crate::protocol::SerializedArgument,
@@ -38,7 +63,7 @@ impl Frame {
       .await
   }
 
-  /// [`Self::evaluate`] without a trace action of its own — what a
+  /// [`Self::evaluate_serialized`] without a trace action of its own — what a
   /// public method that already opened one calls.
   pub(crate) async fn evaluate_untraced(
     &self,
@@ -67,15 +92,28 @@ impl Frame {
   }
 
   /// Playwright: `frame.evaluateHandle(pageFunction, arg?): Promise<JSHandle>`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/frame.ts:190`).
-  ///
-  /// Same wire path as [`Self::evaluate`] but retains the result on
-  /// the page and hands back a fresh [`crate::js_handle::JSHandle`].
+  /// (`packages/playwright-core/src/client/frame.ts`): [`Self::evaluate`]
+  /// with the result kept in the page, for a
+  /// [`crate::js_handle::JSHandle`] to point at.
   ///
   /// # Errors
   ///
-  /// See [`Self::evaluate`].
-  pub async fn evaluate_handle(
+  /// Returns a [`crate::error::FerriError`] on page-side exception or
+  /// protocol failure.
+  #[track_caller]
+  pub fn evaluate_handle(&self, fn_source: &str) -> Action<'static, PageCall, JSHandle> {
+    let frame = self.clone();
+    let fn_source = fn_source.to_string();
+    crate::evaluate::call(move |arg, ()| async move { frame.evaluate_handle_serialized(&fn_source, arg, None).await })
+  }
+
+  /// [`Self::evaluate_handle`] for callers holding an already serialized
+  /// argument (the bindings).
+  ///
+  /// # Errors
+  ///
+  /// See [`Self::evaluate_handle`].
+  pub async fn evaluate_handle_serialized(
     &self,
     fn_source: &str,
     arg: crate::protocol::SerializedArgument,
@@ -92,7 +130,7 @@ impl Frame {
       .await
   }
 
-  /// [`Self::evaluate_handle`] without a trace action of its own — the
+  /// [`Self::evaluate_handle_serialized`] without a trace action of its own — the
   /// selector probes `$eval` / `$$eval` run are part of those calls.
   pub(crate) async fn evaluate_handle_untraced(
     &self,
@@ -142,45 +180,16 @@ impl Frame {
   /// turns truthy before the deadline; page-side exceptions from the
   /// function itself are forwarded.
   ///
-  /// Options chain as setters: `.polling(100)`, `.timeout(5_000)`.
+  /// The argument and the options chain as setters: `.arg(&3)`,
+  /// `.polling(100)`, `.timeout(5_000)`.
   #[track_caller]
-  pub fn wait_for_function(
-    &self,
-    fn_source: &str,
-  ) -> crate::action::Action<'static, crate::options::WaitForFunctionOptions, crate::js_handle::JSHandle> {
-    self.wait_for_function_action(fn_source, Ok(crate::protocol::SerializedArgument::default()))
-  }
-
-  /// [`Self::wait_for_function`] with a serde-serialized argument passed
-  /// to the page function, as [`Self::eval_with`].
-  ///
-  /// # Errors
-  ///
-  /// See [`Self::wait_for_function`], plus the serialization error when
-  /// `arg` cannot be encoded.
-  #[track_caller]
-  pub fn wait_for_function_with(
-    &self,
-    fn_source: &str,
-    arg: &(impl serde::Serialize + ?Sized),
-  ) -> crate::action::Action<'static, crate::options::WaitForFunctionOptions, crate::js_handle::JSHandle> {
-    self.wait_for_function_action(fn_source, crate::protocol::argument_from_serde(arg))
-  }
-
-  #[track_caller]
-  fn wait_for_function_action(
-    &self,
-    fn_source: &str,
-    arg: Result<crate::protocol::SerializedArgument>,
-  ) -> crate::action::Action<'static, crate::options::WaitForFunctionOptions, crate::js_handle::JSHandle> {
+  pub fn wait_for_function(&self, fn_source: &str) -> Action<'static, PageCall<WaitForFunctionOptions>, JSHandle> {
     let frame = self.clone();
     let fn_source = fn_source.to_string();
-    crate::action::Action::new(move |opts| {
-      Box::pin(async move {
-        frame
-          .wait_for_function_serialized(&fn_source, arg?, None, Some(opts))
-          .await
-      })
+    crate::evaluate::call(move |arg, options| async move {
+      frame
+        .wait_for_function_serialized(&fn_source, arg, None, Some(options))
+        .await
     })
   }
 
@@ -301,7 +310,28 @@ impl Frame {
   ///
   /// [`crate::error::FerriError::Evaluation`] when the selector matches
   /// nothing or the user function throws; selector-parse / backend error.
-  pub async fn eval_on_selector(
+  #[track_caller]
+  pub fn eval_on_selector<'a, T: serde::de::DeserializeOwned + 'a>(
+    &self,
+    selector: &str,
+    fn_source: &str,
+  ) -> Action<'a, PageCall, T> {
+    let frame = self.clone();
+    let (selector, fn_source) = (selector.to_string(), fn_source.to_string());
+    crate::evaluate::call_for(move |arg, ()| async move {
+      frame
+        .eval_on_selector_serialized(&selector, &fn_source, arg, None)
+        .await
+    })
+  }
+
+  /// [`Self::eval_on_selector`] for callers holding an already serialized
+  /// argument (the bindings).
+  ///
+  /// # Errors
+  ///
+  /// See [`Self::eval_on_selector`].
+  pub async fn eval_on_selector_serialized(
     &self,
     selector: &str,
     fn_source: &str,
@@ -321,7 +351,7 @@ impl Frame {
     let match_handle = self
       .evaluate_handle_untraced(&probe, crate::protocol::SerializedArgument::default(), Some(true))
       .await?;
-    let result = match_handle.evaluate(fn_source, arg, is_function).await;
+    let result = match_handle.evaluate_serialized(fn_source, arg, is_function).await;
     let _ = match_handle.dispose().await;
     result
   }
@@ -336,7 +366,28 @@ impl Frame {
   ///
   /// Returns an error only when the user function throws, or on selector
   /// parse / protocol failure.
-  pub async fn eval_on_selector_all(
+  #[track_caller]
+  pub fn eval_on_selector_all<'a, T: serde::de::DeserializeOwned + 'a>(
+    &self,
+    selector: &str,
+    fn_source: &str,
+  ) -> Action<'a, PageCall, T> {
+    let frame = self.clone();
+    let (selector, fn_source) = (selector.to_string(), fn_source.to_string());
+    crate::evaluate::call_for(move |arg, ()| async move {
+      frame
+        .eval_on_selector_all_serialized(&selector, &fn_source, arg, None)
+        .await
+    })
+  }
+
+  /// [`Self::eval_on_selector_all`] for callers holding an already
+  /// serialized argument (the bindings).
+  ///
+  /// # Errors
+  ///
+  /// See [`Self::eval_on_selector_all`].
+  pub async fn eval_on_selector_all_serialized(
     &self,
     selector: &str,
     fn_source: &str,
@@ -350,49 +401,9 @@ impl Frame {
     let array_handle = self
       .evaluate_handle_untraced(&probe, crate::protocol::SerializedArgument::default(), Some(true))
       .await?;
-    let result = array_handle.evaluate(fn_source, arg, is_function).await;
+    let result = array_handle.evaluate_serialized(fn_source, arg, is_function).await;
     let _ = array_handle.dispose().await;
     result
-  }
-
-  /// Typed evaluate: run `fn_source` in this frame and deserialize the
-  /// result via serde. Ergonomic wrapper over the wire-level
-  /// [`Self::evaluate`] for JSON-shaped values:
-  ///
-  /// ```ignore
-  /// let count: u32 = frame.eval("() => document.images.length").await?;
-  /// ```
-  ///
-  /// # Errors
-  ///
-  /// See [`Self::evaluate`], plus [`crate::error::FerriError::Json`] /
-  /// [`crate::error::FerriError::Evaluation`] when the result does not
-  /// decode into `T` (rich JS values need [`Self::evaluate_handle`]).
-  pub async fn eval<T: serde::de::DeserializeOwned>(&self, fn_source: &str) -> Result<T> {
-    let value = self
-      .evaluate(fn_source, crate::protocol::SerializedArgument::default(), None)
-      .await?;
-    crate::protocol::result_to_serde(&value)
-  }
-
-  /// [`Self::eval`] with a serde-serialized argument, passed to the page
-  /// function as its single parameter:
-  ///
-  /// ```ignore
-  /// let hit: bool = frame.eval_with("sel => !!document.querySelector(sel)", &"#app").await?;
-  /// ```
-  ///
-  /// # Errors
-  ///
-  /// See [`Self::eval`].
-  pub async fn eval_with<T: serde::de::DeserializeOwned>(
-    &self,
-    fn_source: &str,
-    arg: &(impl serde::Serialize + ?Sized),
-  ) -> Result<T> {
-    let arg = crate::protocol::argument_from_serde(arg)?;
-    let value = self.evaluate(fn_source, arg, None).await?;
-    crate::protocol::result_to_serde(&value)
   }
 
   /// Backend-level expression evaluation used by the frame's internal

@@ -106,7 +106,7 @@ crate::bindings::macros::qjs_impl! {
           let result = self
             .inner
             .as_js_handle()
-            .evaluate(&source, serialized, is_fn)
+            .evaluate_serialized(&source, serialized, is_fn)
             .await
             .into_js_with(&ctx)?;
           serialized_value_to_quickjs(&ctx, &result)
@@ -142,7 +142,7 @@ crate::bindings::macros::qjs_impl! {
           let handle = self
             .inner
             .as_js_handle()
-            .evaluate_handle(&source, serialized, is_fn)
+            .evaluate_handle_serialized(&source, serialized, is_fn)
             .await
             .into_js_with(&ctx)?;
           Ok(crate::bindings::js_handle::JSHandleJs::new(handle))
@@ -376,7 +376,7 @@ crate::bindings::macros::qjs_impl! {
           let serialized = quickjs_arg_to_serialized(&ctx, arg.0)?;
           let result = self
             .inner
-            .eval_on_selector(&selector, &source, serialized)
+            .eval_on_selector_serialized(&selector, &source, serialized)
             .await
             .into_js_with(&ctx)?;
           serialized_value_to_quickjs(&ctx, &result)
@@ -404,7 +404,7 @@ crate::bindings::macros::qjs_impl! {
           let serialized = quickjs_arg_to_serialized(&ctx, arg.0)?;
           let result = self
             .inner
-            .eval_on_selector_all(&selector, &source, serialized)
+            .eval_on_selector_all_serialized(&selector, &source, serialized)
             .await
             .into_js_with(&ctx)?;
           serialized_value_to_quickjs(&ctx, &result)

@@ -62,7 +62,7 @@ impl McpServer {
                 if let Some(sel) = selector {
                   page
                     .locator(sel)
-                    .evaluate(
+                    .evaluate_serialized(
                       SCOPED_MARKDOWN_JS,
                       ferridriver::protocol::SerializedArgument::default(),
                       Some(true),
@@ -234,7 +234,7 @@ impl McpServer {
     self
       .on_page(p.session.as_opt(), async |page, _s| {
         let result = page
-          .evaluate(
+          .evaluate_serialized(
             p.expression.as_str(),
             ferridriver::protocol::SerializedArgument::default(),
             None,
@@ -282,7 +282,7 @@ impl McpServer {
 /// text payloads (best-effort; returns an empty list on error).
 async fn probe_hidden_texts(page: &Page) -> Vec<String> {
   let Ok(res) = page
-    .evaluate(
+    .evaluate_serialized(
       HIDDEN_TEXT_PROBE_JS,
       ferridriver::protocol::SerializedArgument::default(),
       None,
