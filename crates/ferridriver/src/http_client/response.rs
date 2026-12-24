@@ -165,7 +165,8 @@ impl HttpResponse {
   /// Combined value of a header (case-insensitive), duplicates joined
   /// with `, ` — `\n` for `set-cookie`. Playwright's `RawHeaders.get`.
   #[must_use]
-  pub fn header(&self, name: &str) -> Option<String> {
+  pub fn header(&self, name: impl AsRef<str>) -> Option<String> {
+    let name = name.as_ref();
     self.response_headers.get(name)
   }
 

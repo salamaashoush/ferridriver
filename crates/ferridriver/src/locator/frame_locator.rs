@@ -169,7 +169,8 @@ impl FrameLocator {
   /// `frameLocator.frameLocator(selector)` — appends an enter-frame
   /// step plus the next iframe selector.
   #[must_use]
-  pub fn frame_locator(&self, selector: &str) -> FrameLocator {
+  pub fn frame_locator(&self, selector: impl AsRef<str>) -> FrameLocator {
+    let selector = selector.as_ref();
     FrameLocator {
       frame: self.frame.clone(),
       frame_selector: self.enter(selector),

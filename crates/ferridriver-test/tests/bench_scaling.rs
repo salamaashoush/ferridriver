@@ -146,7 +146,7 @@ async fn diagnose_cpu_load() {
     for i in 0..iters {
       let ctx = browser.new_context().await.unwrap();
       let page = ctx.new_page().await.unwrap();
-      page.goto(&format!("data:text/html,<title>T{i}</title>")).await.unwrap();
+      page.goto(format!("data:text/html,<title>T{i}</title>")).await.unwrap();
       ctx.close().await.expect("close context");
     }
     let baseline = t.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
@@ -172,7 +172,7 @@ async fn diagnose_cpu_load() {
     for i in 0..iters {
       let ctx = browser.new_context().await.unwrap();
       let page = ctx.new_page().await.unwrap();
-      page.goto(&format!("data:text/html,<title>T{i}</title>")).await.unwrap();
+      page.goto(format!("data:text/html,<title>T{i}</title>")).await.unwrap();
       ctx.close().await.expect("close context");
     }
     let with_load = t.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);

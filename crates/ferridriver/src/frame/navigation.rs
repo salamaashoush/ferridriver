@@ -78,6 +78,14 @@ impl Frame {
   #[track_caller]
   pub fn goto(
     &self,
+    url: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::GotoOptions, Option<crate::network::Response>> {
+    self.goto_action(url.as_ref())
+  }
+
+  #[track_caller]
+  fn goto_action(
+    &self,
     url: &str,
   ) -> crate::action::Action<'static, crate::options::GotoOptions, Option<crate::network::Response>> {
     let frame = self.clone();
@@ -404,6 +412,14 @@ impl Frame {
   #[track_caller]
   pub fn wait_for_selector(
     &self,
+    selector: impl AsRef<str>,
+  ) -> crate::action::Action<'static, WaitOptions, Option<crate::element_handle::ElementHandle>> {
+    self.wait_for_selector_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn wait_for_selector_action(
+    &self,
     selector: &str,
   ) -> crate::action::Action<'static, WaitOptions, Option<crate::element_handle::ElementHandle>> {
     let frame = self.clone();
@@ -447,7 +463,15 @@ impl Frame {
   /// Returns an error if the content cannot be written or the document
   /// does not reach `waitUntil` in time.
   #[track_caller]
-  pub fn set_content(&self, html: &str) -> crate::action::Action<'static, crate::options::SetContentOptions, ()> {
+  pub fn set_content(
+    &self,
+    html: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::SetContentOptions, ()> {
+    self.set_content_action(html.as_ref())
+  }
+
+  #[track_caller]
+  fn set_content_action(&self, html: &str) -> crate::action::Action<'static, crate::options::SetContentOptions, ()> {
     let frame = self.clone();
     let html = html.to_string();
     crate::action::Action::new(move |opts| {

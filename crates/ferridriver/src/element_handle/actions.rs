@@ -38,7 +38,7 @@ impl ElementHandle {
   async fn click_untraced(&self, opts: Option<crate::options::ClickOptions>) -> Result<()> {
     self.ensure_live()?;
     let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(&Self::temp_selector(&nonce));
+    let locator = self.page().locator(Self::temp_selector(&nonce));
     let result = locator.click_impl(opts).await;
     self.temp_untag().await;
     result
@@ -72,7 +72,7 @@ impl ElementHandle {
   async fn dblclick_untraced(&self, opts: Option<crate::options::DblClickOptions>) -> Result<()> {
     self.ensure_live()?;
     let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(&Self::temp_selector(&nonce));
+    let locator = self.page().locator(Self::temp_selector(&nonce));
     let result = locator.dblclick_impl(opts).await;
     self.temp_untag().await;
     result
@@ -106,7 +106,7 @@ impl ElementHandle {
   async fn hover_untraced(&self, opts: Option<crate::options::HoverOptions>) -> Result<()> {
     self.ensure_live()?;
     let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(&Self::temp_selector(&nonce));
+    let locator = self.page().locator(Self::temp_selector(&nonce));
     let result = locator.hover_impl(opts).await;
     self.temp_untag().await;
     result
@@ -121,7 +121,12 @@ impl ElementHandle {
   ///
   /// Forwards Locator's `type` error.
   #[track_caller]
-  pub fn type_str(&self, text: &str) -> crate::action::Action<'static, crate::options::TypeOptions, ()> {
+  pub fn type_str(&self, text: impl AsRef<str>) -> crate::action::Action<'static, crate::options::TypeOptions, ()> {
+    self.type_str_action(text.as_ref())
+  }
+
+  #[track_caller]
+  fn type_str_action(&self, text: &str) -> crate::action::Action<'static, crate::options::TypeOptions, ()> {
     let handle = self.clone();
     let text = text.to_string();
     crate::action::Action::new(move |opts| Box::pin(async move { handle.type_str_impl(&text, Some(opts)).await }))
@@ -142,7 +147,7 @@ impl ElementHandle {
   async fn type_str_untraced(&self, text: &str, opts: Option<crate::options::TypeOptions>) -> Result<()> {
     self.ensure_live()?;
     let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(&Self::temp_selector(&nonce));
+    let locator = self.page().locator(Self::temp_selector(&nonce));
     let result = locator.type_impl(text, opts).await;
     self.temp_untag().await;
     result
@@ -255,7 +260,12 @@ impl ElementHandle {
   ///
   /// Forwards Locator's `fill` error.
   #[track_caller]
-  pub fn fill(&self, value: &str) -> crate::action::Action<'static, crate::options::FillOptions, ()> {
+  pub fn fill(&self, value: impl AsRef<str>) -> crate::action::Action<'static, crate::options::FillOptions, ()> {
+    self.fill_action(value.as_ref())
+  }
+
+  #[track_caller]
+  fn fill_action(&self, value: &str) -> crate::action::Action<'static, crate::options::FillOptions, ()> {
     let handle = self.clone();
     let value = value.to_string();
     crate::action::Action::new(move |opts| Box::pin(async move { handle.fill_impl(&value, Some(opts)).await }))
@@ -264,7 +274,7 @@ impl ElementHandle {
   pub(crate) async fn fill_impl(&self, value: &str, opts: Option<crate::options::FillOptions>) -> Result<()> {
     self.ensure_live()?;
     let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(&Self::temp_selector(&nonce));
+    let locator = self.page().locator(Self::temp_selector(&nonce));
     let result = locator.fill_impl(value, opts).await;
     self.temp_untag().await;
     result
@@ -285,7 +295,7 @@ impl ElementHandle {
   pub(crate) async fn check_impl(&self, opts: Option<crate::options::CheckOptions>) -> Result<()> {
     self.ensure_live()?;
     let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(&Self::temp_selector(&nonce));
+    let locator = self.page().locator(Self::temp_selector(&nonce));
     let result = locator.check_impl(opts).await;
     self.temp_untag().await;
     result
@@ -306,7 +316,7 @@ impl ElementHandle {
   pub(crate) async fn uncheck_impl(&self, opts: Option<crate::options::CheckOptions>) -> Result<()> {
     self.ensure_live()?;
     let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(&Self::temp_selector(&nonce));
+    let locator = self.page().locator(Self::temp_selector(&nonce));
     let result = locator.uncheck_impl(opts).await;
     self.temp_untag().await;
     result
@@ -327,7 +337,7 @@ impl ElementHandle {
   pub(crate) async fn set_checked_impl(&self, checked: bool, opts: Option<crate::options::CheckOptions>) -> Result<()> {
     self.ensure_live()?;
     let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(&Self::temp_selector(&nonce));
+    let locator = self.page().locator(Self::temp_selector(&nonce));
     let result = locator.set_checked_impl(checked, opts).await;
     self.temp_untag().await;
     result
@@ -348,7 +358,7 @@ impl ElementHandle {
   pub(crate) async fn tap_impl(&self, opts: Option<crate::options::TapOptions>) -> Result<()> {
     self.ensure_live()?;
     let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(&Self::temp_selector(&nonce));
+    let locator = self.page().locator(Self::temp_selector(&nonce));
     let result = locator.tap_impl(opts).await;
     self.temp_untag().await;
     result
@@ -361,7 +371,12 @@ impl ElementHandle {
   ///
   /// Forwards Locator's `press` error.
   #[track_caller]
-  pub fn press(&self, key: &str) -> crate::action::Action<'static, crate::options::PressOptions, ()> {
+  pub fn press(&self, key: impl AsRef<str>) -> crate::action::Action<'static, crate::options::PressOptions, ()> {
+    self.press_action(key.as_ref())
+  }
+
+  #[track_caller]
+  fn press_action(&self, key: &str) -> crate::action::Action<'static, crate::options::PressOptions, ()> {
     let handle = self.clone();
     let key = key.to_string();
     crate::action::Action::new(move |opts| Box::pin(async move { handle.press_impl(&key, Some(opts)).await }))
@@ -370,7 +385,7 @@ impl ElementHandle {
   pub(crate) async fn press_impl(&self, key: &str, opts: Option<crate::options::PressOptions>) -> Result<()> {
     self.ensure_live()?;
     let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(&Self::temp_selector(&nonce));
+    let locator = self.page().locator(Self::temp_selector(&nonce));
     let result = locator.press_impl(key, opts).await;
     self.temp_untag().await;
     result
@@ -387,6 +402,14 @@ impl ElementHandle {
   #[track_caller]
   pub fn dispatch_event(
     &self,
+    event_type: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::DispatchEventOptions, ()> {
+    self.dispatch_event_action(event_type.as_ref())
+  }
+
+  #[track_caller]
+  fn dispatch_event_action(
+    &self,
     event_type: &str,
   ) -> crate::action::Action<'static, crate::options::DispatchEventOptions, ()> {
     let handle = self.clone();
@@ -401,7 +424,7 @@ impl ElementHandle {
   ) -> Result<()> {
     self.ensure_live()?;
     let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(&Self::temp_selector(&nonce));
+    let locator = self.page().locator(Self::temp_selector(&nonce));
     let result = locator.dispatch_event_impl(event_type, opts).await;
     self.temp_untag().await;
     result
@@ -430,7 +453,7 @@ impl ElementHandle {
   ) -> Result<Vec<String>> {
     self.ensure_live()?;
     let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(&Self::temp_selector(&nonce));
+    let locator = self.page().locator(Self::temp_selector(&nonce));
     let result = locator.select_option_impl(values, opts).await;
     self.temp_untag().await;
     result

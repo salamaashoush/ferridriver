@@ -94,7 +94,7 @@ async fn a_webkit_session_reads_the_page_s_target_and_its_layer_tree() -> anyhow
   let browser = launch(ferridriver::webkit()).await?;
   let context = browser.new_context().await?;
   let page = context.new_page().await?;
-  page.goto(&format!("http://127.0.0.1:{port}/")).await?;
+  page.goto(format!("http://127.0.0.1:{port}/")).await?;
   let session = context.new_webkit_session(&page)?;
   ensure!(evaluated(&session, "document.title").await? == json!("Layers"));
 
@@ -146,7 +146,7 @@ async fn a_webkit_session_streams_the_target_s_events_in_wire_order() -> anyhow:
   let browser = launch(ferridriver::webkit()).await?;
   let context = browser.new_context().await?;
   let page = context.new_page().await?;
-  page.goto(&format!("http://127.0.0.1:{port}/")).await?;
+  page.goto(format!("http://127.0.0.1:{port}/")).await?;
   let session = context.new_webkit_session(&page)?;
   session.send("Console.enable", json!({})).await?;
   let mut events = session.events();
@@ -168,11 +168,11 @@ async fn a_webkit_session_follows_the_page_across_a_cross_process_navigation() -
   let browser = launch(ferridriver::webkit()).await?;
   let context = browser.new_context().await?;
   let page = context.new_page().await?;
-  page.goto(&format!("http://127.0.0.1:{port}/")).await?;
+  page.goto(format!("http://127.0.0.1:{port}/")).await?;
   let session = context.new_webkit_session(&page)?;
   let before = session.target_id();
   let mut old_events = session.events();
-  page.goto(&format!("http://localhost:{port}/")).await?;
+  page.goto(format!("http://localhost:{port}/")).await?;
   let after = session.target_id();
   ensure!(before != after, "a cross-site navigation replaced the target {before}");
   ensure!(evaluated(&session, "location.hostname").await? == json!("localhost"));
@@ -188,7 +188,7 @@ async fn a_closed_page_answers_no_webkit_session_command() -> anyhow::Result<()>
   let browser = launch(ferridriver::webkit()).await?;
   let context = browser.new_context().await?;
   let page = context.new_page().await?;
-  page.goto(&format!("http://127.0.0.1:{port}/")).await?;
+  page.goto(format!("http://127.0.0.1:{port}/")).await?;
   let session = context.new_webkit_session(&page)?;
   let mut events = session.events();
   page.close().await?;

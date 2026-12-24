@@ -253,7 +253,11 @@ impl Worker {
   /// function throws, the worker closes first, or the result does not fit
   /// `T`.
   #[track_caller]
-  pub fn evaluate<'a, T: serde::de::DeserializeOwned + 'a>(&self, fn_source: &str) -> Action<'a, PageCall, T> {
+  pub fn evaluate<'a, T: serde::de::DeserializeOwned + 'a>(
+    &self,
+    fn_source: impl AsRef<str>,
+  ) -> Action<'a, PageCall, T> {
+    let fn_source = fn_source.as_ref();
     let worker = self.clone();
     let fn_source = fn_source.to_string();
     crate::evaluate::call_for(move |arg, ()| async move { worker.evaluate_serialized(&fn_source, arg, None).await })
@@ -303,7 +307,12 @@ impl Worker {
   /// Returns an error if `arg` holds functions or foreign-realm handles, the
   /// function throws, or the worker closes first.
   #[track_caller]
-  pub fn evaluate_handle(&self, fn_source: &str) -> Action<'static, PageCall, JSHandle> {
+  pub fn evaluate_handle(&self, fn_source: impl AsRef<str>) -> Action<'static, PageCall, JSHandle> {
+    self.evaluate_handle_action(fn_source.as_ref())
+  }
+
+  #[track_caller]
+  fn evaluate_handle_action(&self, fn_source: &str) -> Action<'static, PageCall, JSHandle> {
     let worker = self.clone();
     let fn_source = fn_source.to_string();
     crate::evaluate::call(move |arg, ()| async move { worker.evaluate_handle_serialized(&fn_source, arg, None).await })

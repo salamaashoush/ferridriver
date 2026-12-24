@@ -161,7 +161,7 @@ async fn profile_page_operations(b1: &ferridriver::Browser, iters: u32) -> anyho
   let mut click_times = Vec::new();
   let mut text_times = Vec::new();
   let mut eval_times = Vec::new();
-  page.goto(&data_url("<button id='b'>Go</button>")).await?;
+  page.goto(data_url("<button id='b'>Go</button>")).await?;
   for _ in 0..iters {
     let t = Instant::now();
     page.title().await?;

@@ -10,6 +10,9 @@ use ferridriver::JSHandle;
 use ferridriver::options::ActionScroll;
 use ferridriver::prelude::*;
 
+#[path = "rust_api/ergonomics.rs"]
+mod ergonomics;
+
 const ORIGIN: &str = "http://rust-api.test";
 
 const WAIT: u64 = 30_000;
@@ -108,7 +111,7 @@ async fn handlers(context: &BrowserContext) -> anyhow::Result<()> {
       }
     })
     .await?;
-  page.goto(&format!("{ORIGIN}/")).await?;
+  page.goto(format!("{ORIGIN}/")).await?;
   let heard: Vec<String> = page
     .evaluate(
       "() => new Promise(done => {
@@ -179,7 +182,7 @@ async fn registrations(context: &BrowserContext) -> anyhow::Result<()> {
   let echo = page
     .expose_function("echo", |(text,): (String,)| async move { Ok::<_, FerriError>(text) })
     .await?;
-  page.goto(&format!("{ORIGIN}/")).await?;
+  page.goto(format!("{ORIGIN}/")).await?;
   let first = "() => new Promise(done => {
     const socket = new WebSocket('ws://rust-api.test/live');
     socket.onmessage = message => done(message.data);
@@ -191,13 +194,13 @@ async fn registrations(context: &BrowserContext) -> anyhow::Result<()> {
   on_context.dispose().await?;
   ensure!(page.evaluate::<String>(first).await? == "nobody");
   let later = context.new_page().await?;
-  later.goto(&format!("{ORIGIN}/")).await?;
+  later.goto(format!("{ORIGIN}/")).await?;
   ensure!(later.evaluate::<String>(first).await? == "nobody");
   later.close().await?;
 
   ensure!(page.evaluate::<String>("() => window.echo('hi')").await? == "hi");
   echo.dispose().await?;
-  page.goto(&format!("{ORIGIN}/")).await?;
+  page.goto(format!("{ORIGIN}/")).await?;
   ensure!(page.evaluate::<String>("() => typeof window.echo").await? == "undefined");
 
   page
@@ -338,11 +341,11 @@ async fn builders(context: &BrowserContext) -> anyhow::Result<()> {
     body: "name => { window.greeting = `hello ${name}`; }".into(),
   };
   page.add_init_script(greet).arg("Ada").await?;
-  page.goto(&format!("{ORIGIN}/")).await?;
+  page.goto(format!("{ORIGIN}/")).await?;
   let set: (String, String) = page.evaluate("() => [window.every, window.greeting]").await?;
   ensure!(set == ("document".into(), "hello Ada".into()), "{set:?}");
   every.dispose().await?;
-  page.goto(&format!("{ORIGIN}/")).await?;
+  page.goto(format!("{ORIGIN}/")).await?;
   ensure!(page.evaluate::<String>("() => typeof window.every").await? == "undefined");
 
   page
@@ -425,7 +428,7 @@ async fn verbs(context: &BrowserContext) -> anyhow::Result<()> {
   });
 
   let page = context.new_page().await?;
-  page.goto(&format!("{origin}/")).await?;
+  page.goto(format!("{origin}/")).await?;
   page
     .route("**/changed", |route| {
       let change = ContinueOverrides::default();
@@ -498,7 +501,7 @@ async fn types(browser: &Browser) -> anyhow::Result<()> {
     })
     .await?;
   let page = context.new_page().await?;
-  page.goto(&format!("{ORIGIN}/")).await?;
+  page.goto(format!("{ORIGIN}/")).await?;
 
   let response = page.wait_for_response("**/user").timeout(WAIT);
   page.evaluate::<()>("() => { fetch('/user') }").await?;
@@ -543,7 +546,7 @@ async fn types(browser: &Browser) -> anyhow::Result<()> {
     .route(format!("{ORIGIN}/**"), |route| route.fulfill(FulfillResponse::html("")))
     .await?;
   let copy = other.new_page().await?;
-  copy.goto(&format!("{ORIGIN}/")).await?;
+  copy.goto(format!("{ORIGIN}/")).await?;
   let kept: (Option<String>, String) = copy
     .evaluate("() => [localStorage.getItem('theme'), document.cookie]")
     .await?;
@@ -557,7 +560,7 @@ async fn types(browser: &Browser) -> anyhow::Result<()> {
 /// browser. A dialog waited for is left to the caller, and only that one.
 async fn expectations(browser: &Browser, context: &BrowserContext) -> anyhow::Result<()> {
   let page = context.new_page().await?;
-  page.goto(&format!("{ORIGIN}/")).await?;
+  page.goto(format!("{ORIGIN}/")).await?;
   let ask = "() => setTimeout(() => { window.answers = [confirm('one'), confirm('two')]; }, 0)";
   let (dialog, _) = page
     .expect_dialog(|| page.evaluate::<serde_json::Value>(ask))
@@ -884,7 +887,7 @@ async fn drives(browser: BrowserType) -> anyhow::Result<()> {
   );
   let page = page?;
   ensure!(opened? == page, "the page announced is not the one opened");
-  page.goto(&format!("{ORIGIN}/")).await?;
+  page.goto(format!("{ORIGIN}/")).await?;
   routes(&page).await.context("routes")?;
   events(&page).await.context("events")?;
   workers(&page).await.context("workers")?;
@@ -898,6 +901,7 @@ async fn drives(browser: BrowserType) -> anyhow::Result<()> {
   Box::pin(types(&browser)).await.context("types")?;
   Box::pin(builders(&context)).await.context("builders")?;
   Box::pin(verbs(&context)).await.context("verbs")?;
+  Box::pin(ergonomics::strings(&context)).await.context("strings")?;
   browser.close().await?;
   Ok(())
 }
@@ -931,7 +935,7 @@ async fn a_permission_goes_to_the_origin_named() -> anyhow::Result<()> {
     .await?;
   let page = context.new_page().await?;
   for (origin, expected) in [("https://one.test", "granted"), ("https://two.test", "prompt")] {
-    page.goto(&format!("{origin}/")).await?;
+    page.goto(format!("{origin}/")).await?;
     let state: String = page
       .evaluate(
         "() => isSecureContext ? navigator.permissions.query({ name: 'geolocation' }).then(p => p.state) : 'insecure'",

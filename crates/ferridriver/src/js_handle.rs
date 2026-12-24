@@ -372,7 +372,11 @@ impl JSHandle {
   /// [`crate::error::FerriError::UnexpectedResult`] when the result does
   /// not fit `T`.
   #[track_caller]
-  pub fn evaluate<'a, T: serde::de::DeserializeOwned + 'a>(&self, fn_source: &str) -> Action<'a, PageCall, T> {
+  pub fn evaluate<'a, T: serde::de::DeserializeOwned + 'a>(
+    &self,
+    fn_source: impl AsRef<str>,
+  ) -> Action<'a, PageCall, T> {
+    let fn_source = fn_source.as_ref();
     let handle = self.clone();
     let fn_source = fn_source.to_string();
     crate::evaluate::call_for(move |arg, ()| async move { handle.evaluate_serialized(&fn_source, arg, None).await })
@@ -439,7 +443,12 @@ impl JSHandle {
   ///
   /// See [`Self::evaluate`].
   #[track_caller]
-  pub fn evaluate_handle(&self, fn_source: &str) -> Action<'static, PageCall, JSHandle> {
+  pub fn evaluate_handle(&self, fn_source: impl AsRef<str>) -> Action<'static, PageCall, JSHandle> {
+    self.evaluate_handle_action(fn_source.as_ref())
+  }
+
+  #[track_caller]
+  fn evaluate_handle_action(&self, fn_source: &str) -> Action<'static, PageCall, JSHandle> {
     let handle = self.clone();
     let fn_source = fn_source.to_string();
     crate::evaluate::call(move |arg, ()| async move { handle.evaluate_handle_serialized(&fn_source, arg, None).await })
@@ -531,7 +540,11 @@ impl JSHandle {
   /// Forwards backend error on protocol failure / page-side exception,
   /// and [`crate::error::FerriError::TargetClosed`] when this handle
   /// is already disposed.
-  pub async fn get_property(&self, name: &str) -> Result<JSHandle> {
+  pub async fn get_property(&self, name: impl AsRef<str>) -> Result<JSHandle> {
+    self.get_property_named(name.as_ref()).await
+  }
+
+  async fn get_property_named(&self, name: &str) -> Result<JSHandle> {
     let escaped =
       serde_json::to_string(name).map_err(|e| FerriError::Backend(format!("getProperty name escape: {e}")))?;
     let expr = format!("h => h[{escaped}]");

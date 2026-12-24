@@ -560,7 +560,18 @@ impl BrowserContext {
   ///
   /// Returns an error if the context does not exist or deleting fails.
   #[track_caller]
-  pub fn delete_cookie(&self, name: &str) -> crate::action::Action<'static, crate::options::DeleteCookieOptions, ()> {
+  pub fn delete_cookie(
+    &self,
+    name: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::DeleteCookieOptions, ()> {
+    self.delete_cookie_action(name.as_ref())
+  }
+
+  #[track_caller]
+  fn delete_cookie_action(
+    &self,
+    name: &str,
+  ) -> crate::action::Action<'static, crate::options::DeleteCookieOptions, ()> {
     let (context, name) = (self.clone(), name.to_owned());
     crate::action::Action::new(move |options: crate::options::DeleteCookieOptions| {
       Box::pin(async move {

@@ -483,7 +483,7 @@ impl Page {
   /// Returns an error if the function cannot be exposed to the page.
   pub async fn expose_function<A, R, E, Fut>(
     &self,
-    name: &str,
+    name: impl AsRef<str>,
     function: impl Fn(A) -> Fut + Send + Sync + 'static,
   ) -> Result<crate::disposable::Disposable>
   where
@@ -492,6 +492,7 @@ impl Page {
     E: std::fmt::Display,
     Fut: std::future::Future<Output = std::result::Result<R, E>> + Send + 'static,
   {
+    let name = name.as_ref();
     self.expose_callback(name, crate::events::exposed(function)).await
   }
 
@@ -533,7 +534,7 @@ impl Page {
   /// As [`Self::add_binding`].
   pub async fn expose_binding<A, R, E, Fut>(
     &self,
-    name: &str,
+    name: impl AsRef<str>,
     binding: impl Fn(crate::events::BindingSource, A) -> Fut + Send + Sync + 'static,
   ) -> Result<crate::disposable::Disposable>
   where
@@ -542,6 +543,7 @@ impl Page {
     E: std::fmt::Display,
     Fut: std::future::Future<Output = std::result::Result<R, E>> + Send + 'static,
   {
+    let name = name.as_ref();
     let binding = crate::events::exposed_binding(binding);
     self.add_binding(name, binding).await
   }
@@ -571,7 +573,8 @@ impl Page {
   /// # Errors
   ///
   /// Returns an error if the function cannot be removed.
-  pub async fn remove_exposed_function(&self, name: &str) -> Result<()> {
+  pub async fn remove_exposed_function(&self, name: impl AsRef<str>) -> Result<()> {
+    let name = name.as_ref();
     self.shared.inner.remove_exposed_function(name).await
   }
 

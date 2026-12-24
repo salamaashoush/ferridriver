@@ -137,7 +137,12 @@ impl Locator {
   ///
   /// Returns an error if the element cannot be found or is not a fillable element.
   #[track_caller]
-  pub fn fill(&self, value: &str) -> crate::action::Action<'static, crate::options::FillOptions, ()> {
+  pub fn fill(&self, value: impl AsRef<str>) -> crate::action::Action<'static, crate::options::FillOptions, ()> {
+    self.fill_action(value.as_ref())
+  }
+
+  #[track_caller]
+  fn fill_action(&self, value: &str) -> crate::action::Action<'static, crate::options::FillOptions, ()> {
     let locator = self.clone();
     let value = value.to_string();
     crate::action::Action::new(move |opts| Box::pin(async move { locator.fill_impl(&value, Some(opts)).await }))
@@ -264,7 +269,12 @@ impl Locator {
   ///
   /// Returns an error if the element cannot be found or key dispatch fails.
   #[track_caller]
-  pub fn r#type(&self, text: &str) -> crate::action::Action<'static, crate::options::TypeOptions, ()> {
+  pub fn r#type(&self, text: impl AsRef<str>) -> crate::action::Action<'static, crate::options::TypeOptions, ()> {
+    self.type_action(text.as_ref())
+  }
+
+  #[track_caller]
+  fn type_action(&self, text: &str) -> crate::action::Action<'static, crate::options::TypeOptions, ()> {
     let locator = self.clone();
     let text = text.to_string();
     crate::action::Action::new(move |opts| Box::pin(async move { locator.type_impl(&text, Some(opts)).await }))
@@ -317,7 +327,12 @@ impl Locator {
   ///
   /// Returns an error if the element cannot be found or the key press fails.
   #[track_caller]
-  pub fn press(&self, key: &str) -> crate::action::Action<'static, crate::options::PressOptions, ()> {
+  pub fn press(&self, key: impl AsRef<str>) -> crate::action::Action<'static, crate::options::PressOptions, ()> {
+    self.press_action(key.as_ref())
+  }
+
+  #[track_caller]
+  fn press_action(&self, key: &str) -> crate::action::Action<'static, crate::options::PressOptions, ()> {
     let locator = self.clone();
     let key = key.to_string();
     crate::action::Action::new(move |opts| Box::pin(async move { locator.press_impl(&key, Some(opts)).await }))
@@ -806,6 +821,14 @@ impl Locator {
   #[track_caller]
   pub fn dispatch_event(
     &self,
+    event_type: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::DispatchEventOptions, ()> {
+    self.dispatch_event_action(event_type.as_ref())
+  }
+
+  #[track_caller]
+  fn dispatch_event_action(
+    &self,
     event_type: &str,
   ) -> crate::action::Action<'static, crate::options::DispatchEventOptions, ()> {
     let locator = self.clone();
@@ -1044,7 +1067,15 @@ impl Locator {
   ///
   /// Returns an error if the element cannot be found or any key press fails.
   #[track_caller]
-  pub fn press_sequentially(&self, text: &str) -> crate::action::Action<'static, crate::options::TypeOptions, ()> {
+  pub fn press_sequentially(
+    &self,
+    text: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::TypeOptions, ()> {
+    self.press_sequentially_action(text.as_ref())
+  }
+
+  #[track_caller]
+  fn press_sequentially_action(&self, text: &str) -> crate::action::Action<'static, crate::options::TypeOptions, ()> {
     let locator = self.clone();
     let text = text.to_string();
     crate::action::Action::new(move |opts| {

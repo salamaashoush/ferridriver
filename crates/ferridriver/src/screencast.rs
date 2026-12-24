@@ -936,7 +936,15 @@ impl Screencast {
   ///
   /// Returns an error if injecting the overlay fails.
   #[track_caller]
-  pub fn show_overlay(&self, html: &str) -> crate::action::Action<'static, ShowOverlayOptions, OverlayHandle> {
+  pub fn show_overlay(
+    &self,
+    html: impl AsRef<str>,
+  ) -> crate::action::Action<'static, ShowOverlayOptions, OverlayHandle> {
+    self.show_overlay_action(html.as_ref())
+  }
+
+  #[track_caller]
+  fn show_overlay_action(&self, html: &str) -> crate::action::Action<'static, ShowOverlayOptions, OverlayHandle> {
     let (screencast, html) = (self.clone(), html.to_owned());
     crate::action::Action::new(move |options: ShowOverlayOptions| {
       Box::pin(async move { screencast.show_overlay_impl(&html, options.duration).await })
@@ -988,7 +996,8 @@ impl Screencast {
   /// # Errors
   ///
   /// Returns an error if evaluating the removal script fails on a live page.
-  pub async fn hide_overlay(&self, id: &str) -> Result<()> {
+  pub async fn hide_overlay(&self, id: impl AsRef<str>) -> Result<()> {
+    let id = id.as_ref();
     self.take_overlays(Some(id)).await
   }
 
@@ -1063,7 +1072,12 @@ impl Screencast {
   ///
   /// Returns an error if injecting or removing the chapter overlay fails.
   #[track_caller]
-  pub fn show_chapter(&self, title: &str) -> crate::action::Action<'static, ShowChapterOptions, ()> {
+  pub fn show_chapter(&self, title: impl AsRef<str>) -> crate::action::Action<'static, ShowChapterOptions, ()> {
+    self.show_chapter_action(title.as_ref())
+  }
+
+  #[track_caller]
+  fn show_chapter_action(&self, title: &str) -> crate::action::Action<'static, ShowChapterOptions, ()> {
     let (screencast, title) = (self.clone(), title.to_owned());
     crate::action::Action::new(move |options| {
       Box::pin(async move { screencast.show_chapter_impl(&title, options).await })

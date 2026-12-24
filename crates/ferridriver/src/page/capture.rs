@@ -107,7 +107,8 @@ impl Page {
   /// # Errors
   ///
   /// Returns an error if the element is not found or screenshot capture fails.
-  pub async fn screenshot_element(&self, selector: &str) -> Result<Vec<u8>> {
+  pub async fn screenshot_element(&self, selector: impl AsRef<str>) -> Result<Vec<u8>> {
+    let selector = selector.as_ref();
     self.locator(selector).screenshot().await
   }
 
@@ -369,6 +370,15 @@ impl Page {
   /// drag-and-drop operation fails.
   #[track_caller]
   pub fn drag_and_drop(
+    &self,
+    source_selector: impl AsRef<str>,
+    target_selector: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::DragAndDropOptions, ()> {
+    self.drag_and_drop_action(source_selector.as_ref(), target_selector.as_ref())
+  }
+
+  #[track_caller]
+  fn drag_and_drop_action(
     &self,
     source_selector: &str,
     target_selector: &str,

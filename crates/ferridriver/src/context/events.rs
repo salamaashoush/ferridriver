@@ -493,7 +493,11 @@ impl BrowserContext {
   /// # Errors
   ///
   /// Returns an error if re-application fails on any page.
-  pub async fn set_user_agent(&self, user_agent: &str) -> Result<()> {
+  pub async fn set_user_agent(&self, user_agent: impl AsRef<str>) -> Result<()> {
+    self.set_user_agent_named(user_agent.as_ref()).await
+  }
+
+  async fn set_user_agent_named(&self, user_agent: &str) -> Result<()> {
     let agent = user_agent.to_string();
     self
       .traced(

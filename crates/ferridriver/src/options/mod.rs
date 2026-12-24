@@ -133,6 +133,30 @@ impl LocatorLike {
   }
 }
 
+/// The selector of `frame_locator`: text, or `None` for whichever frame has
+/// a match.
+#[derive(Debug, Clone, Default)]
+pub struct FrameLocatorSelector(pub(crate) Option<String>);
+
+macro_rules! frame_selectors {
+  ($($from:ty: $value:ident => $selector:expr;)+) => {
+    $(
+      impl From<$from> for FrameLocatorSelector {
+        fn from($value: $from) -> Self {
+          Self($selector)
+        }
+      }
+    )+
+  };
+}
+
+frame_selectors! {
+  &str: selector => Some(selector.to_owned());
+  &String: selector => Some(selector.clone());
+  String: selector => Some(selector);
+  Option<&str>: selector => selector.map(str::to_owned);
+}
+
 impl From<crate::locator::Locator> for LocatorLike {
   fn from(l: crate::locator::Locator) -> Self {
     Self::Locator(l)

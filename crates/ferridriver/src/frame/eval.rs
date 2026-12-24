@@ -28,7 +28,11 @@ impl Frame {
   /// protocol failure, [`crate::error::FerriError::UnexpectedResult`] when
   /// the result does not fit `T`.
   #[track_caller]
-  pub fn evaluate<'a, T: serde::de::DeserializeOwned + 'a>(&self, fn_source: &str) -> Action<'a, PageCall, T> {
+  pub fn evaluate<'a, T: serde::de::DeserializeOwned + 'a>(
+    &self,
+    fn_source: impl AsRef<str>,
+  ) -> Action<'a, PageCall, T> {
+    let fn_source = fn_source.as_ref();
     let frame = self.clone();
     let fn_source = fn_source.to_string();
     crate::evaluate::call_for(move |arg, ()| async move { frame.evaluate_serialized(&fn_source, arg, None).await })
@@ -101,7 +105,12 @@ impl Frame {
   /// Returns a [`crate::error::FerriError`] on page-side exception or
   /// protocol failure.
   #[track_caller]
-  pub fn evaluate_handle(&self, fn_source: &str) -> Action<'static, PageCall, JSHandle> {
+  pub fn evaluate_handle(&self, fn_source: impl AsRef<str>) -> Action<'static, PageCall, JSHandle> {
+    self.evaluate_handle_action(fn_source.as_ref())
+  }
+
+  #[track_caller]
+  fn evaluate_handle_action(&self, fn_source: &str) -> Action<'static, PageCall, JSHandle> {
     let frame = self.clone();
     let fn_source = fn_source.to_string();
     crate::evaluate::call(move |arg, ()| async move { frame.evaluate_handle_serialized(&fn_source, arg, None).await })
@@ -183,7 +192,15 @@ impl Frame {
   /// The argument and the options chain as setters: `.arg(&3)`,
   /// `.polling(100)`, `.timeout(5_000)`.
   #[track_caller]
-  pub fn wait_for_function(&self, fn_source: &str) -> Action<'static, PageCall<WaitForFunctionOptions>, JSHandle> {
+  pub fn wait_for_function(
+    &self,
+    fn_source: impl AsRef<str>,
+  ) -> Action<'static, PageCall<WaitForFunctionOptions>, JSHandle> {
+    self.wait_for_function_action(fn_source.as_ref())
+  }
+
+  #[track_caller]
+  fn wait_for_function_action(&self, fn_source: &str) -> Action<'static, PageCall<WaitForFunctionOptions>, JSHandle> {
     let frame = self.clone();
     let fn_source = fn_source.to_string();
     crate::evaluate::call(move |arg, options| async move {
@@ -325,9 +342,11 @@ impl Frame {
   #[track_caller]
   pub fn eval_on_selector<'a, T: serde::de::DeserializeOwned + 'a>(
     &self,
-    selector: &str,
-    fn_source: &str,
+    selector: impl AsRef<str>,
+    fn_source: impl AsRef<str>,
   ) -> Action<'a, PageCall, T> {
+    let selector = selector.as_ref();
+    let fn_source = fn_source.as_ref();
     let frame = self.clone();
     let (selector, fn_source) = (selector.to_string(), fn_source.to_string());
     crate::evaluate::call_for(move |arg, ()| async move {
@@ -381,9 +400,11 @@ impl Frame {
   #[track_caller]
   pub fn eval_on_selector_all<'a, T: serde::de::DeserializeOwned + 'a>(
     &self,
-    selector: &str,
-    fn_source: &str,
+    selector: impl AsRef<str>,
+    fn_source: impl AsRef<str>,
   ) -> Action<'a, PageCall, T> {
+    let selector = selector.as_ref();
+    let fn_source = fn_source.as_ref();
     let frame = self.clone();
     let (selector, fn_source) = (selector.to_string(), fn_source.to_string());
     crate::evaluate::call_for(move |arg, ()| async move {

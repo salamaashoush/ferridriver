@@ -161,7 +161,8 @@ impl Response {
   /// # Errors
   ///
   /// Returns an error if the raw-header fetcher fails.
-  pub async fn header_value(&self, name: &str) -> Result<Option<String>> {
+  pub async fn header_value(&self, name: impl AsRef<str>) -> Result<Option<String>> {
+    let name = name.as_ref();
     let raw = self.fetch_raw_headers().await?;
     Ok(get_header_value(&raw, name))
   }
@@ -172,7 +173,11 @@ impl Response {
   /// # Errors
   ///
   /// Returns an error if the raw-header fetcher fails.
-  pub async fn header_values(&self, name: &str) -> Result<Vec<String>> {
+  pub async fn header_values(&self, name: impl AsRef<str>) -> Result<Vec<String>> {
+    self.header_values_named(name.as_ref()).await
+  }
+
+  async fn header_values_named(&self, name: &str) -> Result<Vec<String>> {
     let raw = self.fetch_raw_headers().await?;
     Ok(
       raw

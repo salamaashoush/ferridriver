@@ -13,7 +13,12 @@ impl Frame {
   ///
   /// Returns an error if the element is not found or the click fails.
   #[track_caller]
-  pub fn click(&self, selector: &str) -> crate::action::Action<'static, crate::options::ClickOptions, ()> {
+  pub fn click(&self, selector: impl AsRef<str>) -> crate::action::Action<'static, crate::options::ClickOptions, ()> {
+    self.click_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn click_action(&self, selector: &str) -> crate::action::Action<'static, crate::options::ClickOptions, ()> {
     let frame = self.clone();
     let selector = selector.to_string();
     crate::action::Action::new(move |opts| Box::pin(async move { frame.click_impl(&selector, Some(opts)).await }))
@@ -29,7 +34,15 @@ impl Frame {
   ///
   /// Returns an error if the element is not found or the dblclick fails.
   #[track_caller]
-  pub fn dblclick(&self, selector: &str) -> crate::action::Action<'static, crate::options::DblClickOptions, ()> {
+  pub fn dblclick(
+    &self,
+    selector: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::DblClickOptions, ()> {
+    self.dblclick_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn dblclick_action(&self, selector: &str) -> crate::action::Action<'static, crate::options::DblClickOptions, ()> {
     let frame = self.clone();
     let selector = selector.to_string();
     crate::action::Action::new(move |opts| Box::pin(async move { frame.dblclick_impl(&selector, Some(opts)).await }))
@@ -49,7 +62,12 @@ impl Frame {
   ///
   /// Returns an error if the element is not found or the hover fails.
   #[track_caller]
-  pub fn hover(&self, selector: &str) -> crate::action::Action<'static, crate::options::HoverOptions, ()> {
+  pub fn hover(&self, selector: impl AsRef<str>) -> crate::action::Action<'static, crate::options::HoverOptions, ()> {
+    self.hover_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn hover_action(&self, selector: &str) -> crate::action::Action<'static, crate::options::HoverOptions, ()> {
     let frame = self.clone();
     let selector = selector.to_string();
     crate::action::Action::new(move |opts| Box::pin(async move { frame.hover_impl(&selector, Some(opts)).await }))
@@ -67,7 +85,12 @@ impl Frame {
   ///
   /// Returns an error if the element is not found or the tap fails.
   #[track_caller]
-  pub fn tap(&self, selector: &str) -> crate::action::Action<'static, crate::options::TapOptions, ()> {
+  pub fn tap(&self, selector: impl AsRef<str>) -> crate::action::Action<'static, crate::options::TapOptions, ()> {
+    self.tap_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn tap_action(&self, selector: &str) -> crate::action::Action<'static, crate::options::TapOptions, ()> {
     let frame = self.clone();
     let selector = selector.to_string();
     crate::action::Action::new(move |opts| Box::pin(async move { frame.tap_impl(&selector, Some(opts)).await }))
@@ -82,7 +105,8 @@ impl Frame {
   /// # Errors
   ///
   /// Returns an error if the element is not found or focus fails.
-  pub async fn focus(&self, selector: &str) -> Result<()> {
+  pub async fn focus(&self, selector: impl AsRef<str>) -> Result<()> {
+    let selector = selector.as_ref();
     self.selector_locator(selector).focus().await
   }
 
@@ -94,7 +118,20 @@ impl Frame {
   ///
   /// Returns an error if the element is not found or is not fillable.
   #[track_caller]
-  pub fn fill(&self, selector: &str, value: &str) -> crate::action::Action<'static, crate::options::FillOptions, ()> {
+  pub fn fill(
+    &self,
+    selector: impl AsRef<str>,
+    value: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::FillOptions, ()> {
+    self.fill_action(selector.as_ref(), value.as_ref())
+  }
+
+  #[track_caller]
+  fn fill_action(
+    &self,
+    selector: &str,
+    value: &str,
+  ) -> crate::action::Action<'static, crate::options::FillOptions, ()> {
     let frame = self.clone();
     let selector = selector.to_string();
     let value = value.to_string();
@@ -118,7 +155,16 @@ impl Frame {
   ///
   /// Returns an error if the element is not found or typing fails.
   #[track_caller]
-  pub fn r#type(&self, selector: &str, text: &str) -> crate::action::Action<'static, crate::options::TypeOptions, ()> {
+  pub fn r#type(
+    &self,
+    selector: impl AsRef<str>,
+    text: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::TypeOptions, ()> {
+    self.type_action(selector.as_ref(), text.as_ref())
+  }
+
+  #[track_caller]
+  fn type_action(&self, selector: &str, text: &str) -> crate::action::Action<'static, crate::options::TypeOptions, ()> {
     let frame = self.clone();
     let selector = selector.to_string();
     let text = text.to_string();
@@ -140,7 +186,20 @@ impl Frame {
   ///
   /// Returns an error if the element is not found or the key press fails.
   #[track_caller]
-  pub fn press(&self, selector: &str, key: &str) -> crate::action::Action<'static, crate::options::PressOptions, ()> {
+  pub fn press(
+    &self,
+    selector: impl AsRef<str>,
+    key: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::PressOptions, ()> {
+    self.press_action(selector.as_ref(), key.as_ref())
+  }
+
+  #[track_caller]
+  fn press_action(
+    &self,
+    selector: &str,
+    key: &str,
+  ) -> crate::action::Action<'static, crate::options::PressOptions, ()> {
     let frame = self.clone();
     let selector = selector.to_string();
     let key = key.to_string();
@@ -162,7 +221,12 @@ impl Frame {
   ///
   /// Returns an error if the element is not found or is not checkable.
   #[track_caller]
-  pub fn check(&self, selector: &str) -> crate::action::Action<'static, crate::options::CheckOptions, ()> {
+  pub fn check(&self, selector: impl AsRef<str>) -> crate::action::Action<'static, crate::options::CheckOptions, ()> {
+    self.check_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn check_action(&self, selector: &str) -> crate::action::Action<'static, crate::options::CheckOptions, ()> {
     let frame = self.clone();
     let selector = selector.to_string();
     crate::action::Action::new(move |opts| Box::pin(async move { frame.check_impl(&selector, Some(opts)).await }))
@@ -178,7 +242,12 @@ impl Frame {
   ///
   /// Returns an error if the element is not found or is not uncheckable.
   #[track_caller]
-  pub fn uncheck(&self, selector: &str) -> crate::action::Action<'static, crate::options::CheckOptions, ()> {
+  pub fn uncheck(&self, selector: impl AsRef<str>) -> crate::action::Action<'static, crate::options::CheckOptions, ()> {
+    self.uncheck_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn uncheck_action(&self, selector: &str) -> crate::action::Action<'static, crate::options::CheckOptions, ()> {
     let frame = self.clone();
     let selector = selector.to_string();
     crate::action::Action::new(move |opts| Box::pin(async move { frame.uncheck_impl(&selector, Some(opts)).await }))
@@ -195,6 +264,15 @@ impl Frame {
   /// Returns an error if the element is not found or is not checkable.
   #[track_caller]
   pub fn set_checked(
+    &self,
+    selector: impl AsRef<str>,
+    checked: bool,
+  ) -> crate::action::Action<'static, crate::options::CheckOptions, ()> {
+    self.set_checked_action(selector.as_ref(), checked)
+  }
+
+  #[track_caller]
+  fn set_checked_action(
     &self,
     selector: &str,
     checked: bool,
@@ -224,10 +302,19 @@ impl Frame {
   #[track_caller]
   pub fn select_option(
     &self,
-    selector: &str,
+    selector: impl AsRef<str>,
     values: impl Into<crate::options::SelectOptionValues>,
   ) -> crate::action::Action<'static, crate::options::SelectOptionOptions, Vec<String>> {
-    let values = values.into().0;
+    self.select_option_action(selector.as_ref(), values.into())
+  }
+
+  #[track_caller]
+  fn select_option_action(
+    &self,
+    selector: &str,
+    values: crate::options::SelectOptionValues,
+  ) -> crate::action::Action<'static, crate::options::SelectOptionOptions, Vec<String>> {
+    let values = values.0;
     let frame = self.clone();
     let selector = selector.to_string();
     crate::action::Action::new(move |opts| {
@@ -252,10 +339,18 @@ impl Frame {
   #[track_caller]
   pub fn set_input_files(
     &self,
-    selector: &str,
+    selector: impl AsRef<str>,
     files: impl Into<crate::options::InputFiles>,
   ) -> crate::action::Action<'static, crate::options::SetInputFilesOptions, ()> {
-    let files = files.into();
+    self.set_input_files_action(selector.as_ref(), files.into())
+  }
+
+  #[track_caller]
+  fn set_input_files_action(
+    &self,
+    selector: &str,
+    files: crate::options::InputFiles,
+  ) -> crate::action::Action<'static, crate::options::SetInputFilesOptions, ()> {
     let frame = self.clone();
     let selector = selector.to_string();
     crate::action::Action::new(move |opts| {
@@ -284,6 +379,15 @@ impl Frame {
   /// drag-and-drop operation fails.
   #[track_caller]
   pub fn drag_and_drop(
+    &self,
+    source: impl AsRef<str>,
+    target: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::DragAndDropOptions, ()> {
+    self.drag_and_drop_action(source.as_ref(), target.as_ref())
+  }
+
+  #[track_caller]
+  fn drag_and_drop_action(
     &self,
     source: &str,
     target: &str,
@@ -321,6 +425,15 @@ impl Frame {
   /// Returns an error if the element is not found or the dispatch fails.
   #[track_caller]
   pub fn dispatch_event(
+    &self,
+    selector: impl AsRef<str>,
+    event_type: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::DispatchEventOptions, ()> {
+    self.dispatch_event_action(selector.as_ref(), event_type.as_ref())
+  }
+
+  #[track_caller]
+  fn dispatch_event_action(
     &self,
     selector: &str,
     event_type: &str,
@@ -375,6 +488,14 @@ impl Frame {
   #[track_caller]
   pub fn text_content(
     &self,
+    selector: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, Option<String>> {
+    self.text_content_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn text_content_action(
+    &self,
     selector: &str,
   ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, Option<String>> {
     self.selector_read(selector, |locator, timeout| {
@@ -390,6 +511,14 @@ impl Frame {
   #[track_caller]
   pub fn inner_text(
     &self,
+    selector: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, String> {
+    self.inner_text_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn inner_text_action(
+    &self,
     selector: &str,
   ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, String> {
     self.selector_read(selector, |locator, timeout| {
@@ -404,6 +533,14 @@ impl Frame {
   /// As [`Self::text_content`].
   #[track_caller]
   pub fn inner_html(
+    &self,
+    selector: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, String> {
+    self.inner_html_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn inner_html_action(
     &self,
     selector: &str,
   ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, String> {
@@ -421,6 +558,15 @@ impl Frame {
   #[track_caller]
   pub fn get_attribute(
     &self,
+    selector: impl AsRef<str>,
+    name: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, Option<String>> {
+    self.get_attribute_action(selector.as_ref(), name.as_ref())
+  }
+
+  #[track_caller]
+  fn get_attribute_action(
+    &self,
     selector: &str,
     name: &str,
   ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, Option<String>> {
@@ -437,6 +583,14 @@ impl Frame {
   /// As [`Self::text_content`].
   #[track_caller]
   pub fn input_value(
+    &self,
+    selector: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, String> {
+    self.input_value_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn input_value_action(
     &self,
     selector: &str,
   ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, String> {
@@ -456,6 +610,14 @@ impl Frame {
   #[track_caller]
   pub fn is_visible(
     &self,
+    selector: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, bool> {
+    self.is_visible_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn is_visible_action(
+    &self,
     selector: &str,
   ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, bool> {
     self.selector_read(selector, |locator, _| {
@@ -469,7 +631,18 @@ impl Frame {
   ///
   /// As [`Self::is_visible`].
   #[track_caller]
-  pub fn is_hidden(&self, selector: &str) -> crate::action::Action<'static, crate::options::SelectorReadOptions, bool> {
+  pub fn is_hidden(
+    &self,
+    selector: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, bool> {
+    self.is_hidden_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn is_hidden_action(
+    &self,
+    selector: &str,
+  ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, bool> {
     self.selector_read(selector, |locator, _| {
       Box::pin(async move { locator.is_visible_impl().await.map(|v| !v) })
     })
@@ -482,6 +655,14 @@ impl Frame {
   /// As [`Self::text_content`].
   #[track_caller]
   pub fn is_enabled(
+    &self,
+    selector: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, bool> {
+    self.is_enabled_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn is_enabled_action(
     &self,
     selector: &str,
   ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, bool> {
@@ -498,6 +679,14 @@ impl Frame {
   #[track_caller]
   pub fn is_disabled(
     &self,
+    selector: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, bool> {
+    self.is_disabled_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn is_disabled_action(
+    &self,
     selector: &str,
   ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, bool> {
     self.selector_read(selector, |locator, timeout| {
@@ -513,6 +702,14 @@ impl Frame {
   #[track_caller]
   pub fn is_editable(
     &self,
+    selector: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, bool> {
+    self.is_editable_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn is_editable_action(
+    &self,
     selector: &str,
   ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, bool> {
     self.selector_read(selector, |locator, timeout| {
@@ -527,6 +724,14 @@ impl Frame {
   /// As [`Self::text_content`].
   #[track_caller]
   pub fn is_checked(
+    &self,
+    selector: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, bool> {
+    self.is_checked_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn is_checked_action(
     &self,
     selector: &str,
   ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, bool> {

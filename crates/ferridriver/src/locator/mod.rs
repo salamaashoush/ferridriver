@@ -594,7 +594,8 @@ impl Locator {
   /// Playwright: `locator.describe(description: string): Locator`
   /// (`/tmp/playwright/packages/playwright-core/src/client/locator.ts`).
   #[must_use]
-  pub fn describe(&self, description: &str) -> Locator {
+  pub fn describe(&self, description: impl AsRef<str>) -> Locator {
+    let description = description.as_ref();
     self.chain(&format!("internal:describe={}", json_quote(description)))
   }
 
@@ -860,7 +861,8 @@ impl Locator {
   ///
   /// Equivalent to Playwright's `locator.frameLocator(selector)`.
   #[must_use]
-  pub fn frame_locator(&self, selector: &str) -> FrameLocator {
+  pub fn frame_locator(&self, selector: impl AsRef<str>) -> FrameLocator {
+    let selector = selector.as_ref();
     let frame_selector = if self.selector.is_empty() {
       selector.to_string()
     } else {

@@ -20,13 +20,15 @@ impl Page {
   // context; Page never constructs Locators directly.
 
   #[must_use]
-  pub fn locator(&self, selector: &str) -> Locator {
+  pub fn locator(&self, selector: impl AsRef<str>) -> Locator {
+    let selector = selector.as_ref();
     self.main_frame().locator(selector)
   }
 
   /// [`Self::locator`] with Playwright's `LocatorOptions` filter bag.
   #[must_use]
-  pub fn locator_with(&self, selector: &str, options: &crate::options::FilterOptions) -> Locator {
+  pub fn locator_with(&self, selector: impl AsRef<str>, options: &crate::options::FilterOptions) -> Locator {
+    let selector = selector.as_ref();
     self.main_frame().locator_with(selector, options)
   }
 
@@ -92,15 +94,19 @@ impl Page {
   /// Playwright: `page.frameLocator(selector?: string): FrameLocator`,
   /// [`crate::frame::Frame::frame_locator`] on the main frame.
   #[must_use]
-  pub fn frame_locator<'a>(&self, selector: impl Into<Option<&'a str>>) -> crate::locator::FrameLocator {
+  pub fn frame_locator(
+    &self,
+    selector: impl Into<crate::options::FrameLocatorSelector>,
+  ) -> crate::locator::FrameLocator {
     self.main_frame().frame_locator(selector)
   }
 
   /// Playwright: `page.getByRef(ref: string): Locator` — the element an
   /// AI-mode aria snapshot labelled `[ref=<ref>]`.
   #[must_use]
-  pub fn get_by_ref(&self, aria_ref: &str) -> Locator {
-    self.locator(&format!("aria-ref={aria_ref}"))
+  pub fn get_by_ref(&self, aria_ref: impl AsRef<str>) -> Locator {
+    let aria_ref = aria_ref.as_ref();
+    self.locator(format!("aria-ref={aria_ref}"))
   }
 
   // ── Handle materialisation (Playwright `page.$` / `page.$$`) ─────
@@ -128,6 +134,15 @@ impl Page {
   /// does not match any element returns `Ok(None)`.
   #[track_caller]
   pub fn query_selector(
+    &self,
+    selector: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::QuerySelectorOptions, Option<crate::element_handle::ElementHandle>>
+  {
+    self.query_selector_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn query_selector_action(
     &self,
     selector: &str,
   ) -> crate::action::Action<'static, crate::options::QuerySelectorOptions, Option<crate::element_handle::ElementHandle>>
@@ -158,7 +173,14 @@ impl Page {
   ///
   /// Returns an error on selector parse failure, protocol error, or
   /// if a match cannot be resolved (e.g. the DOM changed mid-iteration).
-  pub async fn query_selector_all(&self, selector: &str) -> Result<Vec<crate::element_handle::ElementHandle>> {
+  pub async fn query_selector_all(
+    &self,
+    selector: impl AsRef<str>,
+  ) -> Result<Vec<crate::element_handle::ElementHandle>> {
+    self.query_selector_all_named(selector.as_ref()).await
+  }
+
+  async fn query_selector_all_named(&self, selector: &str) -> Result<Vec<crate::element_handle::ElementHandle>> {
     let matches = crate::selectors::query_all(&self.shared.inner, selector, None).await?;
     let count = matches.len();
     let mut handles = Vec::with_capacity(count);
@@ -188,9 +210,11 @@ impl Page {
   #[track_caller]
   pub fn eval_on_selector<'a, T: serde::de::DeserializeOwned + 'a>(
     &self,
-    selector: &str,
-    fn_source: &str,
+    selector: impl AsRef<str>,
+    fn_source: impl AsRef<str>,
   ) -> Action<'a, PageCall, T> {
+    let selector = selector.as_ref();
+    let fn_source = fn_source.as_ref();
     let page = self.clone();
     let (selector, fn_source) = (selector.to_string(), fn_source.to_string());
     crate::evaluate::call_for(move |arg, ()| async move {
@@ -232,9 +256,11 @@ impl Page {
   #[track_caller]
   pub fn eval_on_selector_all<'a, T: serde::de::DeserializeOwned + 'a>(
     &self,
-    selector: &str,
-    fn_source: &str,
+    selector: impl AsRef<str>,
+    fn_source: impl AsRef<str>,
   ) -> Action<'a, PageCall, T> {
+    let selector = selector.as_ref();
+    let fn_source = fn_source.as_ref();
     let page = self.clone();
     let (selector, fn_source) = (selector.to_string(), fn_source.to_string());
     crate::evaluate::call_for(move |arg, ()| async move {
@@ -310,7 +336,11 @@ impl Page {
   ///
   /// See [`crate::frame::Frame::evaluate`].
   #[track_caller]
-  pub fn evaluate<'a, T: serde::de::DeserializeOwned + 'a>(&self, fn_source: &str) -> Action<'a, PageCall, T> {
+  pub fn evaluate<'a, T: serde::de::DeserializeOwned + 'a>(
+    &self,
+    fn_source: impl AsRef<str>,
+  ) -> Action<'a, PageCall, T> {
+    let fn_source = fn_source.as_ref();
     let page = self.clone();
     let fn_source = fn_source.to_string();
     crate::evaluate::call_for(move |arg, ()| async move { page.evaluate_serialized(&fn_source, arg, None).await })
@@ -521,7 +551,12 @@ impl Page {
   ///
   /// See [`crate::frame::Frame::evaluate_handle`].
   #[track_caller]
-  pub fn evaluate_handle(&self, fn_source: &str) -> Action<'static, PageCall, crate::js_handle::JSHandle> {
+  pub fn evaluate_handle(&self, fn_source: impl AsRef<str>) -> Action<'static, PageCall, crate::js_handle::JSHandle> {
+    self.evaluate_handle_action(fn_source.as_ref())
+  }
+
+  #[track_caller]
+  fn evaluate_handle_action(&self, fn_source: &str) -> Action<'static, PageCall, crate::js_handle::JSHandle> {
     let page = self.clone();
     let fn_source = fn_source.to_string();
     crate::evaluate::call(move |arg, ()| async move { page.evaluate_handle_serialized(&fn_source, arg, None).await })

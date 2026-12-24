@@ -24,7 +24,11 @@ impl<'a> Keyboard<'a> {
   ///
   /// Returns an error for a key the US layout does not have, or if the
   /// key down dispatch fails.
-  pub async fn down(&self, key: &str) -> Result<()> {
+  pub async fn down(&self, key: impl AsRef<str>) -> Result<()> {
+    self.down_named(key.as_ref()).await
+  }
+
+  async fn down_named(&self, key: &str) -> Result<()> {
     self
       .page
       .traced_as(
@@ -41,7 +45,11 @@ impl<'a> Keyboard<'a> {
   /// # Errors
   ///
   /// Returns an error if the key up dispatch fails.
-  pub async fn up(&self, key: &str) -> Result<()> {
+  pub async fn up(&self, key: impl AsRef<str>) -> Result<()> {
+    self.up_named(key.as_ref()).await
+  }
+
+  async fn up_named(&self, key: &str) -> Result<()> {
     self
       .page
       .traced_as(
@@ -62,7 +70,12 @@ impl<'a> Keyboard<'a> {
   ///
   /// Returns an error if the key press dispatch fails.
   #[track_caller]
-  pub fn press(&self, key: &str) -> crate::action::Action<'a, KeyboardPressOptions, ()> {
+  pub fn press(&self, key: impl AsRef<str>) -> crate::action::Action<'a, KeyboardPressOptions, ()> {
+    self.press_action(key.as_ref())
+  }
+
+  #[track_caller]
+  fn press_action(&self, key: &str) -> crate::action::Action<'a, KeyboardPressOptions, ()> {
     let page = self.page;
     let key = key.to_string();
     crate::action::Action::new(move |opts| Box::pin(async move { Self { page }.press_impl(&key, Some(opts)).await }))
@@ -100,7 +113,12 @@ impl<'a> Keyboard<'a> {
   ///
   /// Returns an error if the typing dispatch fails.
   #[track_caller]
-  pub fn r#type(&self, text: &str) -> crate::action::Action<'a, KeyboardTypeOptions, ()> {
+  pub fn r#type(&self, text: impl AsRef<str>) -> crate::action::Action<'a, KeyboardTypeOptions, ()> {
+    self.type_action(text.as_ref())
+  }
+
+  #[track_caller]
+  fn type_action(&self, text: &str) -> crate::action::Action<'a, KeyboardTypeOptions, ()> {
     let page = self.page;
     let text = text.to_string();
     crate::action::Action::new(move |opts| Box::pin(async move { Self { page }.type_impl(&text, Some(opts)).await }))
@@ -145,7 +163,11 @@ impl<'a> Keyboard<'a> {
   /// # Errors
   ///
   /// Returns an error if the text insertion fails.
-  pub async fn insert_text(&self, text: &str) -> Result<()> {
+  pub async fn insert_text(&self, text: impl AsRef<str>) -> Result<()> {
+    self.insert_text_named(text.as_ref()).await
+  }
+
+  async fn insert_text_named(&self, text: &str) -> Result<()> {
     self
       .page
       .traced_as(

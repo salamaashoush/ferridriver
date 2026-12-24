@@ -228,7 +228,19 @@ impl Page {
   /// # Errors
   ///
   /// Page-side exception or protocol failure.
-  pub async fn web_storage_get_item(&self, kind: crate::options::WebStorageKind, name: &str) -> Result<Option<String>> {
+  pub async fn web_storage_get_item(
+    &self,
+    kind: crate::options::WebStorageKind,
+    name: impl AsRef<str>,
+  ) -> Result<Option<String>> {
+    self.web_storage_get_item_named(kind, name.as_ref()).await
+  }
+
+  async fn web_storage_get_item_named(
+    &self,
+    kind: crate::options::WebStorageKind,
+    name: &str,
+  ) -> Result<Option<String>> {
     let storage = web_storage_global(kind);
     let expr = format!("{storage}.getItem({})", web_storage_js_string(name));
     let value = self
@@ -246,6 +258,17 @@ impl Page {
   ///
   /// Page-side exception (e.g. quota exceeded) or protocol failure.
   pub async fn web_storage_set_item(
+    &self,
+    kind: crate::options::WebStorageKind,
+    name: impl AsRef<str>,
+    value: impl AsRef<str>,
+  ) -> Result<()> {
+    self
+      .web_storage_set_item_named(kind, name.as_ref(), value.as_ref())
+      .await
+  }
+
+  async fn web_storage_set_item_named(
     &self,
     kind: crate::options::WebStorageKind,
     name: &str,
@@ -268,7 +291,15 @@ impl Page {
   /// # Errors
   ///
   /// Page-side exception or protocol failure.
-  pub async fn web_storage_remove_item(&self, kind: crate::options::WebStorageKind, name: &str) -> Result<()> {
+  pub async fn web_storage_remove_item(
+    &self,
+    kind: crate::options::WebStorageKind,
+    name: impl AsRef<str>,
+  ) -> Result<()> {
+    self.web_storage_remove_item_named(kind, name.as_ref()).await
+  }
+
+  async fn web_storage_remove_item_named(&self, kind: crate::options::WebStorageKind, name: &str) -> Result<()> {
     let storage = web_storage_global(kind);
     let expr = format!("{storage}.removeItem({})", web_storage_js_string(name));
     self

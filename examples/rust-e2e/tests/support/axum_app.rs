@@ -226,7 +226,7 @@ async fn adds_todo_via_ui_verifies_api_and_in_process_state(
   todo_app: &TodoApp,
 ) -> ferridriver_test::Result<()> {
   step("add a todo through the browser UI", async {
-    page.goto(&todo_app.url("/")).await?;
+    page.goto(todo_app.url("/")).await?;
     expect(page.get_by_role("heading")).to_have_text("Axum Todos").await?;
     page.locator("#todo-title").fill("Ship Rust E2E").timeout(2_000).await?;
     page.get_by_role("button").name("Add").click().await?;
@@ -273,7 +273,7 @@ async fn seeds_via_api_navigates_and_intercepts_json_route(
   let seeded: Todo = created.json()?;
 
   // SSR renders the seeded todo immediately on initial page load.
-  page.goto(&todo_app.url("/")).await?;
+  page.goto(todo_app.url("/")).await?;
   let link = page.get_by_role("link").name(&seeded.title);
   expect(&link).timeout(2_000).to_be_visible().await?;
   link.click().await?;

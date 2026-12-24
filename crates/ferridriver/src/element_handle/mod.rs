@@ -283,7 +283,11 @@ impl ElementHandle {
   /// # Errors
   ///
   /// See [`Self::inner_html`].
-  pub async fn get_attribute(&self, name: &str) -> Result<Option<String>> {
+  pub async fn get_attribute(&self, name: impl AsRef<str>) -> Result<Option<String>> {
+    self.get_attribute_named(name.as_ref()).await
+  }
+
+  async fn get_attribute_named(&self, name: &str) -> Result<Option<String>> {
     self.ensure_live()?;
     // Inline the attribute name as a JSON-escaped literal so special
     // characters (quotes, colons) don't break the function source.
@@ -472,7 +476,11 @@ impl ElementHandle {
   ///
   /// See [`JSHandle::evaluate`].
   #[track_caller]
-  pub fn evaluate<'a, T: serde::de::DeserializeOwned + 'a>(&self, fn_source: &str) -> Action<'a, PageCall, T> {
+  pub fn evaluate<'a, T: serde::de::DeserializeOwned + 'a>(
+    &self,
+    fn_source: impl AsRef<str>,
+  ) -> Action<'a, PageCall, T> {
+    let fn_source = fn_source.as_ref();
     self.js_handle.evaluate(fn_source)
   }
 
@@ -484,7 +492,12 @@ impl ElementHandle {
   ///
   /// See [`JSHandle::evaluate`].
   #[track_caller]
-  pub fn evaluate_handle(&self, fn_source: &str) -> Action<'static, PageCall, JSHandle> {
+  pub fn evaluate_handle(&self, fn_source: impl AsRef<str>) -> Action<'static, PageCall, JSHandle> {
+    self.evaluate_handle_action(fn_source.as_ref())
+  }
+
+  #[track_caller]
+  fn evaluate_handle_action(&self, fn_source: &str) -> Action<'static, PageCall, JSHandle> {
     self.js_handle.evaluate_handle(fn_source)
   }
 
@@ -503,9 +516,11 @@ impl ElementHandle {
   #[track_caller]
   pub fn eval_on_selector<'a, T: serde::de::DeserializeOwned + 'a>(
     &self,
-    selector: &str,
-    fn_source: &str,
+    selector: impl AsRef<str>,
+    fn_source: impl AsRef<str>,
   ) -> Action<'a, PageCall, T> {
+    let selector = selector.as_ref();
+    let fn_source = fn_source.as_ref();
     let element = self.clone();
     let (selector, fn_source) = (selector.to_string(), fn_source.to_string());
     crate::evaluate::call_for(move |arg, ()| async move {
@@ -561,9 +576,11 @@ impl ElementHandle {
   #[track_caller]
   pub fn eval_on_selector_all<'a, T: serde::de::DeserializeOwned + 'a>(
     &self,
-    selector: &str,
-    fn_source: &str,
+    selector: impl AsRef<str>,
+    fn_source: impl AsRef<str>,
   ) -> Action<'a, PageCall, T> {
+    let selector = selector.as_ref();
+    let fn_source = fn_source.as_ref();
     let element = self.clone();
     let (selector, fn_source) = (selector.to_string(), fn_source.to_string());
     crate::evaluate::call_for(move |arg, ()| async move {
@@ -610,7 +627,11 @@ impl ElementHandle {
   ///
   /// Returns [`FerriError::Evaluation`] / backend error on protocol
   /// failure; the disposed-handle error when [`Self::is_disposed`].
-  pub async fn query_selector(&self, selector: &str) -> Result<Option<ElementHandle>> {
+  pub async fn query_selector(&self, selector: impl AsRef<str>) -> Result<Option<ElementHandle>> {
+    self.query_selector_named(selector.as_ref()).await
+  }
+
+  async fn query_selector_named(&self, selector: &str) -> Result<Option<ElementHandle>> {
     self.ensure_live()?;
     let sel_escaped = serde_json::to_string(selector)
       .map_err(|e| FerriError::Backend(format!("query_selector selector escape: {e}")))?;
@@ -638,7 +659,11 @@ impl ElementHandle {
   ///
   /// Returns [`FerriError::Evaluation`] / backend error on protocol
   /// failure; the disposed-handle error when [`Self::is_disposed`].
-  pub async fn query_selector_all(&self, selector: &str) -> Result<Vec<ElementHandle>> {
+  pub async fn query_selector_all(&self, selector: impl AsRef<str>) -> Result<Vec<ElementHandle>> {
+    self.query_selector_all_named(selector.as_ref()).await
+  }
+
+  async fn query_selector_all_named(&self, selector: &str) -> Result<Vec<ElementHandle>> {
     self.ensure_live()?;
     let sel_escaped = serde_json::to_string(selector)
       .map_err(|e| FerriError::Backend(format!("query_selector_all selector escape: {e}")))?;
@@ -917,6 +942,14 @@ impl ElementHandle {
   /// the selector matching.
   #[track_caller]
   pub fn wait_for_selector(
+    &self,
+    selector: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::TimeoutOptions, Option<ElementHandle>> {
+    self.wait_for_selector_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn wait_for_selector_action(
     &self,
     selector: &str,
   ) -> crate::action::Action<'static, crate::options::TimeoutOptions, Option<ElementHandle>> {

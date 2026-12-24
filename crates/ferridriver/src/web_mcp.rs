@@ -109,6 +109,15 @@ impl WebMcp {
   /// result.
   pub async fn call_tool(
     &self,
+    name: impl AsRef<str>,
+    input: SerializedArgument,
+    options: WebMcpOptions,
+  ) -> Result<SerializedValue> {
+    self.call_tool_named(name.as_ref(), input, options).await
+  }
+
+  async fn call_tool_named(
+    &self,
     name: &str,
     input: SerializedArgument,
     options: WebMcpOptions,
@@ -161,7 +170,11 @@ impl WebMcp {
   /// # Errors
   /// Times out when no such tool appears, naming the reason when the document
   /// has no `WebMCP` at all; a detached frame rejects at once.
-  pub async fn wait_for_tool(&self, name: &str, options: WebMcpOptions) -> Result<WebMcpTool> {
+  pub async fn wait_for_tool(&self, name: impl AsRef<str>, options: WebMcpOptions) -> Result<WebMcpTool> {
+    self.wait_for_tool_named(name.as_ref(), options).await
+  }
+
+  async fn wait_for_tool_named(&self, name: &str, options: WebMcpOptions) -> Result<WebMcpTool> {
     let timeout = options.timeout.unwrap_or_else(|| self.frame.page().default_timeout());
     self
       .frame

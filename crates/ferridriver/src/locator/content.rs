@@ -175,6 +175,14 @@ impl Locator {
   #[track_caller]
   pub fn get_attribute(
     &self,
+    name: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::TimeoutOptions, Option<String>> {
+    self.get_attribute_action(name.as_ref())
+  }
+
+  #[track_caller]
+  fn get_attribute_action(
+    &self,
     name: &str,
   ) -> crate::action::Action<'static, crate::options::TimeoutOptions, Option<String>> {
     let locator = self.clone();
@@ -328,7 +336,11 @@ impl Locator {
   /// # Errors
   ///
   /// Selector parsing, a malformed template, or JS evaluation failure.
-  pub async fn match_aria_snapshot(&self, expected_yaml: &str, is_not: bool) -> Result<AriaSnapshotMatch> {
+  pub async fn match_aria_snapshot(&self, expected_yaml: impl AsRef<str>, is_not: bool) -> Result<AriaSnapshotMatch> {
+    self.match_aria_snapshot_named(expected_yaml.as_ref(), is_not).await
+  }
+
+  async fn match_aria_snapshot_named(&self, expected_yaml: &str, is_not: bool) -> Result<AriaSnapshotMatch> {
     let (rframe, _) = self.resolved().await?;
     let inner = rframe.page().inner();
     let frame_id = (!rframe.is_main_frame()).then(|| rframe.id().to_string());
@@ -472,8 +484,9 @@ impl Locator {
   #[track_caller]
   pub fn evaluate<'a, T: serde::de::DeserializeOwned + 'a>(
     &self,
-    fn_source: &str,
+    fn_source: impl AsRef<str>,
   ) -> Action<'a, PageCall<EvaluateOptions>, T> {
+    let fn_source = fn_source.as_ref();
     let locator = self.clone();
     let fn_source = fn_source.to_string();
     crate::evaluate::call_for(move |arg, options| async move {
@@ -540,7 +553,12 @@ impl Locator {
   /// [`crate::error::FerriError::timeout`] if the function never returns
   /// truthy within the timeout, and at once what the function threw.
   #[track_caller]
-  pub fn wait_for_function(&self, fn_source: &str) -> Action<'static, PageCall<EvaluateOptions>, ()> {
+  pub fn wait_for_function(&self, fn_source: impl AsRef<str>) -> Action<'static, PageCall<EvaluateOptions>, ()> {
+    self.wait_for_function_action(fn_source.as_ref())
+  }
+
+  #[track_caller]
+  fn wait_for_function_action(&self, fn_source: &str) -> Action<'static, PageCall<EvaluateOptions>, ()> {
     let locator = self.clone();
     let fn_source = fn_source.to_string();
     crate::evaluate::call(move |arg, options: EvaluateOptions| async move {
@@ -616,7 +634,12 @@ impl Locator {
   ///
   /// See [`Self::evaluate`].
   #[track_caller]
-  pub fn evaluate_handle(&self, fn_source: &str) -> Action<'static, PageCall<EvaluateOptions>, JSHandle> {
+  pub fn evaluate_handle(&self, fn_source: impl AsRef<str>) -> Action<'static, PageCall<EvaluateOptions>, JSHandle> {
+    self.evaluate_handle_action(fn_source.as_ref())
+  }
+
+  #[track_caller]
+  fn evaluate_handle_action(&self, fn_source: &str) -> Action<'static, PageCall<EvaluateOptions>, JSHandle> {
     let locator = self.clone();
     let fn_source = fn_source.to_string();
     crate::evaluate::call(move |arg, options| async move {
@@ -687,7 +710,11 @@ impl Locator {
   ///
   /// Forwards page-side evaluate error.
   #[track_caller]
-  pub fn evaluate_all<'a, T: serde::de::DeserializeOwned + 'a>(&self, fn_source: &str) -> Action<'a, PageCall, T> {
+  pub fn evaluate_all<'a, T: serde::de::DeserializeOwned + 'a>(
+    &self,
+    fn_source: impl AsRef<str>,
+  ) -> Action<'a, PageCall, T> {
+    let fn_source = fn_source.as_ref();
     let locator = self.clone();
     let fn_source = fn_source.to_string();
     crate::evaluate::call_for(

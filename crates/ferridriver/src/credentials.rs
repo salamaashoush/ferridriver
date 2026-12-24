@@ -227,7 +227,11 @@ impl Credentials {
   ///
   /// Returns an error if `signCount` is out of range or a key cannot be
   /// generated.
-  pub async fn create(&self, rp_id: &str, options: CredentialCreateOptions) -> Result<VirtualCredential> {
+  pub async fn create(&self, rp_id: impl AsRef<str>, options: CredentialCreateOptions) -> Result<VirtualCredential> {
+    self.create_named(rp_id.as_ref(), options).await
+  }
+
+  async fn create_named(&self, rp_id: &str, options: CredentialCreateOptions) -> Result<VirtualCredential> {
     let requested = options.sign_count.unwrap_or(0);
     let sign_count = u32::try_from(requested).map_err(|_| {
       FerriError::invalid_argument(
@@ -277,7 +281,8 @@ impl Credentials {
   }
 
   /// Playwright: `credentials.delete(id)`.
-  pub async fn delete(&self, id: &str) {
+  pub async fn delete(&self, id: impl AsRef<str>) {
+    let id = id.as_ref();
     self.store().await.records().retain(|r| r.credential.id != id);
   }
 

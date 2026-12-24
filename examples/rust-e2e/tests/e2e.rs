@@ -92,7 +92,7 @@ async fn captures_console_from_click(page: &Page) -> ferridriver_test::Result<()
 /// Parameterized rows with readable names and `&Page` injection.
 #[ferritest_each(data = ["alice length" => ("alice", 5), "bob length" => ("bob", 3)])]
 async fn name_lengths(page: &Page, name: &str, len: usize) -> ferridriver_test::Result<()> {
-  page.goto(&format!("data:text/html,<p>{name}</p>")).await?;
+  page.goto(format!("data:text/html,<p>{name}</p>")).await?;
   let text: String = page.locator("p").evaluate("el => el.textContent").await?;
   assert_eq!(text.len(), len);
   Ok(())

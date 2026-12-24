@@ -48,7 +48,7 @@ async fn read_as_served(
       page
         .route(format!("{ORIGIN}/**"), serving(document_type, sheet_type))
         .await?;
-      page.goto(&format!("{ORIGIN}/")).await?;
+      page.goto(format!("{ORIGIN}/")).await?;
       let read = page
         .evaluate_serialized(READING, SerializedArgument::default(), Some(true))
         .await?

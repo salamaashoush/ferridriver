@@ -131,7 +131,8 @@ impl Frame {
   /// (`/tmp/playwright/packages/playwright-core/src/client/frame.ts:324`).
   /// The options-bag form is [`Self::locator_with`].
   #[must_use]
-  pub fn locator(&self, selector: &str) -> Locator {
+  pub fn locator(&self, selector: impl AsRef<str>) -> Locator {
+    let selector = selector.as_ref();
     Locator::new(self.clone(), selector.to_string())
   }
 
@@ -153,7 +154,8 @@ impl Frame {
   /// [`Self::locator`] with Playwright's `LocatorOptions` filter bag
   /// (including `visible`).
   #[must_use]
-  pub fn locator_with(&self, selector: &str, options: &crate::options::FilterOptions) -> Locator {
+  pub fn locator_with(&self, selector: impl AsRef<str>, options: &crate::options::FilterOptions) -> Locator {
+    let selector = selector.as_ref();
     self.locator(selector).filter_with(options)
   }
 
@@ -255,9 +257,13 @@ impl Frame {
   /// without one, whichever frame in this frame's subtree (this one
   /// included) the eventual locator matches in.
   #[must_use]
-  pub fn frame_locator<'a>(&self, selector: impl Into<Option<&'a str>>) -> crate::locator::FrameLocator {
-    let selector = selector.into().unwrap_or(crate::locator::ANY_FRAME);
-    crate::locator::FrameLocator::for_iframe_in(self.clone(), selector.to_string())
+  pub fn frame_locator(
+    &self,
+    selector: impl Into<crate::options::FrameLocatorSelector>,
+  ) -> crate::locator::FrameLocator {
+    let selector = selector.into().0;
+    let selector = selector.unwrap_or_else(|| crate::locator::ANY_FRAME.to_owned());
+    crate::locator::FrameLocator::for_iframe_in(self.clone(), selector)
   }
 
   /// Playwright: `frame.$(selector, options?: { strict?: boolean }):
@@ -272,6 +278,15 @@ impl Frame {
   /// one element under strict mode, or the query fails.
   #[track_caller]
   pub fn query_selector(
+    &self,
+    selector: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::QuerySelectorOptions, Option<crate::element_handle::ElementHandle>>
+  {
+    self.query_selector_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn query_selector_action(
     &self,
     selector: &str,
   ) -> crate::action::Action<'static, crate::options::QuerySelectorOptions, Option<crate::element_handle::ElementHandle>>
@@ -311,7 +326,14 @@ impl Frame {
   /// # Errors
   ///
   /// Returns an error if the selector does not parse or the query fails.
-  pub async fn query_selector_all(&self, selector: &str) -> Result<Vec<crate::element_handle::ElementHandle>> {
+  pub async fn query_selector_all(
+    &self,
+    selector: impl AsRef<str>,
+  ) -> Result<Vec<crate::element_handle::ElementHandle>> {
+    self.query_selector_all_named(selector.as_ref()).await
+  }
+
+  async fn query_selector_all_named(&self, selector: &str) -> Result<Vec<crate::element_handle::ElementHandle>> {
     self
       .page
       .traced_as(
@@ -356,7 +378,8 @@ impl Frame {
   /// # Errors
   ///
   /// Returns an error if the selector does not parse or JS evaluation fails.
-  pub async fn highlight(&self, selector: &str, style: Option<&str>) -> Result<()> {
+  pub async fn highlight(&self, selector: impl AsRef<str>, style: Option<&str>) -> Result<()> {
+    let selector = selector.as_ref();
     self
       .page
       .add_highlight(Arc::clone(&self.id), selector, style.map(str::to_string))
@@ -369,7 +392,8 @@ impl Frame {
   /// # Errors
   ///
   /// Returns an error if JS evaluation fails.
-  pub async fn hide_highlight(&self, selector: &str) -> Result<()> {
+  pub async fn hide_highlight(&self, selector: impl AsRef<str>) -> Result<()> {
+    let selector = selector.as_ref();
     self.page.remove_highlight(&self.id, selector).await
   }
 
@@ -406,10 +430,12 @@ impl Frame {
   /// element validation fails or atomic filling fails.
   pub async fn fill_secret(
     &self,
-    selector: &str,
-    secret_name: &str,
+    selector: impl AsRef<str>,
+    secret_name: impl AsRef<str>,
     store: &crate::secret_fill::ScopedSecretStore,
   ) -> std::result::Result<(), crate::secret_fill::SecretFillError> {
+    let selector = selector.as_ref();
+    let secret_name = secret_name.as_ref();
     crate::secret_fill::fill_secret_in_frame(self, selector, secret_name, store).await
   }
 
@@ -422,10 +448,12 @@ impl Frame {
   /// validation, or atomic filling fails.
   pub async fn fill_totp(
     &self,
-    selector: &str,
-    secret_name: &str,
+    selector: impl AsRef<str>,
+    secret_name: impl AsRef<str>,
     store: &crate::secret_fill::ScopedSecretStore,
   ) -> std::result::Result<(), crate::secret_fill::SecretFillError> {
+    let selector = selector.as_ref();
+    let secret_name = secret_name.as_ref();
     crate::secret_fill::fill_totp_in_frame(self, selector, secret_name, store).await
   }
 
@@ -439,10 +467,12 @@ impl Frame {
   /// registered, validation fails, fetching fails, or atomic filling fails.
   pub async fn fill_otp(
     &self,
-    selector: &str,
-    otp_name: &str,
+    selector: impl AsRef<str>,
+    otp_name: impl AsRef<str>,
     store: &crate::secret_fill::ScopedSecretStore,
   ) -> std::result::Result<(), crate::secret_fill::SecretFillError> {
+    let selector = selector.as_ref();
+    let otp_name = otp_name.as_ref();
     crate::secret_fill::fill_otp_in_frame(self, selector, otp_name, store).await
   }
 
@@ -457,11 +487,13 @@ impl Frame {
   /// or atomic filling fails.
   pub async fn fill_otp_with(
     &self,
-    selector: &str,
-    otp_name: &str,
+    selector: impl AsRef<str>,
+    otp_name: impl AsRef<str>,
     provider: &dyn crate::secret_fill::OtpProvider,
     store: &crate::secret_fill::ScopedSecretStore,
   ) -> std::result::Result<(), crate::secret_fill::SecretFillError> {
+    let selector = selector.as_ref();
+    let otp_name = otp_name.as_ref();
     crate::secret_fill::fill_otp_with_provider_in_frame(self, selector, otp_name, provider, store).await
   }
 }

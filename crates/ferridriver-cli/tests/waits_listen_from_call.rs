@@ -82,7 +82,7 @@ fn check(missed: &mut Vec<String>, surface: &str, outcome: anyhow::Result<()>) {
 async fn waits_listen_from_the_call(browser: ferridriver::Browser) -> anyhow::Result<()> {
   let origin = serve()?;
   let page = browser.new_page().await?;
-  page.goto(&format!("{origin}/")).await?;
+  page.goto(format!("{origin}/")).await?;
   let mut missed = Box::pin(event_waits(&page, &origin)).await?;
   missed.extend(Box::pin(claims_and_contexts(&browser, &page)).await?);
   browser.close().await?;
@@ -143,7 +143,7 @@ async fn event_waits(page: &Page, origin: &str) -> anyhow::Result<Vec<String>> {
       timeout: Some(WAIT),
       ..Default::default()
     });
-  page.goto(&format!("{origin}/?next")).await?;
+  page.goto(format!("{origin}/?next")).await?;
   check(
     &mut missed,
     "Page::wait_for_event(Load)",

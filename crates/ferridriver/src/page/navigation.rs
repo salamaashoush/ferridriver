@@ -21,7 +21,15 @@ impl Page {
   ///
   /// Returns an error if the navigation fails or the wait condition times out.
   #[track_caller]
-  pub fn goto(&self, url: &str) -> crate::action::Action<'static, GotoOptions, Option<crate::network::Response>> {
+  pub fn goto(
+    &self,
+    url: impl AsRef<str>,
+  ) -> crate::action::Action<'static, GotoOptions, Option<crate::network::Response>> {
+    self.goto_action(url.as_ref())
+  }
+
+  #[track_caller]
+  fn goto_action(&self, url: &str) -> crate::action::Action<'static, GotoOptions, Option<crate::network::Response>> {
     let page = self.clone();
     let url = url.to_string();
     crate::action::Action::new(move |opts| Box::pin(async move { page.goto_impl(&url, opts).await }))
@@ -363,7 +371,15 @@ impl Page {
   /// Returns an error if the content cannot be set or the document does
   /// not reach `waitUntil` in time.
   #[track_caller]
-  pub fn set_content(&self, html: &str) -> crate::action::Action<'static, crate::options::SetContentOptions, ()> {
+  pub fn set_content(
+    &self,
+    html: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::SetContentOptions, ()> {
+    self.set_content_action(html.as_ref())
+  }
+
+  #[track_caller]
+  fn set_content_action(&self, html: &str) -> crate::action::Action<'static, crate::options::SetContentOptions, ()> {
     let page = self.clone();
     let html = html.to_string();
     crate::action::Action::new(move |opts| {
@@ -396,6 +412,14 @@ impl Page {
   #[track_caller]
   pub fn text_content(
     &self,
+    selector: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, Option<String>> {
+    self.text_content_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn text_content_action(
+    &self,
     selector: &str,
   ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, Option<String>> {
     self.main_frame().text_content(selector)
@@ -408,6 +432,14 @@ impl Page {
   /// Returns an error if the element is not found.
   #[track_caller]
   pub fn inner_text(
+    &self,
+    selector: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, String> {
+    self.inner_text_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn inner_text_action(
     &self,
     selector: &str,
   ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, String> {
@@ -422,6 +454,14 @@ impl Page {
   #[track_caller]
   pub fn inner_html(
     &self,
+    selector: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, String> {
+    self.inner_html_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn inner_html_action(
+    &self,
     selector: &str,
   ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, String> {
     self.main_frame().inner_html(selector)
@@ -434,6 +474,15 @@ impl Page {
   /// Returns an error if the element is not found.
   #[track_caller]
   pub fn get_attribute(
+    &self,
+    selector: impl AsRef<str>,
+    name: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, Option<String>> {
+    self.get_attribute_action(selector.as_ref(), name.as_ref())
+  }
+
+  #[track_caller]
+  fn get_attribute_action(
     &self,
     selector: &str,
     name: &str,
@@ -448,6 +497,14 @@ impl Page {
   /// Returns an error if the element is not found.
   #[track_caller]
   pub fn input_value(
+    &self,
+    selector: impl AsRef<str>,
+  ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, String> {
+    self.input_value_action(selector.as_ref())
+  }
+
+  #[track_caller]
+  fn input_value_action(
     &self,
     selector: &str,
   ) -> crate::action::Action<'static, crate::options::SelectorReadOptions, String> {

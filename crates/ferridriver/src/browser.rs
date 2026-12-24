@@ -1097,7 +1097,11 @@ impl Browser {
   /// # Errors
   ///
   /// Returns an error if page creation or navigation fails.
-  pub async fn new_page_with_url(&self, url: &str) -> Result<Page> {
+  pub async fn new_page_with_url(&self, url: impl AsRef<str>) -> Result<Page> {
+    self.new_page_with_url_named(url.as_ref()).await
+  }
+
+  async fn new_page_with_url_named(&self, url: &str) -> Result<Page> {
     let page = self.new_page().await?;
     if let Err(error) = page.goto_impl(url, crate::options::GotoOptions::default()).await {
       if let Err(cleanup) = page.close().await {

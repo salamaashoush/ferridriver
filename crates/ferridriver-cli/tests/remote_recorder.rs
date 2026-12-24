@@ -538,7 +538,7 @@ async fn the_selection_moves_only_when_asked(browser: ferridriver::Browser) -> a
   let origin = serve_tabs()?;
   let (session, endpoint, _scratch) = bound(&browser, "tabs").await?;
   let opener = page_for(&browser, "default").await?;
-  opener.goto(&format!("{origin}/")).await?;
+  opener.goto(format!("{origin}/")).await?;
   let (mut events, watching) = stream(
     &endpoint,
     Command::new(1, SCREENCAST_VERB, serde_json::json!({"quality": 50})),
@@ -826,7 +826,7 @@ async fn a_popup_opened_after_another_step_replaces_the_step_that_opened_it() ->
   let browser = launch(ferridriver::chromium()).await?;
   let (session, endpoint, _scratch) = bound(&browser, "late").await?;
   let opener = page_for(&browser, "default").await?;
-  opener.goto(&format!("{}/", serve_late()?)).await?;
+  opener.goto(format!("{}/", serve_late()?)).await?;
   let opener_id = target_id(&opener, true).await?;
   let start = Command::new(1, RECORDER_START_VERB, serde_json::json!({"target": "test"}));
   let (mut events, recording) = stream(&endpoint, start).await?;

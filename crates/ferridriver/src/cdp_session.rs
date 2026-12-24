@@ -192,7 +192,8 @@ impl CdpSession {
   /// # Errors
   ///
   /// Errors if the session was detached or the protocol reports an error.
-  pub async fn send(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+  pub async fn send(&self, method: impl AsRef<str>, params: serde_json::Value) -> Result<serde_json::Value> {
+    let method = method.as_ref();
     self.send_with_options(method, params, CdpSendOptions::default()).await
   }
 
@@ -251,10 +252,11 @@ impl CdpSession {
   /// elapsed, or the protocol reports an error.
   pub async fn send_with_options(
     &self,
-    method: &str,
+    method: impl AsRef<str>,
     params: serde_json::Value,
     options: CdpSendOptions,
   ) -> Result<serde_json::Value> {
+    let method = method.as_ref();
     let answer = self
       .inner
       .transport
@@ -303,12 +305,22 @@ impl CdpSession {
   /// Register a listener for one protocol event method. The callback
   /// receives the event's `params` object. Mirrors
   /// `cdpSession.on('Network.requestWillBeSent', params => ...)`.
-  pub fn on(&self, method: &str, callback: impl Fn(serde_json::Value) + Send + Sync + 'static) -> CdpListenerId {
+  pub fn on(
+    &self,
+    method: impl AsRef<str>,
+    callback: impl Fn(serde_json::Value) + Send + Sync + 'static,
+  ) -> CdpListenerId {
+    let method = method.as_ref();
     self.register_method(method, Arc::new(callback), false)
   }
 
   /// One-shot variant of [`Self::on`].
-  pub fn once(&self, method: &str, callback: impl Fn(serde_json::Value) + Send + Sync + 'static) -> CdpListenerId {
+  pub fn once(
+    &self,
+    method: impl AsRef<str>,
+    callback: impl Fn(serde_json::Value) + Send + Sync + 'static,
+  ) -> CdpListenerId {
+    let method = method.as_ref();
     self.register_method(method, Arc::new(callback), true)
   }
 

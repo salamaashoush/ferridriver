@@ -102,7 +102,7 @@ impl Fixture {
 
   async fn open(&self, html: &str) -> TestResult {
     self.serve("/", format!("<!doctype html><meta charset=utf-8>{html}"));
-    self.page.goto(&self.url("/")).await?;
+    self.page.goto(self.url("/")).await?;
     Ok(())
   }
 
@@ -572,7 +572,7 @@ async fn a_point_on_a_scrolled_page_hits_what_is_shown_there() -> TestResult {
   let at = fx.at("text=low").await?;
   let hit = fx.page.inspect_point_for_annotation(at.0, at.1).await?.expect("hit");
   assert_eq!(hit.id.as_deref(), Some("1:low"));
-  assert_eq!(fx.page.locator(&hit.exact_selector.unwrap()).count().await?, 1);
+  assert_eq!(fx.page.locator(hit.exact_selector.unwrap()).count().await?, 1);
   fx.close().await
 }
 
@@ -1004,7 +1004,7 @@ async fn verify_compares_pixels_at_double_density() -> TestResult {
     "<!doctype html><body style='margin:0'><div style='height:700px'></div><div id=card style='width:200px;height:80px'>\
      <i style='display:block;width:20px;height:20px;background:#eee'></i></div><div style='height:2000px'></div>",
   );
-  page.goto(&fx.url("/")).await?;
+  page.goto(fx.url("/")).await?;
   page
     .evaluate::<bool>("() => { scrollTo(0, 600); return true; }")
     .await?;
@@ -1221,7 +1221,7 @@ async fn mobile_check_leaves_viewport_and_scale_factor_alone() -> TestResult {
     "/wide",
     "<!doctype html><button>Pay</button><div style='width:600px'>w</div>",
   );
-  page.goto(&fx.url("/wide")).await?;
+  page.goto(fx.url("/wide")).await?;
   let read = "() => [innerWidth, innerHeight, devicePixelRatio]";
   let before: Vec<f64> = page.evaluate(read).await?;
   let batch = page
