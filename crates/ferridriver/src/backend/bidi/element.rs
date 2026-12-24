@@ -129,16 +129,6 @@ impl BidiElement {
 
   /// # Errors
   ///
-  /// Forwards the error from `click`, which focuses the element first, and returns an error when
-  /// the `input.performActions` command that types `text` fails.
-  pub async fn type_str(&self, text: &str) -> Result<()> {
-    // Click to focus first
-    self.click().await?;
-    self.perform(input::type_text(text)).await
-  }
-
-  /// # Errors
-  ///
   /// Returns an error when the `script.callFunction` command fails, for example for a stale shared
   /// reference, `FerriError::Evaluation` when the function throws, and `FerriError::Protocol` when
   /// the result cannot be parsed.

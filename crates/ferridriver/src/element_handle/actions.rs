@@ -37,8 +37,7 @@ impl ElementHandle {
 
   async fn click_untraced(&self, opts: Option<crate::options::ClickOptions>) -> Result<()> {
     self.ensure_live()?;
-    let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(Self::temp_selector(&nonce));
+    let locator = self.tagged().await?;
     let result = locator.click_impl(opts).await;
     self.temp_untag().await;
     result
@@ -71,8 +70,7 @@ impl ElementHandle {
 
   async fn dblclick_untraced(&self, opts: Option<crate::options::DblClickOptions>) -> Result<()> {
     self.ensure_live()?;
-    let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(Self::temp_selector(&nonce));
+    let locator = self.tagged().await?;
     let result = locator.dblclick_impl(opts).await;
     self.temp_untag().await;
     result
@@ -105,8 +103,7 @@ impl ElementHandle {
 
   async fn hover_untraced(&self, opts: Option<crate::options::HoverOptions>) -> Result<()> {
     self.ensure_live()?;
-    let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(Self::temp_selector(&nonce));
+    let locator = self.tagged().await?;
     let result = locator.hover_impl(opts).await;
     self.temp_untag().await;
     result
@@ -146,8 +143,7 @@ impl ElementHandle {
 
   async fn type_str_untraced(&self, text: &str, opts: Option<crate::options::TypeOptions>) -> Result<()> {
     self.ensure_live()?;
-    let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(Self::temp_selector(&nonce));
+    let locator = self.tagged().await?;
     let result = locator.type_impl(text, opts).await;
     self.temp_untag().await;
     result
@@ -273,8 +269,7 @@ impl ElementHandle {
 
   pub(crate) async fn fill_impl(&self, value: &str, opts: Option<crate::options::FillOptions>) -> Result<()> {
     self.ensure_live()?;
-    let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(Self::temp_selector(&nonce));
+    let locator = self.tagged().await?;
     let result = locator.fill_impl(value, opts).await;
     self.temp_untag().await;
     result
@@ -294,8 +289,7 @@ impl ElementHandle {
 
   pub(crate) async fn check_impl(&self, opts: Option<crate::options::CheckOptions>) -> Result<()> {
     self.ensure_live()?;
-    let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(Self::temp_selector(&nonce));
+    let locator = self.tagged().await?;
     let result = locator.check_impl(opts).await;
     self.temp_untag().await;
     result
@@ -315,8 +309,7 @@ impl ElementHandle {
 
   pub(crate) async fn uncheck_impl(&self, opts: Option<crate::options::CheckOptions>) -> Result<()> {
     self.ensure_live()?;
-    let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(Self::temp_selector(&nonce));
+    let locator = self.tagged().await?;
     let result = locator.uncheck_impl(opts).await;
     self.temp_untag().await;
     result
@@ -336,8 +329,7 @@ impl ElementHandle {
 
   pub(crate) async fn set_checked_impl(&self, checked: bool, opts: Option<crate::options::CheckOptions>) -> Result<()> {
     self.ensure_live()?;
-    let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(Self::temp_selector(&nonce));
+    let locator = self.tagged().await?;
     let result = locator.set_checked_impl(checked, opts).await;
     self.temp_untag().await;
     result
@@ -357,8 +349,7 @@ impl ElementHandle {
 
   pub(crate) async fn tap_impl(&self, opts: Option<crate::options::TapOptions>) -> Result<()> {
     self.ensure_live()?;
-    let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(Self::temp_selector(&nonce));
+    let locator = self.tagged().await?;
     let result = locator.tap_impl(opts).await;
     self.temp_untag().await;
     result
@@ -384,8 +375,7 @@ impl ElementHandle {
 
   pub(crate) async fn press_impl(&self, key: &str, opts: Option<crate::options::PressOptions>) -> Result<()> {
     self.ensure_live()?;
-    let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(Self::temp_selector(&nonce));
+    let locator = self.tagged().await?;
     let result = locator.press_impl(key, opts).await;
     self.temp_untag().await;
     result
@@ -423,8 +413,7 @@ impl ElementHandle {
     opts: crate::options::DispatchEventOptions,
   ) -> Result<()> {
     self.ensure_live()?;
-    let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(Self::temp_selector(&nonce));
+    let locator = self.tagged().await?;
     let result = locator.dispatch_event_impl(event_type, opts).await;
     self.temp_untag().await;
     result
@@ -452,8 +441,7 @@ impl ElementHandle {
     opts: Option<crate::options::SelectOptionOptions>,
   ) -> Result<Vec<String>> {
     self.ensure_live()?;
-    let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(Self::temp_selector(&nonce));
+    let locator = self.tagged().await?;
     let result = locator.select_option_impl(values, opts).await;
     self.temp_untag().await;
     result

@@ -3,7 +3,7 @@
 use ferridriver_cdp_proto::dom::{
   DescribeNode, GetBoxModel, RequestNode, ResolveNode, ScrollIntoViewIfNeeded, SetFileInputFiles,
 };
-use ferridriver_cdp_proto::input::{DispatchMouseType, InsertText};
+use ferridriver_cdp_proto::input::DispatchMouseType;
 use ferridriver_cdp_proto::page::CreateIsolatedWorld;
 
 use super::page_input::{click_events, mouse_event};
@@ -331,16 +331,6 @@ impl CdpElement {
       backend_node_id: None,
     };
     self.send(&set).await?;
-    Ok(())
-  }
-
-  /// # Errors
-  ///
-  /// Returns an error if Chrome rejects `Input.insertText`, the target has closed, or the command outlives
-  /// its time budget. Also fails when clicking the element to focus it fails.
-  pub async fn type_str(&self, text: &str) -> Result<()> {
-    self.click().await?;
-    self.send(&InsertText { text }).await?;
     Ok(())
   }
 

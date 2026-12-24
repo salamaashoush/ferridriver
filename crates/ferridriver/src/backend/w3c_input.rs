@@ -273,19 +273,6 @@ pub fn wheel_scroll(x: f64, y: f64, delta_x: f64, delta_y: f64) -> Vec<SourceAct
   })]
 }
 
-/// Every character of `text`, pressed and released.
-#[must_use]
-pub fn type_text(text: &str) -> Vec<SourceActions> {
-  let keys = text.chars().flat_map(|key| {
-    let value = key.to_string();
-    [
-      KeySourceAction::KeyDown(KeyDownAction { value: value.clone() }),
-      KeySourceAction::KeyUp(KeyUpAction { value }),
-    ]
-  });
-  keyboard(keys.collect())
-}
-
 /// A key pressed, and held.
 #[must_use]
 pub fn key_down(key: &str) -> Vec<SourceActions> {

@@ -139,17 +139,12 @@ impl<'a> Keyboard<'a> {
 
   async fn type_untraced(&self, text: &str, opts: Option<KeyboardTypeOptions>) -> Result<()> {
     let opts = opts.unwrap_or_default();
-    let delay = opts.delay;
-    let named_keys = opts.named_keys.unwrap_or(false);
-    let mut first = true;
-    for token in parse_named_keys(text, named_keys) {
-      if let (false, Some(ms)) = (first, delay) {
-        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-      }
-      first = false;
+    let delay = opts.delay.unwrap_or(0);
+    let inner = &self.page.shared.inner;
+    for token in parse_named_keys(text, opts.named_keys.unwrap_or(false)) {
       match token {
-        TypeToken::Key(key) => self.page.press_key(&key).await?,
-        TypeToken::Char(ch) => self.page.shared.inner.type_char(ch).await?,
+        TypeToken::Key(key) => inner.press_key(&key, delay).await?,
+        TypeToken::Char(ch) => inner.type_char(ch, delay).await?,
       }
     }
     Ok(())

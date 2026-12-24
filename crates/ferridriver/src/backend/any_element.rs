@@ -63,13 +63,6 @@ impl AnyElement {
 
   /// # Errors
   ///
-  /// Forwards the error of the active backend's `type_str`.
-  pub async fn type_str(&self, text: &str) -> Result<()> {
-    element_dispatch!(self, type_str(text))
-  }
-
-  /// # Errors
-  ///
   /// Forwards the error of the active backend's `call_js_fn`.
   pub async fn call_js_fn(&self, function: &str) -> Result<()> {
     element_dispatch!(self, call_js_fn(function))

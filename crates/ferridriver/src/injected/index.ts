@@ -609,8 +609,8 @@ function selectOption(el: HTMLSelectElement, target: string): { selected: boolea
   return { selected: true, value: opt.value };
 }
 
-function focusNode(el: Element) {
-  getInjected().focusNode(el, false);
+function focusNode(el: Element, resetSelection = false) {
+  return getInjected().focusNode(el, resetSelection);
 }
 
 function blurNode(el: Element) {

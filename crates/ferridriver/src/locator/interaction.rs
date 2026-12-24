@@ -197,15 +197,8 @@ impl Locator {
   }
 
   async fn clear_once(&self, timeout: Option<u64>) -> Result<()> {
-    retry_resolve!(self, timeout, "clear", |el, _page| async move {
-      el.call_js_fn(
-        "function() { \
-        if (window.__fd) window.__fd.clearAndDispatch(this); \
-        else { this.value = ''; } \
-      }",
-      )
-      .await?;
-      Ok::<(), crate::error::FerriError>(())
+    retry_resolve!(self, timeout, "clear", |el, page| async move {
+      actions::fill(&el, page, "", false).await
     })
   }
 
@@ -305,18 +298,9 @@ impl Locator {
       "type",
       ::serde_json::json!({ "text": text }),
       |el, page| async move {
-        actions::wait_for_actionable(&el, page).await.ok();
-        if delay_ms > 0 {
-          // With a per-char delay, fall back to the character-by-character
-          // keyboard dispatch (same code path `pressSequentially` uses).
-          for ch in text.chars() {
-            page.type_char(ch).await?;
-            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-          }
-          Ok(())
-        } else {
-          el.type_str(text).await
-        }
+        actions::focus(&el, true).await?;
+        let typed = page.type_text(text, delay_ms).await;
+        typed.map_err(|error| actions::once_sent("type", error))
       }
     )
   }
@@ -363,14 +347,9 @@ impl Locator {
       "press",
       ::serde_json::json!({ "key": key }),
       |el, page| async move {
-        actions::wait_for_actionable(&el, page).await.ok();
-        // Focus the element before dispatching keys so the event lands at
-        // the intended target (`_press` → `_focus` → `keyboard.press`).
-        // Without this the key dispatches to whatever's currently focused,
-        // usually the body, and the element under the locator never sees
-        // it.
-        el.call_js_fn("function() { this.focus(); }").await?;
-        page.press_key(key, delay_ms).await
+        actions::focus(&el, true).await?;
+        let pressed = page.press_key(key, delay_ms).await;
+        pressed.map_err(|error| actions::once_sent("press", error))
       }
     )
   }
@@ -431,8 +410,7 @@ impl Locator {
 
   async fn focus_once(&self, timeout: Option<u64>) -> Result<()> {
     retry_resolve!(self, timeout, "focus", |el, _page| async move {
-      el.call_js_fn("function() { this.focus(); }").await?;
-      Ok::<(), crate::error::FerriError>(())
+      actions::focus(&el, false).await
     })
   }
 

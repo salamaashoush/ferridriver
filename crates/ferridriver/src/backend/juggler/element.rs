@@ -60,13 +60,6 @@ impl JugglerElement {
   }
 
   /// # Errors
-  /// When the element is gone.
-  pub async fn type_str(&self, text: &str) -> Result<()> {
-    self.call_js_fn("function() { this.focus(); }").await?;
-    self.page.insert_text(text).await
-  }
-
-  /// # Errors
   /// When the element is gone or the function throws.
   pub async fn call_js_fn(&self, function: &str) -> Result<()> {
     self.page.call_on(&self.remote, function).await.map(|_| ())

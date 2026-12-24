@@ -436,15 +436,6 @@ impl Page {
     self.shared.inner.key_up(key).await
   }
 
-  /// Press a key or combo (e.g., "Enter", "Control+a").
-  ///
-  /// # Errors
-  ///
-  /// Returns an error if the key press dispatch fails.
-  pub(crate) async fn press_key(&self, key: &str) -> Result<()> {
-    self.shared.inner.press_key(key, 0).await
-  }
-
   /// Find element by CSS selector (raw backend access).
   ///
   /// # Errors

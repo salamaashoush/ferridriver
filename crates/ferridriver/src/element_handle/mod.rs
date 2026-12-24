@@ -697,27 +697,11 @@ impl ElementHandle {
   /// Returns the [`crate::frame::Frame`] this element belongs to, or
   /// `None` if the element is detached.
   ///
-  /// Implemented uniformly by reading the element's
-  /// `ownerDocument.defaultView` — for CDP the result then passes
-  /// through `DOM.describeNode` on the frame's `documentElement` to
-  /// recover the frame id. For a first cut that satisfies the
-  /// common main-frame case, we return the page's main frame when
-  /// the element's owner document is the top document, and
-  /// `None` when the probe indicates a detached element.
-  ///
   /// # Errors
   ///
   /// Forwards backend error on protocol failure / page-side exception.
   pub async fn owner_frame(&self) -> Result<Option<crate::frame::Frame>> {
     self.ensure_live()?;
-    // A detached element has no ownerDocument; otherwise every
-    // element lives in some frame. For now we report the main frame
-    // for any connected element — multi-frame attribution requires
-    // either a backend-specific `DOM.describeNode` call or a frame
-    // registry keyed by execution context, both of which exist in
-    // ferridriver for CDP but need consistent wiring across BiDi and
-    // WebKit. The main-frame mapping covers every single-frame page
-    // and matches Playwright's output for the top document.
     let owner_ok = self
       .js_handle
       .evaluate_serialized(
@@ -729,7 +713,9 @@ impl ElementHandle {
     if !matches!(owner_ok, SerializedValue::Bool(true)) {
       return Ok(None);
     }
-    Ok(Some(self.page().main_frame()))
+    let found = self.tagged().await;
+    self.temp_untag().await;
+    Ok(Some(found?.frame().clone()))
   }
 
   /// Playwright: `elementHandle.contentFrame(): Promise<Frame | null>`
@@ -1022,21 +1008,31 @@ impl ElementHandle {
 
   // ── Temp-tag bridge to Locator actions ───────────────────────────────
 
-  /// Tag this element with `data-fd-eh='<nonce>'` on the page and
-  /// return the nonce string. The tag is the cheapest way to make
-  /// this element findable by a temporary [`crate::locator::Locator`]
-  /// so we can dispatch every Playwright action through the
-  /// already-shipped Locator retry / actionability pipeline without
-  /// re-implementing each action's option bag at the handle layer.
-  pub(super) async fn temp_tag(&self) -> Result<String> {
-    let ctr = TAG_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nonce = format!("fdeh{ctr:x}");
-    let expr = format!("el => {{ el.setAttribute('data-fd-eh', '{nonce}'); return '{nonce}'; }}");
-    let _ = self
+  /// Mark this element with an attribute of its own and answer with a
+  /// locator of it, so that every action goes through [`crate::Locator`]'s
+  /// retries and actionability checks. [`Self::temp_untag`] takes the
+  /// attribute away.
+  pub(super) async fn tagged(&self) -> Result<crate::Locator> {
+    let nonce = TAG_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tag = format!(
+      "el => {{ el.setAttribute('data-fd-eh', 'fdeh{nonce:x}'); \
+         const view = el.ownerDocument.defaultView; return !view || view === view.top; }}"
+    );
+    let on_top = self
       .js_handle
-      .evaluate_serialized(&expr, SerializedArgument::default(), Some(true))
+      .evaluate_serialized(&tag, SerializedArgument::default(), Some(true))
       .await?;
-    Ok(nonce)
+    let selector = format!("[data-fd-eh='fdeh{nonce:x}']");
+    let find_in = |frame: &crate::frame::Frame| frame.locator(&selector).finding_hidden();
+    if !matches!(on_top, SerializedValue::Bool(true)) {
+      for frame in self.page().frames().iter().filter(|frame| !frame.is_main_frame()) {
+        let locator = find_in(frame);
+        if locator.count().await.is_ok_and(|found| found > 0) {
+          return Ok(locator);
+        }
+      }
+    }
+    Ok(find_in(&self.page().main_frame()))
   }
 
   /// Best-effort untag. Elements detached during the action can't be
@@ -1051,11 +1047,6 @@ impl ElementHandle {
         Some(true),
       )
       .await;
-  }
-
-  /// Build a CSS selector for [`Self::temp_tag`]'s nonce.
-  pub(super) fn temp_selector(nonce: &str) -> String {
-    format!("[data-fd-eh='{nonce}']")
   }
 }
 

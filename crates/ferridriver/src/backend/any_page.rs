@@ -1052,20 +1052,34 @@ impl AnyPage {
     Ok(())
   }
 
-  /// Type one character: a key press when the US layout has a key for
-  /// it, inserted text otherwise.
+  /// Type one character: a key press held for `delay_ms` when the US layout
+  /// has a key for it, text inserted after that long otherwise.
   ///
   /// # Errors
   ///
   /// Forwards the error of `press_key` or `insert_text`.
-  pub async fn type_char(&self, ch: char) -> Result<()> {
+  pub async fn type_char(&self, ch: char, delay_ms: u64) -> Result<()> {
     let mut buf = [0u8; 4];
     let ch = ch.encode_utf8(&mut buf);
     if ferridriver_types::keyboard::describe(ch, false).is_some() {
-      self.press_key(ch, 0).await
-    } else {
-      self.insert_text(ch).await
+      return self.press_key(ch, delay_ms).await;
     }
+    if delay_ms > 0 {
+      tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+    }
+    self.insert_text(ch).await
+  }
+
+  /// Type `text` at the focus, one character after the other.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the error of `type_char`.
+  pub async fn type_text(&self, text: &str, delay_ms: u64) -> Result<()> {
+    for ch in text.chars() {
+      self.type_char(ch, delay_ms).await?;
+    }
+    Ok(())
   }
 
   // ── Cookies ──

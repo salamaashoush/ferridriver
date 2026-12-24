@@ -565,42 +565,29 @@ pub(super) async fn pause_for_change(page: &AnyPage, pause: std::time::Duration)
   tokio::time::sleep(floor.saturating_sub(started.elapsed())).await;
 }
 
-/// Wait for an element to be actionable (visible, enabled, stable).
-/// Polls from the Rust side with short sleeps — no blocking JS promises
-/// — so parallel pages can make progress concurrently.
+/// Focus `element`, with `reset_selection` putting the caret at the start of
+/// an input that did not have the focus (Playwright's `focusNode`).
 ///
 /// # Errors
 ///
-/// Returns an error if the element is not actionable within the timeout.
-pub async fn wait_for_actionable(element: &AnyElement, page: &AnyPage) -> Result<()> {
-  let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-  let _ = page.ensure_engine_injected().await;
-  let fd = "window.__fd";
+/// `NotActionable` when the element left the document.
+pub async fn focus(element: &AnyElement, reset_selection: bool) -> Result<()> {
+  let call = format!("function() {{ return window.__fd.focusNode(this, {reset_selection}); }}");
+  match element.call_js_fn_value(&call).await?.as_ref().and_then(|v| v.as_str()) {
+    Some("done") => Ok(()),
+    _ => Err(FerriError::not_actionable("error:notconnected")),
+  }
+}
 
-  loop {
-    if tokio::time::Instant::now() >= deadline {
-      return Err(FerriError::timeout("waiting for the element to be actionable", 5_000));
-    }
-
-    let val = element
-      .call_js_fn_value(&format!(
-        "function() {{ \
-            return JSON.stringify({fd}.isActionable(this)); \
-        }}"
-      ))
-      .await
-      .ok()
-      .flatten()
-      .and_then(|v| v.as_str().map(std::string::ToString::to_string))
-      .unwrap_or_default();
-
-    if let Ok(result) = serde_json::from_str::<serde_json::Value>(&val)
-      && result["actionable"].as_bool() == Some(true)
-    {
-      return Ok(());
-    }
-
-    pause_for_change(page, ACTIONABLE_POLL).await;
+/// `error` of an action whose keys may have reached the page: the action is
+/// not tried again, or the page would get them twice.
+pub(crate) fn once_sent(action: &str, error: FerriError) -> FerriError {
+  if !crate::locator::retries(&error) {
+    return error;
+  }
+  FerriError::InputSent {
+    action: action.into(),
+    message: error.to_string(),
   }
 }
 

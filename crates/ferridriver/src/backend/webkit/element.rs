@@ -113,24 +113,6 @@ impl WebKitElement {
 
   /// # Errors
   ///
-  /// Returns an error when focusing the element with `Runtime.callFunctionOn` fails or throws, or
-  /// when the `Page.insertText` command fails.
-  pub async fn type_str(&self, text: &str) -> Result<()> {
-    // Focus, then insert through the real input path (`Page.insertText`
-    // — the same command the page-level keyboard uses). Unlike a JS
-    // `value +=` dispatch, this replaces an active selection and fires
-    // trusted input events, so framework-controlled inputs behave
-    // exactly as with a physical keyboard.
-    self.call_fn("function(){this.focus();}", true).await?;
-    self
-      .target
-      .send(&ferridriver_webkit_proto::page::InsertText { text })
-      .await?;
-    Ok(())
-  }
-
-  /// # Errors
-  ///
   /// Returns an error when the `Runtime.callFunctionOn` call fails, or `FerriError::Evaluation`
   /// when `function` throws.
   pub async fn call_js_fn(&self, function: &str) -> Result<()> {
