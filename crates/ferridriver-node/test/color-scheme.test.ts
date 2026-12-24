@@ -3,7 +3,7 @@
 // emulation off. On a host in dark mode WebKit used to follow the host.
 
 import { describe, it, expect, beforeAll, afterAll } from "bun:test";
-import type { Browser, Page } from "../index.js";
+import { chromium, type Browser, type Page } from "../index.js";
 import { launchForBackend } from "./_helpers.js";
 
 const BACKENDS = process.env.FERRIDRIVER_BACKEND
@@ -19,7 +19,8 @@ async function scheme(page: Page): Promise<{ light: boolean; dark: boolean }> {
 
 // What a browser does with no scheme emulated, launched as Playwright
 // launches it: Firefox is set light; WebKit and headless Chromium follow
-// the desktop, macOS's appearance included.
+// the desktop, macOS's appearance included. Chromium's headless shell, which
+// a launch prefers where it is installed, has no desktop to follow.
 function desktopPrefersDark(): boolean {
   try {
     if (process.platform === "darwin") {
@@ -35,6 +36,7 @@ function desktopPrefersDark(): boolean {
 
 function ownSchemeIsDark(backend: string): boolean {
   if (backend === "bidi" || backend === "juggler") return false;
+  if (backend.startsWith("cdp") && /headless[-_]shell/.test(chromium().executablePath() ?? "")) return false;
   return desktopPrefersDark();
 }
 
