@@ -220,8 +220,6 @@ async fn handle_provisional_target_created(target: TargetInfo, page: &WebKitPage
   let proxy_id = page.page_proxy_id().to_string();
   let conn = proxy.connection_handle();
   let new_target = conn.target_session(proxy_id, target_id.clone());
-  // The workers belonged to the document the old target held.
-  crate::backend::webkit::worker::terminated(None, &page.workers);
   // Pipeline every domain enable and state replay command in exact FIFO
   // wire order before resuming the provisional target.
   let mut setup: Vec<Prepared> = vec![
@@ -348,6 +346,9 @@ async fn handle_committed_provisional_target(
   // emitted before this commit (minus interception events, which the
   // drain resolves itself).
   page.swap_target_session(new_session, stashed_id);
+  page.forget_contexts().await;
+  // The workers belonged to the document the old target held.
+  crate::backend::webkit::worker::terminated(None, &page.workers);
   Some(fwd_rx)
 }
 

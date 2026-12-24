@@ -560,6 +560,14 @@ impl WebKitPage {
     self.main_frame_id_cache_clear();
   }
 
+  /// Another process numbers its frames and contexts afresh, so what was
+  /// known of the old one's would pass for the new one's.
+  pub(crate) async fn forget_contexts(&self) {
+    self.frame_contexts.write().await.clear();
+    self.utility_contexts.write().await.clear();
+    self.frame_engine_contexts.write().await.clear();
+  }
+
   /// Reset the main-frame id cache. Used after a cross-process target
   /// swap because the new target has a fresh main frame id distinct
   /// from the old one. The slot reads `None` until the listener
