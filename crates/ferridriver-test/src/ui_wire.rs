@@ -817,6 +817,7 @@ mod tests {
       suites: Vec::new(),
       total_tests: 0,
       shard: None,
+      fully_parallel: false,
     };
     let message = hello_message(&plan);
     assert_eq!(message["type"].as_str(), Some("testList"));
@@ -827,7 +828,7 @@ mod tests {
 
   #[test]
   fn test_list_json_includes_optional_metadata_and_projects() {
-    use crate::model::{ExpectedStatus, Hooks, SuiteMode, TestCase, TestSuite};
+    use crate::model::{ExpectedStatus, SuiteMode, TestCase, TestSuite};
 
     let test_fn: crate::model::TestFn = Arc::new(|_| Box::pin(async { Ok(()) }));
     let plan = TestPlan {
@@ -836,10 +837,12 @@ mod tests {
         name: "Auth".into(),
         file: "tests/auth.spec.ts".into(),
         annotations: vec![TestAnnotation::Tag("smoke".into())],
-        mode: SuiteMode::Parallel,
-        serial_scope: None,
-        hooks: Hooks::default(),
+        scope: std::sync::Arc::new(crate::model::SuiteScope {
+          mode: Some(SuiteMode::Parallel),
+          ..Default::default()
+        }),
         tests: vec![TestCase {
+          prepare: None,
           option_fixtures: None,
           id: TestId {
             repeat_each_index: 0,
@@ -872,6 +875,7 @@ mod tests {
       }],
       total_tests: 1,
       shard: None,
+      fully_parallel: false,
     };
 
     let json = test_list_json(&plan, &rustc_hash::FxHashMap::default());

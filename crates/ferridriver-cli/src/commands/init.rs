@@ -201,7 +201,7 @@ fn config_document(format: &str, bdd: bool) -> String {
   match format {
     "yaml" => format!(
       "test:\n  \
-       testMatch:\n    - 'tests/**/*.spec.ts'\n    - 'tests/**/*.test.ts'\n  \
+       testMatch:\n    - 'tests/**/*.spec.ts'\n    - 'tests/**/*.test.ts'\n  fullyParallel: true\n  \
        {}\
        browser:\n    headless: true\n\n\
        mcp:\n  \
@@ -213,7 +213,8 @@ fn config_document(format: &str, bdd: bool) -> String {
       }
     ),
     "json" => format!(
-      "{{\n  \"test\": {{\n    \"testMatch\": [\"tests/**/*.spec.ts\", \"tests/**/*.test.ts\"],\n{}    \
+      "{{\n  \"test\": {{\n    \"testMatch\": [\"tests/**/*.spec.ts\", \"tests/**/*.test.ts\"],\n    \
+       \"fullyParallel\": true,\n{}    \
        \"browser\": {{ \"headless\": true }}\n  }},\n  \
        \"mcp\": {{ \"browser\": {{ \"backend\": \"cdp\" }} }}\n}}\n",
       if bdd {
@@ -226,7 +227,8 @@ fn config_document(format: &str, bdd: bool) -> String {
       "# What `ferridriver test` and `ferridriver bdd` run.\n\
        # Every key is camelCase; `ferridriver config` shows what a run resolves to.\n\
        [test]\n\
-       testMatch = [\"tests/**/*.spec.ts\", \"tests/**/*.test.ts\"]\n{}\n\
+       testMatch = [\"tests/**/*.spec.ts\", \"tests/**/*.test.ts\"]\n\
+       fullyParallel = true\n{}\n\
        [test.browser]\n\
        headless = true\n\n\
        # What `ferridriver mcp` serves to a coding agent.\n\
@@ -295,6 +297,7 @@ fn rust_config_document(format: &str) -> String {
     "yaml" => "\
 test:
   timeout: 30000
+  fullyParallel: true
   browser:
     headless: true
 
@@ -307,6 +310,7 @@ mcp:
 {
   \"test\": {
     \"timeout\": 30000,
+    \"fullyParallel\": true,
     \"browser\": { \"headless\": true }
   },
   \"mcp\": { \"browser\": { \"backend\": \"cdp\" } }
@@ -318,6 +322,7 @@ mcp:
 # Every key is camelCase; `ferridriver config` shows what a run resolves to.
 [test]
 timeout = 30000
+fullyParallel = true
 
 [test.browser]
 headless = true

@@ -11,6 +11,7 @@ import { binary, quote, run, workspace } from './support.mjs';
 // results back together.
 
 const config = (extra = '') => `[test]
+fullyParallel = true
 testDir = "."
 testMatch = ["tests/*.test.mjs"]
 workers = 2

@@ -93,9 +93,6 @@ pub trait TestHostBridge: crate::step::StepDriver {
   fn status(&self) -> Option<String> {
     None
   }
-  /// Record the current attempt status once the body settles (before
-  /// `afterEach` hooks observe `testInfo.status`).
-  fn set_status(&self, _status: String) {}
   /// Stable test ID (`TestId::stable_id`), for `testInfo.testId`.
   fn test_id(&self) -> Option<String> {
     None

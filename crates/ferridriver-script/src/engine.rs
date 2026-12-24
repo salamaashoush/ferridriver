@@ -900,20 +900,47 @@ impl Session {
     self.resources.close().await
   }
 
-  /// Arm the session's interrupt deadline so a busy-looping test body
-  /// is force-halted when its per-test budget expires. The test-runner
-  /// glue arms this around each `run_test`; [`Self::disarm_deadline`]
-  /// must follow, or the stale deadline would halt later VM entries.
-  pub fn arm_deadline(&self, timeout: Duration) {
-    self.rt.deadline().arm(timeout);
+  /// Give what runs next in the VM until `limit` from now, or for as long as
+  /// it takes. Set from inside the VM, once what ran before has let go of it:
+  /// from outside it would give a loop that is about to be halted more time.
+  ///
+  /// # Errors
+  ///
+  /// When the VM has shut down.
+  pub async fn start_phase(&self, limit: Option<Duration>) -> Result<(), ScriptError> {
+    let deadline = self.rt.deadline();
+    let begin = move |_: &Ctx<'_>| match limit {
+      Some(limit) => deadline.arm(limit),
+      None => deadline.disarm(),
+    };
+    self.vm_handle().with_sync(begin).await
   }
 
-  /// Clear a deadline armed with [`Self::arm_deadline`].
-  pub fn disarm_deadline(&self) {
-    self.rt.deadline().disarm();
+  /// How a phase on the budget of `progress`'s test ended. One the VM was
+  /// halted in never does: the budget, which the halt goes by, runs out for
+  /// the runner now, and it is the one to say so.
+  pub async fn settle<T>(&self, progress: &ferridriver_test::model::AttemptProgress, ended: T) -> T {
+    /// How far the VM's clock and the runner's may be apart.
+    const APART: Duration = Duration::from_millis(50);
+    // The VM stays marked as halted, so an earlier phase may have done it.
+    let over = progress.remaining().is_some_and(|left| left < APART);
+    if self.retire_if_halted(progress) && over {
+      return std::future::pending().await;
+    }
+    ended
   }
 
-  /// A cloneable handle to the same deadline [`Self::arm_deadline`]
+  /// Keep a VM that was halted, wherever it happened to be, from running
+  /// another test. Answers whether it was.
+  pub fn retire_if_halted(&self, progress: &ferridriver_test::model::AttemptProgress) -> bool {
+    let halted = self.rt.deadline().force_halted();
+    if halted || self.poisoned() {
+      progress.retire_worker();
+    }
+    halted
+  }
+
+  /// A cloneable handle to the same deadline [`Self::start_phase`]
   /// drives, for a host that re-arms from somewhere the session itself
   /// cannot be held (`testInfo.setTimeout()` reaching in from a bridge
   /// the runner owns).

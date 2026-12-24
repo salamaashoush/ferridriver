@@ -10,7 +10,8 @@ use std::fmt;
 use std::path::Path;
 
 use crate::model::{
-  ExpectedStatus, Hooks, TestAnnotation, TestCase, TestFailure, TestId, TestInfo, TestPlan, TestSuite,
+  EachHook, ExpectedStatus, HookFn, Hooks, SuiteHookFn, SuiteScope, TestAnnotation, TestCase, TestFailure, TestId,
+  TestInfo, TestPlan, TestSuite,
 };
 
 // ── Inventory-based registration (populated by #[ferritest] macro) ──
@@ -202,9 +203,76 @@ fn module_applies_to_suite(decl_module_path: &str, suite_name: &str) -> bool {
       .is_some_and(|rest| rest.starts_with("::"))
 }
 
+/// The scope of every module that has tests, linked to the modules around
+/// it, with the hooks and the mode declared in each.
+///
+/// A declaration at the root of any crate in the binary applies to every
+/// test in it, so those share the one outermost scope.
+#[derive(Default)]
+struct ModuleScopes {
+  built: rustc_hash::FxHashMap<String, Arc<SuiteScope>>,
+}
+
+impl ModuleScopes {
+  fn of(&mut self, module_path: &str) -> Arc<SuiteScope> {
+    let module = if module_path.contains("::") { module_path } else { "" };
+    if let Some(scope) = self.built.get(module) {
+      return Arc::clone(scope);
+    }
+    let parent = (!module.is_empty()).then(|| self.of(module.rsplit_once("::").map_or("", |(outer, _)| outer)));
+    let declared_here = |path: &str| {
+      if module.is_empty() {
+        !path.contains("::")
+      } else {
+        path == module
+      }
+    };
+    let scope = Arc::new(SuiteScope {
+      key: module.to_string(),
+      label: if module.is_empty() {
+        String::new()
+      } else {
+        suite_from_module_path(module).to_string()
+      },
+      mode: inventory::iter::<SuiteRegistration>
+        .into_iter()
+        .filter(|reg| declared_here(reg.module_path))
+        .find_map(|reg| reg.mode),
+      hooks: declared_hooks(declared_here),
+      parent,
+      ..SuiteScope::default()
+    });
+    self.built.insert(module.to_string(), Arc::clone(&scope));
+    scope
+  }
+}
+
+/// The `inventory`-registered hooks of the module `declared_here` picks, in
+/// the order they are written.
+fn declared_hooks(declared_here: impl Fn(&str) -> bool) -> Hooks {
+  let mut registered: Vec<&HookRegistration> = inventory::iter::<HookRegistration>
+    .into_iter()
+    .filter(|reg| declared_here(reg.module_path))
+    .collect();
+  registered.sort_by_key(|reg| (reg.module_path, reg.line));
+  let mut hooks = Hooks::default();
+  for reg in registered {
+    let around_suite = reg.suite_hook_fn.map(|f| Arc::new(f) as SuiteHookFn);
+    let around_test = reg.each_hook_fn.map(|f| EachHook::from(Arc::new(f) as HookFn));
+    match reg.kind {
+      HookKindTag::BeforeAll => hooks.before_all.extend(around_suite),
+      HookKindTag::AfterAll => hooks.after_all.extend(around_suite),
+      HookKindTag::BeforeEach => hooks.before_each.extend(around_test),
+      HookKindTag::AfterEach => hooks.after_each.extend(around_test),
+    }
+  }
+  hooks
+}
+
 /// Collect all registered tests and build a `TestPlan`.
 pub fn collect_rust_tests(config: &TestConfig) -> TestPlan {
   let mut suites: rustc_hash::FxHashMap<String, TestSuite> = rustc_hash::FxHashMap::default();
+  let mut scopes = ModuleScopes::default();
 
   // `inventory` yields registrations in link order, which is not source
   // order; Playwright runs a file's tests in the order they are written.
@@ -219,6 +287,7 @@ pub fn collect_rust_tests(config: &TestConfig) -> TestPlan {
 
     let test_fn_ptr = reg.test_fn;
     let test_case: TestCase = TestCase {
+      prepare: None,
       option_fixtures: None,
       metadata: None,
       id: TestId {
@@ -240,31 +309,24 @@ pub fn collect_rust_tests(config: &TestConfig) -> TestPlan {
     };
 
     let suite = suites.entry(suite_key).or_insert_with(|| TestSuite {
-      serial_scope: None,
       name: suite_name.to_string(),
       file: file.clone(),
       tests: Vec::new(),
-      hooks: Hooks::default(),
       annotations: Vec::new(),
-      mode: crate::model::SuiteMode::default(),
+      scope: scopes.of(reg.module_path),
     });
     suite.tests.push(test_case);
   }
-
-  attach_rust_hooks(&mut suites);
 
   // `#[ferritest_suite]` declarations, innermost module first.
   let mut declared: Vec<&SuiteRegistration> = inventory::iter::<SuiteRegistration>.into_iter().collect();
   declared.sort_by_key(|reg| (std::cmp::Reverse(module_depth(reg.module_path)), reg.module_path));
   for suite in suites.values_mut() {
-    let mut mode = None;
     for reg in &declared {
       if module_applies_to_suite(reg.module_path, &suite.name) {
-        mode = mode.or(reg.mode);
         reg.apply_to(suite);
       }
     }
-    suite.mode = mode.unwrap_or_default();
   }
 
   let mut suites: Vec<TestSuite> = suites.into_values().collect();
@@ -274,89 +336,12 @@ pub fn collect_rust_tests(config: &TestConfig) -> TestPlan {
   });
   let total_tests = suites.iter().map(|s| s.tests.len()).sum();
 
-  let mut plan = apply_filters(
-    TestPlan {
-      repetitions_expanded: false,
-      suites,
-      total_tests,
-      shard: None,
-    },
-    config,
-  );
+  let mut plan = TestPlan {
+    suites,
+    total_tests,
+    ..TestPlan::default()
+  };
   plan.anchor(&crate::identity::root(config));
-  plan
-}
-
-/// Attach `inventory`-registered hooks to every matching suite (exact module,
-/// descendant modules via prefix inheritance, and crate-root hooks applying to
-/// all suites). `before_*` hooks run outermost-to-innermost; `after_*` hooks
-/// run innermost-to-outermost.
-fn attach_rust_hooks(suites: &mut rustc_hash::FxHashMap<String, TestSuite>) {
-  let hooks: Vec<&HookRegistration> = inventory::iter::<HookRegistration>.into_iter().collect();
-  let mut before_hooks: Vec<&HookRegistration> = hooks
-    .iter()
-    .copied()
-    .filter(|reg| matches!(reg.kind, HookKindTag::BeforeAll | HookKindTag::BeforeEach))
-    .collect();
-  before_hooks.sort_by_key(|reg| (module_depth(reg.module_path), reg.module_path, reg.line));
-  for reg in before_hooks {
-    for suite in suites.values_mut() {
-      if module_applies_to_suite(reg.module_path, &suite.name) {
-        match reg.kind {
-          HookKindTag::BeforeAll => {
-            if let Some(f) = reg.suite_hook_fn {
-              suite.hooks.before_all.push(Arc::new(move |pool| f(pool)));
-            }
-          },
-          HookKindTag::BeforeEach => {
-            if let Some(f) = reg.each_hook_fn {
-              suite.hooks.before_each.push(Arc::new(move |pool, info| f(pool, info)));
-            }
-          },
-          HookKindTag::AfterAll | HookKindTag::AfterEach => {},
-        }
-      }
-    }
-  }
-
-  let mut after_hooks: Vec<&HookRegistration> = hooks
-    .iter()
-    .copied()
-    .filter(|reg| matches!(reg.kind, HookKindTag::AfterAll | HookKindTag::AfterEach))
-    .collect();
-  after_hooks.sort_by_key(|reg| {
-    (
-      std::cmp::Reverse(module_depth(reg.module_path)),
-      reg.module_path,
-      reg.line,
-    )
-  });
-  for reg in after_hooks {
-    for suite in suites.values_mut() {
-      if module_applies_to_suite(reg.module_path, &suite.name) {
-        match reg.kind {
-          HookKindTag::AfterAll => {
-            if let Some(f) = reg.suite_hook_fn {
-              suite.hooks.after_all.push(Arc::new(move |pool| f(pool)));
-            }
-          },
-          HookKindTag::AfterEach => {
-            if let Some(f) = reg.each_hook_fn {
-              suite.hooks.after_each.push(Arc::new(move |pool, info| f(pool, info)));
-            }
-          },
-          HookKindTag::BeforeAll | HookKindTag::BeforeEach => {},
-        }
-      }
-    }
-  }
-}
-
-/// Apply grep, tag, and other filters to a test plan.
-fn apply_filters(mut plan: TestPlan, _config: &TestConfig) -> TestPlan {
-  // Grep is applied at runtime via CLI, not from config file typically.
-  // This is a placeholder for the runner to call with CliOverrides.
-  plan.total_tests = plan.suites.iter().map(|s| s.tests.len()).sum();
   plan
 }
 
@@ -374,7 +359,7 @@ pub fn filter_by_grep(plan: &mut TestPlan, pattern: &str, invert: bool) {
     let in_group = suite
       .tests
       .first()
-      .and_then(|test| crate::listing::serial_group_name(suite.mode, &test.id))
+      .and_then(|test| crate::listing::serial_group_name(suite, &test.id))
       .is_some_and(|name| is_match(&name));
     suite.tests.retain(|test| {
       let full = test.id.full_name();
@@ -598,10 +583,11 @@ pub fn filter_by_tag(plan: &mut TestPlan, tag: &str) {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::model::{ExpectedStatus, Hooks, TestCase, TestPlan, TestSuite};
+  use crate::model::{ExpectedStatus, TestCase, TestPlan, TestSuite};
 
   fn dummy_test(name: &str, annotations: Vec<TestAnnotation>) -> TestCase {
     TestCase {
+      prepare: None,
       option_fixtures: None,
       metadata: None,
       id: TestId {
@@ -628,16 +614,18 @@ mod tests {
     TestPlan {
       repetitions_expanded: false,
       suites: vec![TestSuite {
-        serial_scope: None,
         name: "suite".into(),
         file: "test.rs".into(),
         tests,
-        hooks: Hooks::default(),
         annotations: suite_annotations,
-        mode: crate::model::SuiteMode::default(),
+        scope: std::sync::Arc::new(crate::model::SuiteScope {
+          mode: Some(crate::model::SuiteMode::default()),
+          ..Default::default()
+        }),
       }],
       total_tests: total,
       shard: None,
+      fully_parallel: false,
     }
   }
 
@@ -829,7 +817,10 @@ mod tests {
   fn a_serial_suites_name_selects_all_of_its_tests() {
     let mut plan = make_plan(vec![dummy_test("adds", vec![]), dummy_test("pays", vec![])], vec![]);
     let mut parallel = plan.clone();
-    plan.suites[0].mode = crate::model::SuiteMode::Serial;
+    plan.suites[0].scope = Arc::new(SuiteScope {
+      mode: Some(crate::model::SuiteMode::Serial),
+      ..SuiteScope::default()
+    });
     filter_by_grep(&mut plan, r"^(?:suite \(serial\))$", false);
     assert_eq!(plan.total_tests, 2);
     filter_by_grep(&mut parallel, r"^(?:suite \(serial\))$", false);

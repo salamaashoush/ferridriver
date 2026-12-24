@@ -53,7 +53,7 @@ test('immediate retries, the default, run while the suite is still going', async
 
 async function order(strategy) {
   const cwd = await workspace({
-    'ferridriver.toml': `[test]\ntestMatch = ["*.test.mjs"]\nworkers = 1\nretries = 1\nretryStrategy = "${strategy}"\n`,
+    'ferridriver.toml': `[test]\ntestMatch = ["*.test.mjs"]\nworkers = 1\nretries = 1\nfullyParallel = true\nretryStrategy = "${strategy}"\n`,
     'suite.test.mjs': `import { test, expect } from '@ferridriver/test';
       import { appendFile } from 'node:fs/promises';
       const mark = name => appendFile('order.txt', name + test.info().retry + '\\n');

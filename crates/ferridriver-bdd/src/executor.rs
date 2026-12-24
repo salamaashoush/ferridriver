@@ -94,11 +94,8 @@ impl ScenarioExecutor {
     self.run_scenario_observed(world, scenario, &NoopObserver).await
   }
 
-  /// Run a full scenario with hooks and a per-step observer.
-  ///
-  /// Executes: `BeforeScenario` hooks -> steps (with `BeforeStep`/`AfterStep`
-  /// hooks around each) -> `AfterScenario` hooks.  The observer is notified
-  /// after each step completes or is skipped, enabling real-time reporting.
+  /// Run a full scenario with hooks and a per-step observer: everything
+  /// [`Self::run_steps`] does, then [`Self::run_after_hooks`].
   pub async fn run_scenario_observed(
     &self,
     world: &mut BrowserWorld,
@@ -106,27 +103,56 @@ impl ScenarioExecutor {
     observer: &dyn StepObserver,
   ) -> ScenarioResult {
     let start = Instant::now();
-    self.prepare_world(world, scenario);
+    let mut ran = self.run_steps(world, scenario, observer).await;
+    if let Err(message) = self.run_after_hooks(world, scenario).await {
+      ran.failed = true;
+      append_error(&mut ran.error, message);
+    }
+    let failure_screenshot = if ran.failed {
+      self.failure_screenshot(world).await
+    } else {
+      None
+    };
+    ScenarioResult {
+      feature_name: scenario.feature_name.clone(),
+      feature_path: scenario.feature_path.display().to_string(),
+      scenario_name: scenario.name.clone(),
+      status: ran.status(),
+      steps: ran.steps,
+      duration: start.elapsed(),
+      attempt: 1,
+      tags: scenario.tags.clone(),
+      error: ran.error,
+      origin: ran.origin,
+      failure_screenshot,
+    }
+  }
 
-    let mut step_results: Vec<StepResult> = Vec::with_capacity(scenario.steps.len());
-    let mut had_failure = false;
-    let mut failure_message: Option<String> = None;
-    let mut origin = FailureOrigin::default();
+  /// Run the `BeforeScenario` hooks, then the steps with their
+  /// `BeforeStep`/`AfterStep` hooks. The observer is notified after each step
+  /// completes or is skipped, enabling real-time reporting.
+  pub async fn run_steps(
+    &self,
+    world: &mut BrowserWorld,
+    scenario: &ScenarioExecution,
+    observer: &dyn StepObserver,
+  ) -> StepsRun {
+    self.prepare_world(world, scenario);
+    let mut ran = StepsRun::default();
     let mut stop_reason: Option<&'static str> = None;
 
-    // BeforeScenario hooks.
-    if let Err(e) = self
+    let before = self
       .registry
       .hooks()
       .run_scenario(HookPoint::BeforeScenario, world, &scenario.tags)
-      .await
-    {
-      had_failure = true;
-      failure_message = Some(format!("BeforeScenario hook failed: {}", e.display_named()));
+      .await;
+    if let Err(e) = before {
+      ran.failed = true;
+      ran.error = Some(format!("BeforeScenario hook failed: {}", e.display_named()));
       stop_reason = Some("skipped due to BeforeScenario hook failure");
     }
 
-    // Execute steps (stopping after Failed, Pending, Undefined, or Skipped).
+    // Stops after a step that failed, was skipped, or is pending or undefined.
     for step in &scenario.steps {
       if let Some(reason) = stop_reason {
         let sr = StepResult {
@@ -144,7 +170,7 @@ impl ScenarioExecutor {
             result: &sr,
           })
           .await;
-        step_results.push(sr);
+        ran.steps.push(sr);
         continue;
       }
 
@@ -152,56 +178,41 @@ impl ScenarioExecutor {
       match sr.status {
         StepStatus::Passed => {},
         StepStatus::Failed => {
-          had_failure = true;
-          failure_message.clone_from(&sr.error);
-          origin.clone_from(&sr.origin);
+          ran.failed = true;
+          ran.error.clone_from(&sr.error);
+          ran.origin.clone_from(&sr.origin);
           stop_reason = Some("skipped due to previous failure");
         },
         StepStatus::Undefined => stop_reason = Some("skipped due to previous undefined step"),
         StepStatus::Pending => stop_reason = Some("skipped due to previous pending step"),
         StepStatus::Skipped => stop_reason = Some("skipped due to previous skipped step"),
       }
-      step_results.push(sr);
+      ran.steps.push(sr);
     }
+    ran
+  }
 
-    // AfterScenario hooks (always run, even when BeforeScenario or a step failed).
-    if let Err(e) = self
+  /// Run the `AfterScenario` hooks, every one of them even when one fails.
+  ///
+  /// # Errors
+  ///
+  /// What the ones that failed said.
+  pub async fn run_after_hooks(&self, world: &mut BrowserWorld, scenario: &ScenarioExecution) -> Result<(), String> {
+    self
       .registry
       .hooks()
       .run_scenario(HookPoint::AfterScenario, world, &scenario.tags)
       .await
-    {
-      had_failure = true;
-      append_error(
-        &mut failure_message,
-        format!("AfterScenario hook failed: {}", e.display_named()),
-      );
-    }
+      .map_err(|e| format!("AfterScenario hook failed: {}", e.display_named()))
+  }
 
-    // Screenshot on failure (including hook failures).
-    let failure_screenshot = if had_failure
-      && self.screenshot_on_failure
-      && let Ok(page) = world.page()
-    {
-      page.screenshot().await.ok()
-    } else {
-      None
-    };
-
-    let status = classify_scenario_status(had_failure, &step_results);
-    ScenarioResult {
-      feature_name: scenario.feature_name.clone(),
-      feature_path: scenario.feature_path.display().to_string(),
-      scenario_name: scenario.name.clone(),
-      status,
-      steps: step_results,
-      duration: start.elapsed(),
-      attempt: 1,
-      tags: scenario.tags.clone(),
-      error: failure_message,
-      origin,
-      failure_screenshot,
+  /// A picture of the page a scenario failed on, when those are wanted and
+  /// it had one.
+  pub async fn failure_screenshot(&self, world: &BrowserWorld) -> Option<Vec<u8>> {
+    if !self.screenshot_on_failure {
+      return None;
     }
+    world.page().ok()?.screenshot().await.ok()
   }
 
   fn prepare_world(&self, world: &mut BrowserWorld, scenario: &ScenarioExecution) {
@@ -427,6 +438,34 @@ impl ScenarioExecutor {
   }
 }
 
+/// How a scenario went up to its `AfterScenario` hooks.
+#[derive(Default)]
+pub struct StepsRun {
+  pub steps: Vec<StepResult>,
+  /// A step or a `BeforeScenario` hook failed, with `error`.
+  pub failed: bool,
+  pub error: Option<String>,
+  pub origin: FailureOrigin,
+}
+
+impl StepsRun {
+  #[must_use]
+  pub fn status(&self) -> ScenarioStatus {
+    let any = |status| self.steps.iter().any(|step| step.status == status);
+    if self.failed {
+      ScenarioStatus::Failed
+    } else if any(StepStatus::Undefined) {
+      ScenarioStatus::Undefined
+    } else if any(StepStatus::Pending) {
+      ScenarioStatus::Pending
+    } else if any(StepStatus::Skipped) {
+      ScenarioStatus::Skipped
+    } else {
+      ScenarioStatus::Passed
+    }
+  }
+}
+
 impl FailureOrigin {
   /// What `failure` knows, with `step` for one that names no line.
   fn of(failure: Option<StepError>, step: impl FnOnce() -> String) -> Self {
@@ -444,20 +483,6 @@ fn append_error(slot: &mut Option<String>, message: String) {
       existing.push_str(&message);
     },
     None => *slot = Some(message),
-  }
-}
-
-fn classify_scenario_status(had_failure: bool, step_results: &[StepResult]) -> ScenarioStatus {
-  if had_failure {
-    ScenarioStatus::Failed
-  } else if step_results.iter().any(|s| s.status == StepStatus::Undefined) {
-    ScenarioStatus::Undefined
-  } else if step_results.iter().any(|s| s.status == StepStatus::Pending) {
-    ScenarioStatus::Pending
-  } else if step_results.iter().any(|s| s.status == StepStatus::Skipped) {
-    ScenarioStatus::Skipped
-  } else {
-    ScenarioStatus::Passed
   }
 }
 

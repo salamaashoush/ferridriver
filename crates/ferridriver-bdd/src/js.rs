@@ -35,7 +35,9 @@ use ferridriver_script::{
 use ferridriver_test::FixturePool;
 use ferridriver_test::fixture_graph::dominant_fixture_set;
 use ferridriver_test::host::{InfoBridge, TestWorldData, static_annotation_pairs};
-use ferridriver_test::model::{AttachmentBody, TestFixtures, TestInfo, TestModifiers};
+use ferridriver_test::model::{
+  AttachmentBody, EachHook, TestFailure, TestFixtures, TestInfo, TestModifiers, TestStatus,
+};
 use tokio::sync::OnceCell;
 
 use crate::feature::FeatureSet;
@@ -78,6 +80,78 @@ pub struct JsStepResult {
   pub line: usize,
   pub duration: Duration,
   pub status: JsStepStatus,
+}
+
+impl JsStepResult {
+  /// What went on around the steps, listed among them.
+  fn outside(keyword: &str, text: &str, status: JsStepStatus) -> Self {
+    Self {
+      keyword: keyword.into(),
+      text: text.into(),
+      line: 0,
+      duration: Duration::ZERO,
+      status,
+    }
+  }
+}
+
+/// How far a scenario's `Before` hooks and steps got.
+#[derive(Default)]
+struct JsStepsRun {
+  steps: Vec<JsStepResult>,
+  /// Something failed, or is pending or undefined.
+  failed: bool,
+  skipped: bool,
+}
+
+impl JsStepsRun {
+  fn fail(&mut self, keyword: &str, text: &str, message: String) {
+    let failed = JsStepStatus::Failed(message);
+    self.steps.push(JsStepResult::outside(keyword, text, failed));
+    self.failed = true;
+  }
+
+  /// The result an `After` hook reads.
+  const fn status(&self) -> &'static str {
+    if self.failed {
+      "FAILED"
+    } else if self.skipped {
+      "SKIPPED"
+    } else {
+      "PASSED"
+    }
+  }
+
+  /// What the first step that did not pass said.
+  fn message(&self) -> Option<String> {
+    self.steps.iter().find_map(|step| match &step.status {
+      JsStepStatus::Failed(m) | JsStepStatus::Undefined(m) => Some(m.clone()),
+      JsStepStatus::Pending => Some(format!("pending: {}{}", step.keyword, step.text)),
+      JsStepStatus::Passed | JsStepStatus::Skipped => None,
+    })
+  }
+
+  /// The test outcome this makes. Not strict, an undefined or pending step
+  /// is reported as such and does not fail the test.
+  fn verdict(&self, strict: bool) -> Result<(), TestFailure> {
+    let failed = |step: &JsStepResult| matches!(step.status, JsStepStatus::Failed(_));
+    if self.failed && (strict || self.steps.iter().any(failed)) {
+      let message = self.message().unwrap_or_else(|| "scenario failed".to_string());
+      return Err(TestFailure::msg(message));
+    }
+    if self.skipped {
+      return Err(TestFailure::msg(format!("{TEST_SKIP_SENTINEL}scenario skipped")));
+    }
+    Ok(())
+  }
+}
+
+/// What the `After` hooks are told about the scenario.
+struct ScenarioEnd {
+  status: &'static str,
+  message: Option<String>,
+  duration: Duration,
+  will_be_retried: bool,
 }
 
 /// Result of one scenario.
@@ -417,6 +491,8 @@ impl StepPlanProbe {
 /// A loaded JS step suite bound to one shared-engine session (one per
 /// `ferridriver-test` worker).
 pub struct JsBddSession {
+  /// What the worker's own cleanup may take before the VM is halted.
+  hook_limit: Option<Duration>,
   session: Session,
   registry: Arc<StepRegistry>,
   hooks: PartitionedHooks,
@@ -744,6 +820,11 @@ impl JsBddSession {
       .await
       .map_err(|e| anyhow::anyhow!("session create: {}", e.message))?;
 
+    let test_info = worker_pool.and_then(|pool| pool.try_get_cached::<TestInfo>("test_info"));
+    let limit = test_info.and_then(|info| info.progress.remaining());
+    let armed = session.start_phase(limit).await;
+    armed.map_err(|e| anyhow::anyhow!("session create: {}", e.message))?;
+
     let vm = session.vm_handle();
     eval_bundle(&vm, &bundle)
       .await
@@ -774,6 +855,10 @@ impl JsBddSession {
     let worker_browser = before_all_browser.as_ref().map(Arc::downgrade);
 
     let session = Self {
+      hook_limit: setup
+        .default_step_timeout_ms
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis),
       session,
       registry: Arc::new(registry),
       hooks,
@@ -999,44 +1084,38 @@ impl JsBddSession {
   /// Execute one expanded scenario: bind its World from the fixtures,
   /// run `Before` hooks, the steps, then `After` hooks.
   pub async fn run_scenario(&self, scenario: &ScenarioExecution, world: &mut BrowserWorld) -> JsScenarioResult {
-    let matches = self.match_steps(scenario);
-    let retries = ferridriver_test::config::Retries::default();
-    let (result, _attachments) = Box::pin(self.run_scenario_matched(scenario, world, matches, None, &retries)).await;
-    result
+    let started = Instant::now();
+    let bridge = self.bridge(scenario, world);
+    let mut ran = JsStepsRun::default();
+    match self.begin(scenario, world, None, &bridge).await {
+      Ok(()) => {
+        self.run_steps(scenario, world, &mut ran).await;
+        let end = ScenarioEnd {
+          status: ran.status(),
+          message: ran.message(),
+          duration: started.elapsed(),
+          will_be_retried: false,
+        };
+        if let Err(message) = self.run_after_hooks(scenario, world.test_info(), end).await {
+          ran.fail("After", "hook", message);
+        }
+      },
+      Err(message) => ran.fail("World", "bind fixtures", message),
+    }
+    if let Err(message) = self.end(&bridge).await.1 {
+      ran.fail("Fixture", "teardown", message);
+    }
+    JsScenarioResult {
+      name: scenario.name.clone(),
+      tags: scenario.tags.clone(),
+      passed: !ran.failed && !ran.skipped,
+      skipped: ran.skipped && !ran.failed,
+      steps: ran.steps,
+    }
   }
 
-  async fn run_scenario_matched(
-    &self,
-    scenario: &ScenarioExecution,
-    world: &mut BrowserWorld,
-    matches: Vec<Result<StepMatch<'_>, MatchError>>,
-    cached_config_use: Option<&serde_json::Value>,
-    retries: &ferridriver_test::config::Retries,
-  ) -> (JsScenarioResult, Vec<ScriptAttachment>) {
-    let vm = self.session.vm_handle();
-    let scenario_started = Instant::now();
-
-    // Mirror the Rust executor: scope `world.resolve_fixture_path(...)`
-    // to the feature file's directory so steps like
-    // `I mock requests to "..." with fixture "mocks/page.html"` resolve
-    // relative to the feature, not the process cwd.
-    if let Some(dir) = scenario.feature_path.parent() {
-      world.set_feature_dir(dir.to_path_buf());
-    }
-
-    let (fixture_set, requested) =
-      match scenario_fixtures_for(&self.fixture_sets, &self.hooks, &matches, &scenario.tags) {
-        Ok(v) => v,
-        Err(msg) => return (Self::world_failure(scenario, msg), Vec::new()),
-      };
-    let spec = ScenarioSpec {
-      world: Self::world_data(scenario, world, cached_config_use),
-      parameters: self.world_parameters.clone(),
-      fixture_set,
-      requested,
-      source_label: self.bundle.module_name.clone(),
-    };
-    let bridge = Arc::new(InfoBridge::new(
+  fn bridge(&self, scenario: &ScenarioExecution, world: &BrowserWorld) -> Arc<InfoBridge> {
+    Arc::new(InfoBridge::new(
       Arc::clone(world.test_info()),
       Arc::clone(world.modifiers()),
       Arc::new(self.session.deadline()),
@@ -1047,68 +1126,57 @@ impl JsBddSession {
       Arc::clone(&self.cwd),
       world.test_info().timeout,
       static_annotation_pairs(&crate::translate::scenario_annotations(scenario)),
-    ));
-
-    if let Err(e) = begin_scenario(&vm, spec, Arc::clone(&bridge) as _).await {
-      let message = self.bundle.format_error(&e);
-      // A factory that failed halfway may have parked earlier ones at
-      // their `use()`; resume them, or they leak into the next scenario
-      // with nothing left holding their teardown.
-      let attachments = match end_scenario(&vm).await {
-        Ok(atts) => atts,
-        Err(teardown) => {
-          tracing::warn!(
-            target: "ferridriver::bdd",
-            error = %self.bundle.format_error(&teardown),
-            "fixture teardown after a failed scenario setup"
-          );
-          Vec::new()
-        },
-      };
-      return (Self::world_failure(scenario, message), attachments);
-    }
-
-    let mut steps = Vec::with_capacity(scenario.steps.len());
-    let (mut failed, mut skipped) = Box::pin(self.run_before_and_steps(world, scenario, matches, &mut steps)).await;
-
-    let (teardown_failed, attachments) = self
-      .finish_scenario(
-        &vm,
-        world,
-        scenario,
-        failed,
-        skipped,
-        scenario_started.elapsed(),
-        retries,
-        &mut steps,
-      )
-      .await;
-    if teardown_failed {
-      failed = true;
-      skipped = false;
-    }
-
-    bridge.flush().await;
-
-    (
-      JsScenarioResult {
-        name: scenario.name.clone(),
-        tags: scenario.tags.clone(),
-        passed: !failed && !skipped,
-        skipped,
-        steps,
-      },
-      attachments,
-    )
+    ))
   }
 
-  async fn run_before_and_steps(
+  /// Make `scenario` the VM's current one, with its fixtures set up. It is
+  /// open until [`Self::end`], also when this fails: a factory that failed
+  /// may have left earlier ones waiting at their `use()`.
+  async fn begin(
     &self,
-    world: &mut BrowserWorld,
     scenario: &ScenarioExecution,
-    matches: Vec<Result<StepMatch<'_>, MatchError>>,
-    steps: &mut Vec<JsStepResult>,
-  ) -> (bool, bool) {
+    world: &mut BrowserWorld,
+    cached_config_use: Option<&serde_json::Value>,
+    bridge: &Arc<InfoBridge>,
+  ) -> Result<(), String> {
+    // Mirror the Rust executor: scope `world.resolve_fixture_path(...)`
+    // to the feature file's directory so steps like
+    // `I mock requests to "..." with fixture "mocks/page.html"` resolve
+    // relative to the feature, not the process cwd.
+    if let Some(dir) = scenario.feature_path.parent() {
+      world.set_feature_dir(dir.to_path_buf());
+    }
+    let matches = self.match_steps(scenario);
+    let (fixture_set, requested) = scenario_fixtures_for(&self.fixture_sets, &self.hooks, &matches, &scenario.tags)?;
+    let spec = ScenarioSpec {
+      world: Self::world_data(scenario, world, cached_config_use),
+      parameters: self.world_parameters.clone(),
+      fixture_set,
+      requested,
+      source_label: self.bundle.module_name.clone(),
+    };
+    begin_scenario(&self.session.vm_handle(), spec, Arc::clone(bridge) as _)
+      .await
+      .map_err(|e| self.bundle.format_error(&e))
+  }
+
+  /// Tear the scenario's fixtures down and take what it attached.
+  async fn end(&self, bridge: &InfoBridge) -> (Vec<ScriptAttachment>, Result<(), String>) {
+    let vm = self.session.vm_handle();
+    let ended = match end_scenario(&vm).await {
+      Ok(attachments) => (attachments, Ok(())),
+      Err(e) => (
+        drain_attachments(&vm).await.unwrap_or_default(),
+        Err(self.bundle.format_error(&e)),
+      ),
+    };
+    bridge.flush().await;
+    ended
+  }
+
+  /// Run the `Before` hooks and then the steps, recording how far that got
+  /// in `ran` as it goes.
+  async fn run_steps(&self, scenario: &ScenarioExecution, world: &mut BrowserWorld, ran: &mut JsStepsRun) {
     let test_info = Arc::clone(world.test_info());
     let before_outcome = self
       .run_hooks(HookKind::Before, Some(&scenario.tags), Some(&test_info), || HookArg {
@@ -1121,37 +1189,17 @@ impl JsBddSession {
       .await;
 
     match before_outcome {
-      HookRunOutcome::Passed => {
-        let (steps_failed, steps_skipped) = self.run_steps(world, scenario, matches, steps).await;
-        (steps_failed, steps_skipped && !steps_failed)
-      },
-      HookRunOutcome::Skipped => {
-        self.record_skipped_steps(&test_info, scenario, steps).await;
-        (false, true)
-      },
+      HookRunOutcome::Passed => return self.run_matched_steps(scenario, world, ran).await,
+      HookRunOutcome::Skipped => ran.skipped = true,
       HookRunOutcome::Pending => {
-        steps.push(JsStepResult {
-          keyword: "Before".into(),
-          text: "hook".into(),
-          line: 0,
-          duration: Duration::ZERO,
-          status: JsStepStatus::Pending,
-        });
-        self.record_skipped_steps(&test_info, scenario, steps).await;
-        (true, false)
+        ran
+          .steps
+          .push(JsStepResult::outside("Before", "hook", JsStepStatus::Pending));
+        ran.failed = true;
       },
-      HookRunOutcome::Failed(msg) => {
-        steps.push(JsStepResult {
-          keyword: "Before".into(),
-          text: "hook".into(),
-          line: 0,
-          duration: Duration::ZERO,
-          status: JsStepStatus::Failed(msg),
-        });
-        self.record_skipped_steps(&test_info, scenario, steps).await;
-        (true, false)
-      },
+      HookRunOutcome::Failed(message) => ran.fail("Before", "hook", message),
     }
+    self.record_skipped_steps(&test_info, scenario, &mut ran.steps).await;
   }
 
   async fn record_skipped_steps(
@@ -1175,26 +1223,18 @@ impl JsBddSession {
   }
 
   /// Run the scenario's steps in order, each after its predecessor
-  /// passed; once one does not, the rest are reported skipped. Returns
-  /// `(had_failure_or_pending, had_skip)`.
-  async fn run_steps(
-    &self,
-    world: &mut BrowserWorld,
-    scenario: &ScenarioExecution,
-    matches: Vec<Result<StepMatch<'_>, MatchError>>,
-    steps: &mut Vec<JsStepResult>,
-  ) -> (bool, bool) {
+  /// passed; once one does not, the rest are reported skipped.
+  async fn run_matched_steps(&self, scenario: &ScenarioExecution, world: &mut BrowserWorld, ran: &mut JsStepsRun) {
     let mut stop = false;
-    let mut failed = false;
-    let mut skipped = false;
     let test_info = Arc::clone(world.test_info());
     let feature_path = scenario.feature_path.display().to_string();
+    let matches = self.match_steps(scenario);
     for (step_idx, (step, matched)) in scenario.steps.iter().zip(matches).enumerate() {
       let expression = matched.as_ref().ok().map(|m| m.def.expression.as_str());
       let handle = open_step(&test_info, &feature_path, step, expression).await;
       if stop {
         handle.skip(None);
-        steps.push(JsStepResult {
+        ran.steps.push(JsStepResult {
           keyword: step.keyword.clone(),
           text: step.text.clone(),
           line: step.line,
@@ -1205,18 +1245,13 @@ impl JsBddSession {
       }
       let started = Instant::now();
       let status = self.run_step(world, scenario, step_idx, step, matched, handle).await;
+      stop = status != JsStepStatus::Passed;
       match &status {
         JsStepStatus::Passed => {},
-        JsStepStatus::Skipped => {
-          stop = true;
-          skipped = true;
-        },
-        JsStepStatus::Failed(_) | JsStepStatus::Undefined(_) | JsStepStatus::Pending => {
-          stop = true;
-          failed = true;
-        },
+        JsStepStatus::Skipped => ran.skipped = true,
+        JsStepStatus::Failed(_) | JsStepStatus::Undefined(_) | JsStepStatus::Pending => ran.failed = true,
       }
-      steps.push(JsStepResult {
+      ran.steps.push(JsStepResult {
         keyword: step.keyword.clone(),
         text: step.text.clone(),
         line: step.line,
@@ -1224,96 +1259,34 @@ impl JsBddSession {
         status,
       });
     }
-    (failed, skipped)
   }
 
-  /// Run the `After` hooks, then tear the scenario's fixtures down and drain
-  /// attachments in the same VM round-trip. Returns `(teardown_failed, attachments)`.
-  #[expect(
-    clippy::too_many_arguments,
-    reason = "internal scenario teardown helper threading scenario metadata and timing"
-  )]
-  async fn finish_scenario(
+  /// Run the `After` hooks, however the scenario ended: they are told how, so
+  /// that `After(s => { if (s.result.status === 'FAILED') ... })` works (the
+  /// screenshot-on-failure idiom).
+  async fn run_after_hooks(
     &self,
-    vm: &VmHandle,
-    world: &BrowserWorld,
     scenario: &ScenarioExecution,
-    failed: bool,
-    skipped: bool,
-    elapsed: Duration,
-    retries: &ferridriver_test::config::Retries,
-    steps: &mut Vec<JsStepResult>,
-  ) -> (bool, Vec<ScriptAttachment>) {
-    let mut teardown_failed = false;
-    let test_info = world.test_info();
-    // After hooks always run (cleanup), even on failure. Pass the
-    // scenario result so `After(s => { if (s.result.status === 'FAILED')
-    // ... })` works (the screenshot-on-failure idiom).
-    let failures: Vec<&str> = steps
-      .iter()
-      .filter_map(|step| match &step.status {
-        JsStepStatus::Failed(message) | JsStepStatus::Undefined(message) => Some(message.as_str()),
-        _ => None,
-      })
-      .collect();
-    let will_be_retried = failed && test_info.retry < ferridriver_test::retries::granted(retries, &failures);
-    let duration_ns = u64::try_from(elapsed.as_nanos()).ok();
-    let after_outcome = self
-      .run_hooks(HookKind::After, Some(&scenario.tags), Some(test_info), || {
-        let after_msg = steps.iter().find_map(|s| match &s.status {
-          JsStepStatus::Failed(m) | JsStepStatus::Undefined(m) => Some(m.clone()),
-          JsStepStatus::Pending => Some(format!("pending: {}{}", s.keyword, s.text)),
-          _ => None,
-        });
-        let status = if failed {
-          "FAILED"
-        } else if skipped {
-          "SKIPPED"
-        } else {
-          "PASSED"
-        };
-        HookArg {
-          name: scenario.name.clone(),
-          uri: scenario.feature_path.display().to_string(),
-          tags: scenario.tags.clone(),
-          status: Some(status.to_string()),
-          message: after_msg,
-          duration_ns,
-          pickle_step: None,
-          test_step_id: None,
-          will_be_retried,
-        }
+    test_info: &TestInfo,
+    end: ScenarioEnd,
+  ) -> Result<(), String> {
+    let ended = self
+      .run_hooks(HookKind::After, Some(&scenario.tags), Some(test_info), || HookArg {
+        name: scenario.name.clone(),
+        uri: scenario.feature_path.display().to_string(),
+        tags: scenario.tags.clone(),
+        status: Some(end.status.to_string()),
+        message: end.message,
+        duration_ns: u64::try_from(end.duration.as_nanos()).ok(),
+        pickle_step: None,
+        test_step_id: None,
+        will_be_retried: end.will_be_retried,
       })
       .await;
-
-    if let HookRunOutcome::Failed(msg) = after_outcome {
-      steps.push(JsStepResult {
-        keyword: "After".into(),
-        text: "hook".into(),
-        line: 0,
-        duration: Duration::ZERO,
-        status: JsStepStatus::Failed(msg),
-      });
-      teardown_failed = true;
+    match ended {
+      HookRunOutcome::Failed(message) => Err(message),
+      HookRunOutcome::Passed | HookRunOutcome::Skipped | HookRunOutcome::Pending => Ok(()),
     }
-
-    // Teardown last: resume fixture factories (LIFO) and drain attachments
-    // in one VM round-trip.
-    let attachments = match end_scenario(vm).await {
-      Ok(atts) => atts,
-      Err(e) => {
-        steps.push(JsStepResult {
-          keyword: "Fixture".into(),
-          text: "teardown".into(),
-          line: 0,
-          duration: Duration::ZERO,
-          status: JsStepStatus::Failed(self.bundle.format_error(&e)),
-        });
-        teardown_failed = true;
-        drain_attachments(vm).await.unwrap_or_default()
-      },
-    };
-    (teardown_failed, attachments)
   }
 
   /// Run one matched step between its `BeforeStep` and `AfterStep`
@@ -1432,24 +1405,6 @@ impl JsBddSession {
       JsStepStatus::Failed(msg) => step_handle.end(Some(msg.clone())),
     }
     status
-  }
-
-  /// A scenario that never got as far as its first step: the fixture
-  /// chain could not be chosen, or building the world failed.
-  fn world_failure(scenario: &ScenarioExecution, message: String) -> JsScenarioResult {
-    JsScenarioResult {
-      name: scenario.name.clone(),
-      tags: scenario.tags.clone(),
-      steps: vec![JsStepResult {
-        keyword: "World".into(),
-        text: "bind fixtures".into(),
-        line: 0,
-        duration: Duration::ZERO,
-        status: JsStepStatus::Failed(message),
-      }],
-      passed: false,
-      skipped: false,
-    }
   }
 }
 
@@ -1761,6 +1716,9 @@ async fn teardown_worker_session(key: SessionKey) -> Result<(), String> {
     return Ok(());
   };
   let Some(session) = cell.get() else { return Ok(()) };
+  let limit = session.hook_limit;
+  let armed = session.session.start_phase(limit).await;
+  armed.map_err(|e| session.bundle.format_error(&e))?;
   let hooks = session
     .after_all()
     .await
@@ -1882,8 +1840,7 @@ async fn scenario_world(
   test_info: &Arc<TestInfo>,
   request: Arc<ferridriver::http_client::HttpClient>,
   browser_config: &ferridriver_test::config::BrowserConfig,
-) -> Result<BrowserWorld, ferridriver_test::model::TestFailure> {
-  use ferridriver_test::model::TestFailure;
+) -> Result<Box<BrowserWorld>, TestFailure> {
   let modifiers: Arc<TestModifiers> = pool
     .get("__test_modifiers")
     .await
@@ -1921,65 +1878,7 @@ async fn scenario_world(
   } else {
     BrowserWorld::without_browser_with_modifiers(Arc::clone(test_info), request, browser_config.clone(), modifiers)
   };
-  Ok(world)
-}
-
-/// The test outcome of a finished JS scenario.
-fn scenario_verdict(result: &JsScenarioResult, strict: bool) -> Result<(), ferridriver_test::model::TestFailure> {
-  if result.skipped {
-    return Err(ferridriver_test::model::TestFailure::msg(format!(
-      "{TEST_SKIP_SENTINEL}scenario skipped"
-    )));
-  }
-  if result.passed {
-    return Ok(());
-  }
-  // Non-strict mode: undefined / pending steps don't fail the
-  // test — they're reported as `StepStatus::Pending` and the
-  // scenario passes overall (mirrors the Rust executor's
-  // `Err(e) if e.pending && !self.strict` branch).
-  let only_pending = !strict
-    && result.steps.iter().all(|s| {
-      matches!(
-        s.status,
-        JsStepStatus::Passed | JsStepStatus::Skipped | JsStepStatus::Pending | JsStepStatus::Undefined(_)
-      )
-    });
-  if only_pending {
-    return Ok(());
-  }
-  let msg = result
-    .steps
-    .iter()
-    .find_map(|s| match &s.status {
-      JsStepStatus::Failed(m) | JsStepStatus::Undefined(m) => Some(m.clone()),
-      JsStepStatus::Pending => Some(format!("pending: {}{}", s.keyword, s.text)),
-      _ => None,
-    })
-    .unwrap_or_else(|| "scenario failed".to_string());
-  Err(ferridriver_test::model::TestFailure::msg(msg))
-}
-
-/// How a feature's scenarios are scheduled. Respects `@serial` /
-/// `@mode:serial` / `@mode:parallel` / `@mode:default` tags, falling back to
-/// `SuiteMode::Parallel` when `fully_parallel` is enabled (and isolation is not
-/// per-feature), or `SuiteMode::Ordered` otherwise — matching Playwright's rule
-/// that scenarios within one file execute in declaration order unless
-/// `fullyParallel: true` or `@mode:parallel` is set, while separate feature
-/// files run in parallel across workers.
-fn suite_mode(
-  tag_mode: Option<ferridriver_test::model::SuiteMode>,
-  isolate: ferridriver_test::config::BddIsolation,
-  fully_parallel: bool,
-) -> ferridriver_test::model::SuiteMode {
-  use ferridriver_test::model::SuiteMode;
-  if let Some(mode) = tag_mode {
-    mode
-  } else if isolate == ferridriver_test::config::BddIsolation::Feature || !fully_parallel {
-    SuiteMode::Ordered
-  } else {
-    SuiteMode::Parallel
-  }
+  Ok(Box::new(world))
 }
 
 /// What names a scenario's VM under `isolate = "scenario"`.
@@ -1989,24 +1888,6 @@ fn scenario_vm_key(scenario: &ScenarioExecution) -> Arc<str> {
     scenario.feature_path.display(),
     crate::translate::scenario_line(scenario).unwrap_or(0)
   ))
-}
-
-/// Deterministic Fisher-Yates shuffle matching `translate::fisher_yates_shuffle`.
-fn fisher_yates_shuffle<T>(items: &mut [T], seed: u64) {
-  let len = items.len();
-  if len <= 1 {
-    return;
-  }
-  let mut state = seed;
-  for i in (1..len).rev() {
-    state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut z = state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^= z >> 31;
-    let j = usize::try_from(z % (i as u64 + 1)).unwrap_or(i);
-    items.swap(i, j);
-  }
 }
 
 /// Translate parsed Gherkin features into a `TestPlan` whose scenarios
@@ -2034,6 +1915,201 @@ struct JsPlanContext {
   strict: bool,
 }
 
+/// What one scenario of the plan runs with.
+struct ScenarioParts {
+  scenario: Arc<ScenarioExecution>,
+  /// See [`scenario_vm_key`].
+  vm_key: Arc<str>,
+  bundle: Arc<CompiledBundle>,
+  cwd: Arc<Path>,
+  step_graph: u64,
+  setup: Arc<BddSessionSetup>,
+  config_use: Option<Arc<serde_json::Value>>,
+  browser_config: Arc<ferridriver_test::config::BrowserConfig>,
+  retries: ferridriver_test::config::Retries,
+}
+
+/// A scenario open in its worker's VM: what the runner's phases share.
+struct OpenScenario {
+  parts: Arc<ScenarioParts>,
+  session: Arc<JsBddSession>,
+  session_key: SessionKey,
+  test_info: Arc<TestInfo>,
+  bridge: Arc<InfoBridge>,
+  world: tokio::sync::Mutex<Box<BrowserWorld>>,
+  ran: tokio::sync::Mutex<JsStepsRun>,
+  started: Instant,
+}
+
+/// What an [`OpenScenario`] is kept under in its test's fixture pool.
+const OPEN_SCENARIO: &str = "__js_scenario";
+
+impl OpenScenario {
+  /// The scenario in its worker's VM, which is started if this is its first.
+  async fn open(pool: &FixturePool, parts: Arc<ScenarioParts>) -> Result<Self, TestFailure> {
+    let started = Instant::now();
+    let test_info: Arc<TestInfo> = pool
+      .get("test_info")
+      .await
+      .map_err(|e| TestFailure::wrap("fixture 'test_info' failed", &e))?;
+    let request = pool
+      .get("request")
+      .await
+      .map_err(|e| TestFailure::wrap("fixture 'request' failed", &e))?;
+    let session = Box::pin(worker_session(
+      test_info.worker_index,
+      Arc::clone(&parts.bundle),
+      parts.step_graph,
+      Arc::clone(&parts.cwd),
+      &parts.setup,
+      pool,
+      &parts.scenario.feature_path,
+      &parts.vm_key,
+      test_info.retry,
+    ))
+    .await;
+    if session.is_err() && test_info.progress.remaining() == Some(Duration::ZERO) {
+      // The load was halted by the budget, which the runner answers for.
+      return std::future::pending().await;
+    }
+    let (session, session_key) = session.map_err(|e| TestFailure::msg(format!("JS step load failed: {e}")))?;
+    let matches = session.match_steps(&parts.scenario);
+    let world = Box::pin(scenario_world(
+      pool,
+      &session,
+      &matches,
+      &parts.scenario.tags,
+      &test_info,
+      request,
+      &parts.browser_config,
+    ))
+    .await?;
+    drop(matches);
+    let bridge = session.bridge(&parts.scenario, &world);
+    Ok(Self {
+      parts,
+      session,
+      session_key,
+      test_info,
+      bridge,
+      world: tokio::sync::Mutex::new(world),
+      ran: tokio::sync::Mutex::new(JsStepsRun::default()),
+      started,
+    })
+  }
+
+  /// Open the scenario in the worker's VM, with the fixtures its steps and
+  /// hooks need. It is closed with the test's own fixtures.
+  async fn prepare(pool: &FixturePool, parts: Arc<ScenarioParts>) -> Result<(), TestFailure> {
+    let open = Arc::new(Box::pin(Self::open(pool, parts)).await?);
+    pool.inject(OPEN_SCENARIO, Arc::clone(&open));
+    let closing = Arc::clone(&open);
+    pool.register_teardown(
+      OPEN_SCENARIO,
+      Arc::clone(&open) as _,
+      Arc::new(move |_| {
+        let closing = Arc::clone(&closing);
+        Box::pin(async move { closing.close().await.map_err(ferridriver::FerriError::backend) })
+      }),
+    );
+    open.start_phase().await.map_err(TestFailure::msg)?;
+    let begun = {
+      let mut world = open.world.lock().await;
+      let begun = open.session.begin(
+        &open.parts.scenario,
+        &mut world,
+        open.parts.config_use.as_deref(),
+        &open.bridge,
+      );
+      begun.await
+    };
+    open.settle(begun).await.map_err(TestFailure::msg)
+  }
+
+  /// Halt the VM when the runner's phase is over, should a step or a hook
+  /// never let go of it.
+  async fn start_phase(&self) -> Result<(), String> {
+    let limit = self.test_info.progress.remaining();
+    let vm = &self.session.session;
+    vm.start_phase(limit)
+      .await
+      .map_err(|e| self.parts.bundle.format_error(&e))
+  }
+
+  async fn settle<T>(&self, ended: T) -> T {
+    self.session.session.settle(&self.test_info.progress, ended).await
+  }
+
+  async fn run(&self, strict: bool) -> Result<(), TestFailure> {
+    let mut world = self.world.lock().await;
+    let mut ran = self.ran.lock().await;
+    self.session.run_steps(&self.parts.scenario, &mut world, &mut ran).await;
+    self.settle(ran.verdict(strict)).await
+  }
+
+  async fn run_after_hooks(&self) -> Result<(), TestFailure> {
+    self.start_phase().await.map_err(TestFailure::msg)?;
+    let end = {
+      let ran = self.ran.lock().await;
+      let cut = match self.test_info.progress.status() {
+        Some(TestStatus::TimedOut) => Some("the scenario timed out"),
+        Some(TestStatus::Interrupted) => Some("the scenario was interrupted"),
+        _ => None,
+      };
+      let status = if cut.is_some() { "FAILED" } else { ran.status() };
+      let message = ran.message().or_else(|| cut.map(str::to_string));
+      let failures: Vec<&str> = message.iter().map(String::as_str).collect();
+      let retries = ferridriver_test::retries::granted(&self.parts.retries, &failures);
+      ScenarioEnd {
+        status,
+        will_be_retried: status == "FAILED" && self.test_info.retry < retries,
+        message,
+        duration: self.started.elapsed(),
+      }
+    };
+    let ended = self
+      .session
+      .run_after_hooks(&self.parts.scenario, &self.test_info, end)
+      .await;
+    self.settle(ended).await.map_err(TestFailure::msg)
+  }
+
+  async fn close(&self) -> Result<(), String> {
+    let started = self.start_phase().await;
+    let (attachments, ended) = self.session.end(&self.bridge).await;
+    forward_attachments(&self.test_info, attachments).await;
+    let vm = if self.parts.setup.isolate == ferridriver_test::config::BddIsolation::Scenario {
+      teardown_worker_session(self.session_key.clone()).await
+    } else {
+      let vm = &self.session.session;
+      vm.start_phase(None)
+        .await
+        .map_err(|e| self.parts.bundle.format_error(&e))
+    };
+    let errors: Vec<String> = [started, ended, vm].into_iter().filter_map(Result::err).collect();
+    if errors.is_empty() {
+      Ok(())
+    } else {
+      Err(errors.join("; "))
+    }
+  }
+}
+
+/// The `After` hooks, which report themselves by the names they were given.
+fn after_hook() -> EachHook {
+  EachHook {
+    call: Arc::new(|pool, _| {
+      Box::pin(async move {
+        match pool.try_get_cached::<OpenScenario>(OPEN_SCENARIO) {
+          Some(open) => open.run_after_hooks().await,
+          None => Ok(()),
+        }
+      })
+    }),
+    reported: false,
+  }
+}
+
 fn js_fixture_requests(scenario: &ScenarioExecution, probe: Option<&StepPlanProbe>) -> Vec<String> {
   if probe.is_some_and(|p| p.needs_browser(scenario).unwrap_or(false)) {
     vec!["browser", "context", "page", "test_info", "request"]
@@ -2050,7 +2126,7 @@ fn build_js_test_case(
   ctx: &JsPlanContext,
   probe: Option<&StepPlanProbe>,
 ) -> ferridriver_test::model::TestCase {
-  use ferridriver_test::model::{ExpectedStatus, TestCase, TestFailure, TestFn};
+  use ferridriver_test::model::{ExpectedStatus, TestCase, TestFn};
 
   let id = crate::translate::scenario_id(&scenario, crate::translate::scenario_line(&scenario));
   let scenario_key = scenario_vm_key(&scenario);
@@ -2063,81 +2139,26 @@ fn build_js_test_case(
   let fixture_requests = js_fixture_requests(&scenario, probe);
   let scenario = Arc::new(scenario);
 
-  let bundle = Arc::clone(&ctx.bundle);
-  let cwd = Arc::clone(&ctx.cwd);
-  let browser_config = Arc::clone(&ctx.browser_config);
-  let cached_config_use = ctx.cached_config_use.clone();
-  let bdd_strict = ctx.strict;
-  let step_graph = ctx.step_graph;
-  let setup = Arc::clone(&ctx.setup);
-
+  let parts = Arc::new(ScenarioParts {
+    scenario,
+    vm_key: scenario_key,
+    bundle: Arc::clone(&ctx.bundle),
+    cwd: Arc::clone(&ctx.cwd),
+    step_graph: ctx.step_graph,
+    setup: Arc::clone(&ctx.setup),
+    config_use: ctx.cached_config_use.clone(),
+    browser_config: Arc::clone(&ctx.browser_config),
+    retries: effective_retries,
+  });
+  let prepare: TestFn = Arc::new(move |pool: FixturePool| {
+    let parts = Arc::clone(&parts);
+    Box::pin(async move { Box::pin(OpenScenario::prepare(&pool, parts)).await })
+  });
+  let strict = ctx.strict;
   let test_fn: TestFn = Arc::new(move |pool: FixturePool| {
-    let effective_retries = effective_retries.clone();
-    let scenario = Arc::clone(&scenario);
-    let scenario_key = Arc::clone(&scenario_key);
-    let bundle = Arc::clone(&bundle);
-    let cwd = Arc::clone(&cwd);
-    let browser_config = Arc::clone(&browser_config);
-    let cached_config_use = cached_config_use.clone();
-    let setup = Arc::clone(&setup);
     Box::pin(async move {
-      let test_info: Arc<TestInfo> = pool
-        .get("test_info")
-        .await
-        .map_err(|e| TestFailure::wrap("fixture 'test_info' failed", &e))?;
-      let request = pool
-        .get("request")
-        .await
-        .map_err(|e| TestFailure::wrap("fixture 'request' failed", &e))?;
-
-      let (session, session_key) = Box::pin(worker_session(
-        test_info.worker_index,
-        bundle,
-        step_graph,
-        cwd,
-        &setup,
-        &pool,
-        &scenario.feature_path,
-        &scenario_key,
-        test_info.retry,
-      ))
-      .await
-      .map_err(|e| TestFailure::msg(format!("JS step load failed: {e}")))?;
-
-      let scenario_isolated = setup.isolate == ferridriver_test::config::BddIsolation::Scenario;
-      let matches = session.match_steps(&scenario);
-      let outcome = match scenario_world(
-        &pool,
-        &session,
-        &matches,
-        &scenario.tags,
-        &test_info,
-        request,
-        &browser_config,
-      )
-      .await
-      {
-        Ok(mut world) => {
-          let (result, attachments) = Box::pin(session.run_scenario_matched(
-            &scenario,
-            &mut world,
-            matches,
-            cached_config_use.as_deref(),
-            &effective_retries,
-          ))
-          .await;
-          forward_attachments(&test_info, attachments).await;
-          scenario_verdict(&result, bdd_strict)
-        },
-        Err(err) => Err(err),
-      };
-
-      if scenario_isolated {
-        drop(session);
-        let teardown = teardown_worker_session(session_key).await.map_err(TestFailure::msg);
-        return outcome.and(teardown);
-      }
-      outcome
+      let open: Arc<OpenScenario> = pool.get(OPEN_SCENARIO).await?;
+      Box::pin(open.run(strict)).await
     })
   });
 
@@ -2145,6 +2166,7 @@ fn build_js_test_case(
     option_fixtures: None,
     metadata,
     id,
+    prepare: Some(prepare),
     test_fn,
     fixture_requests,
     annotations,
@@ -2152,28 +2174,6 @@ fn build_js_test_case(
     retries: retries.map(Into::into),
     expected_status: ExpectedStatus::Pass,
     use_options,
-  }
-}
-
-fn apply_scenario_order(suites: &mut [ferridriver_test::model::TestSuite], order: &str) {
-  if !order.starts_with("random") {
-    return;
-  }
-  let seed: u64 = if let Some(seed_str) = order.strip_prefix("random:") {
-    seed_str.parse().unwrap_or_else(|_| {
-      use std::hash::{Hash, Hasher};
-      let mut hasher = std::collections::hash_map::DefaultHasher::new();
-      seed_str.hash(&mut hasher);
-      hasher.finish()
-    })
-  } else {
-    std::time::SystemTime::now()
-      .duration_since(std::time::UNIX_EPOCH)
-      .map_or(42, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-  };
-  tracing::info!("shuffling scenarios with seed {seed}");
-  for suite in suites {
-    fisher_yates_shuffle(&mut suite.tests, seed);
   }
 }
 
@@ -2191,7 +2191,7 @@ pub fn translate_features_js_with_probe(
   options: &crate::scenario::ExpandOptions,
   probe: Option<&StepPlanProbe>,
 ) -> ferridriver_test::model::TestPlan {
-  use ferridriver_test::model::{Hooks, TestSuite};
+  use ferridriver_test::model::{Hooks, SuiteMode, SuiteScope, TestSuite};
 
   let ctx = JsPlanContext {
     cwd: Arc::from(cwd),
@@ -2231,18 +2231,27 @@ pub fn translate_features_js_with_probe(
       .map(|s| build_js_test_case(s, &ctx, probe))
       .collect();
 
+    // A VM per feature is only shared by scenarios that stay together.
+    let own_vm = config.isolate == ferridriver_test::config::BddIsolation::Feature;
     suites.push(TestSuite {
-      serial_scope: None,
-      name: feature_name,
-      file: feature_path,
+      name: feature_name.clone(),
+      file: feature_path.clone(),
       tests,
-      hooks: Hooks::default(),
       annotations: Vec::new(),
-      mode: suite_mode(tag_mode, config.isolate, config.fully_parallel),
+      scope: Arc::new(SuiteScope {
+        key: feature_path,
+        label: feature_name,
+        mode: tag_mode.or_else(|| own_vm.then_some(SuiteMode::Ordered)),
+        hooks: Hooks {
+          after_each: vec![after_hook()],
+          ..Hooks::default()
+        },
+        ..SuiteScope::default()
+      }),
     });
   }
 
-  apply_scenario_order(&mut suites, &config.order);
+  crate::translate::apply_scenario_order(&mut suites, &config.order);
 
   let total_tests = suites.iter().map(|s| s.tests.len()).sum();
   ferridriver_test::model::TestPlan {
@@ -2250,6 +2259,7 @@ pub fn translate_features_js_with_probe(
     suites,
     total_tests,
     shard: None,
+    fully_parallel: config.fully_parallel,
   }
 }
 
@@ -2390,7 +2400,7 @@ mod tests {
     let session = session_from_js(src).await;
     let mut world = dummy_world();
     let sc = simple_scenario(&[("Given ", "a step")], &[]);
-    let res = session.run_scenario(&sc, &mut world).await;
+    let res = Box::pin(session.run_scenario(&sc, &mut world)).await;
     assert!(!res.passed);
     assert!(!res.skipped);
     // Step failed due to BeforeStep hook (not warn-only!)
@@ -2415,12 +2425,17 @@ mod tests {
     let session = session_from_js(src).await;
     let mut world = dummy_world();
     let sc = simple_scenario(&[("Given ", "first skips"), ("Then ", "second should not run")], &[]);
-    let res = session.run_scenario(&sc, &mut world).await;
+    let res = Box::pin(session.run_scenario(&sc, &mut world)).await;
     assert!(res.skipped);
     assert!(!res.passed);
     assert_eq!(res.steps[0].status, JsStepStatus::Skipped);
     assert_eq!(res.steps[1].status, JsStepStatus::Skipped);
-    let verdict = scenario_verdict(&res, true).unwrap_err();
+    let ran = JsStepsRun {
+      steps: res.steps,
+      failed: false,
+      skipped: true,
+    };
+    let verdict = ran.verdict(true).unwrap_err();
     assert!(verdict.message.contains(TEST_SKIP_SENTINEL), "got: {}", verdict.message);
   }
 
@@ -2508,7 +2523,10 @@ Feature: Wiring
       Some(&probe),
     );
     assert_eq!(plan.suites.len(), 1);
-    assert_eq!(plan.suites[0].mode, ferridriver_test::model::SuiteMode::Serial);
+    assert_eq!(
+      plan.suites[0].scope.mode,
+      Some(ferridriver_test::model::SuiteMode::Serial)
+    );
     let data_tc = plan.suites[0].tests.iter().find(|t| t.id.name == "Data only").unwrap();
     assert_eq!(data_tc.retries, Some(2.into()));
     assert_eq!(data_tc.timeout, Some(Duration::from_secs(45)));

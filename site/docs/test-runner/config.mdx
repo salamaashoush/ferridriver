@@ -603,7 +603,7 @@ The `TestConfig` Rust struct in `ferridriver-config` is the canonical schema. Ke
 | `workers` | `Option<u32>` | `None` | Positive integer, numeric string, or percentage (for example, `"50%"`). Default `None` uses half of logical CPU cores (`(cpus / 2).max(1)`); `0` is a parse error |
 | `retries` | `u32` or list | `0` | Per-test retries on failure, or [rules by error message](/concepts/parallelism-and-isolation#conditional-retries) |
 | `retryStrategy` | enum | `"immediate"` | `"immediate"` (ahead of the tests still queued), `"deferred"` (after them) or `"isolated"` (after everything, one at a time) |
-| `fullyParallel` | `bool` | `false` | Run all tests in parallel even within suites |
+| `fullyParallel` | `bool` | `false` | Run the tests of one file on several workers at once. Off, a file's tests run in order on one worker while other files run beside it, except in a `describe` with `mode: "parallel"` |
 | `repeatEach` | `u32` | `1` | Repeat each test `N` times for flakiness detection |
 | `forbidOnly` | `bool` | `false` | Fail the run if any `#[ferritest(only)]`, JS/TS `test.only`, or BDD `@only` is present |
 | `failFast` | `bool` | `false` | Stop after the first failure |

@@ -412,9 +412,10 @@ fn run_test_and_finish_suite_json_rpc_round_trip() {
 
 #[test]
 fn select_test_assignment_matches_by_title_id_and_rejects_ambiguous() {
-  use ferridriver_test::model::{ExpectedStatus, Hooks, SuiteMode, TestCase, TestId, TestPlan, TestSuite};
+  use ferridriver_test::model::{ExpectedStatus, SuiteMode, TestCase, TestId, TestPlan, TestSuite};
 
   let mk_case = |name: &str| TestCase {
+    prepare: None,
     option_fixtures: None,
     id: TestId {
       root_path: None,
@@ -445,13 +446,16 @@ fn select_test_assignment_matches_by_title_id_and_rejects_ambiguous() {
       name: "Demo".into(),
       file: "tests/demo.spec.ts".into(),
       tests: vec![t1, t2],
-      hooks: Hooks::default(),
       annotations: Vec::new(),
-      mode: SuiteMode::Parallel,
-      serial_scope: None,
+      scope: std::sync::Arc::new(ferridriver_test::model::SuiteScope {
+        key: "tests/demo.spec.ts::Demo".into(),
+        mode: Some(SuiteMode::Parallel),
+        ..Default::default()
+      }),
     }],
     total_tests: 2,
     shard: None,
+    fully_parallel: false,
   };
 
   let base_job = RunTestJobArgs {
@@ -484,7 +488,7 @@ fn select_test_assignment_matches_by_title_id_and_rejects_ambiguous() {
   .expect("matched by testId");
   assert_eq!(by_id.test.id.name, "alpha");
   assert_eq!(by_id.test.timeout, Some(Duration::from_millis(4000)));
-  assert_eq!(by_id.suite_key, "tests/demo.spec.ts::Demo");
+  assert_eq!(by_id.scope.key, "tests/demo.spec.ts::Demo");
 
   // Match by substring title.
   let by_title = select_test_assignment(
@@ -497,13 +501,13 @@ fn select_test_assignment_matches_by_title_id_and_rejects_ambiguous() {
   )
   .expect("matched by title");
   assert_eq!(by_title.test.id.name, "beta login");
-  assert_eq!(by_title.suite_key, "custom-suite");
+  assert_eq!(by_title.scope.key, "custom-suite");
 }
 
 #[tokio::test]
 #[expect(clippy::too_many_lines, reason = "end-to-end worker dispatch lifecycle test")]
 async fn dispatch_run_test_and_finish_suite_routing_and_before_all_eviction() {
-  use ferridriver_test::model::{ExpectedStatus, Hooks, SuiteMode, TestCase, TestId};
+  use ferridriver_test::model::{ExpectedStatus, SuiteMode, TestCase, TestId};
 
   let state = WorkerState::new(FerridriverConfig::default(), BrowserPoolConfig::default());
   let (tx, _rx) = mpsc::channel(16);
@@ -556,7 +560,7 @@ async fn dispatch_run_test_and_finish_suite_routing_and_before_all_eviction() {
   // once and afterAll ran on eviction!
   let before_all_calls = Arc::new(AtomicUsize::new(0));
   let after_all_calls = Arc::new(AtomicUsize::new(0));
-  let hooks = Arc::new(Hooks {
+  let hooks = Arc::new(ferridriver_test::model::Hooks {
     before_all: vec![{
       let counter = Arc::clone(&before_all_calls);
       Arc::new(move |_| {
@@ -597,6 +601,7 @@ async fn dispatch_run_test_and_finish_suite_routing_and_before_all_eviction() {
   for name in ["test-a", "test-b"] {
     let assignment = ferridriver_test::dispatcher::TestAssignment {
       test: TestCase {
+        prepare: None,
         option_fixtures: None,
         id: TestId {
           root_path: None,
@@ -617,9 +622,12 @@ async fn dispatch_run_test_and_finish_suite_routing_and_before_all_eviction() {
         metadata: None,
       },
       attempt: 1,
-      suite_key: "tests/suite.spec.ts::SuiteA".into(),
-      hooks: Arc::clone(&hooks),
-      suite_mode: SuiteMode::Parallel,
+      scope: Arc::new(ferridriver_test::model::SuiteScope {
+        key: "tests/suite.spec.ts::SuiteA".into(),
+        hooks: (*hooks).clone(),
+        mode: Some(SuiteMode::Parallel),
+        ..Default::default()
+      }),
     };
     let mut warm = warm_lock.lock().await;
     let run = warm.run_test(assignment).await;

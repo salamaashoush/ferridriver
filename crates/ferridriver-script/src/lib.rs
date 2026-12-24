@@ -21,6 +21,11 @@
 //! Scripting is independent of the BDD step registry — scripts drive the
 //! browser through the `page` / `context` / `request` bindings directly.
 
+// The phases of a test are shared with the integration tests, which name
+// this crate as one.
+#[cfg(test)]
+extern crate self as ferridriver_script;
+
 pub mod bindings;
 pub mod bundle;
 pub mod bytecode_cache;
@@ -57,9 +62,10 @@ pub use bindings::{
   CollectedFileUse, CollectedFixture, CollectedHook, CollectedRegistry, CollectedStep, CollectedSuite, CollectedTest,
   CollectedTestHook, CollectedTests, ExtensionBinding, ExtensionCommandsJs, FORWARDED_CONTEXT_KEYS, HookArg,
   HttpClientJs, HttpResponseJs, JsArg, KeyboardJs, LocatorJs, MouseJs, OptionFixtures, PageJs, ScenarioSpec,
-  ScriptAttachment, StepOutcome, TEST_SKIP_SENTINEL, TOOL_CONTEXT_KEYS, begin_scenario, close_test, collect_registry,
-  collect_tests, drain_attachments, end_scenario, install_extensions, invoke_hook, invoke_step, open_test,
-  run_script_test, run_standalone_hook, run_test, set_hook_world, teardown_worker_fixtures,
+  ScriptAttachment, StepOutcome, TEST_SKIP_SENTINEL, TOOL_CONTEXT_KEYS, begin_scenario, begin_script, begin_test,
+  close_test, collect_registry, collect_tests, drain_attachments, end_scenario, install_extensions, invoke_hook,
+  invoke_step, open_test, run_script_body, run_standalone_hook, run_test_body, run_test_hook, set_hook_world,
+  teardown_worker_fixtures,
 };
 pub use bundle::{
   BundleSourceMap, BundledSource, CompiledBundle, CompiledBundleExt, CompiledExtension, ExtensionSnapshot,

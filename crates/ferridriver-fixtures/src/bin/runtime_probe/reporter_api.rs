@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use ferridriver_test::config::{ProjectConfig, ReporterConfig, TestConfig};
-use ferridriver_test::model::{ExpectedStatus, Hooks, TestAnnotation, TestCase, TestId, TestPlan, TestSuite};
+use ferridriver_test::model::{ExpectedStatus, TestAnnotation, TestCase, TestId, TestPlan, TestSuite};
 use ferridriver_test::reporter::{ReporterMode, api, create_reporters_mode, create_reporters_pub};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -41,6 +41,7 @@ pub(crate) struct Case {
 
 fn case(spec: Case) -> TestCase {
   TestCase {
+    prepare: None,
     option_fixtures: None,
     metadata: None,
     id: TestId {
@@ -69,13 +70,14 @@ fn plan(specs: Vec<Case>) -> TestPlan {
     .map(|spec| {
       let name = spec.describe.clone().unwrap_or_else(|| spec.file.clone());
       TestSuite {
-        serial_scope: None,
         name,
         file: spec.file.clone(),
         tests: vec![case(spec)],
-        hooks: Hooks::default(),
         annotations: Vec::new(),
-        mode: ferridriver_test::model::SuiteMode::default(),
+        scope: std::sync::Arc::new(ferridriver_test::model::SuiteScope {
+          mode: Some(ferridriver_test::model::SuiteMode::default()),
+          ..Default::default()
+        }),
       }
     })
     .collect();
@@ -84,6 +86,7 @@ fn plan(specs: Vec<Case>) -> TestPlan {
     suites,
     total_tests,
     shard: None,
+    fully_parallel: false,
   }
 }
 

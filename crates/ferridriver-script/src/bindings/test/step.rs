@@ -725,6 +725,7 @@ pub(crate) fn set_current_test(
       pending: Vec::new(),
       resolved: Vec::new(),
       opened: false,
+      has_globals: false,
       annotations: None,
       interrupt,
     });
@@ -814,7 +815,7 @@ pub(crate) fn fixture_table(reg: &TestRegistry) -> Vec<CollectedFixture> {
 }
 
 /// Clear the current-test slot (the BDD host ends a scenario without
-/// going through [`run_test`]).
+/// going through [`close_test`](super::close_test)).
 pub(crate) fn clear_current_test(ctx: &Ctx<'_>) -> Result<(), ScriptError> {
   crate::bindings::expect::set_expect_bridge(ctx, None);
   crate::bindings::uncaught::set_running_test(ctx, None);

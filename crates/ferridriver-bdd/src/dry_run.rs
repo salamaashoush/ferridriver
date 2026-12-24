@@ -14,8 +14,8 @@ use rustc_hash::FxHashMap;
 use ferridriver_test::config::TestConfig;
 use ferridriver_test::listing::StepIssue;
 use ferridriver_test::model::{
-  ExpectedStatus, Hooks, StepCategory, StepLocation, SuiteMode, TestCase, TestFailure, TestFn, TestId, TestInfo,
-  TestPlan, TestSuite,
+  ExpectedStatus, StepCategory, StepLocation, SuiteScope, TestCase, TestFailure, TestFn, TestId, TestInfo, TestPlan,
+  TestSuite,
 };
 
 use crate::feature::FeatureSet;
@@ -165,8 +165,7 @@ pub fn translate_with_style(
     if scenarios.is_empty() {
       continue;
     }
-    let mode = crate::translate::suite_mode_from_tags(scenarios.iter().flat_map(|s| s.tags.iter().map(String::as_str)))
-      .unwrap_or(SuiteMode::Parallel);
+    let mode = crate::translate::suite_mode_from_tags(scenarios.iter().flat_map(|s| s.tags.iter().map(String::as_str)));
     let mut tests = Vec::with_capacity(scenarios.len());
     for scenario in scenarios {
       let id = crate::translate::scenario_id(&scenario, crate::translate::scenario_line(&scenario));
@@ -182,6 +181,7 @@ pub fn translate_with_style(
         timeout: crate::translate::scenario_timeout(&scenario),
         retries: crate::translate::scenario_retries(&scenario).map(Into::into),
         id,
+        prepare: None,
         test_fn: dry_run_fn(Arc::new(scenario), Arc::from(found), config.strict),
         fixture_requests: vec!["test_info".to_string()],
         expected_status: ExpectedStatus::Pass,
@@ -191,10 +191,13 @@ pub fn translate_with_style(
       name: feature.feature.name.clone(),
       file: feature.path.display().to_string(),
       tests,
-      hooks: Hooks::default(),
       annotations: Vec::new(),
-      mode,
-      serial_scope: None,
+      scope: Arc::new(SuiteScope {
+        key: feature.path.display().to_string(),
+        label: feature.feature.name.clone(),
+        mode,
+        ..SuiteScope::default()
+      }),
     });
   }
   let total_tests = suites.iter().map(|s| s.tests.len()).sum();
@@ -204,6 +207,7 @@ pub fn translate_with_style(
       suites,
       total_tests,
       shard: None,
+      fully_parallel: config.fully_parallel,
     },
     issues,
   )
@@ -290,7 +294,10 @@ Feature: Special
       SnippetStyle::TypeScript,
     );
     assert_eq!(plan.suites.len(), 1);
-    assert_eq!(plan.suites[0].mode, SuiteMode::Serial);
+    assert_eq!(
+      plan.suites[0].scope.mode,
+      Some(ferridriver_test::model::SuiteMode::Serial)
+    );
     assert_eq!(plan.suites[0].tests[0].retries, Some(3.into()));
     assert_eq!(plan.suites[0].tests[0].timeout, Some(std::time::Duration::from_secs(5)));
 

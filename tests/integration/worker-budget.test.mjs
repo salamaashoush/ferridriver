@@ -17,6 +17,7 @@ for (const [workers, cap, expectedPeak] of [[2, 0, 2], [1, 0, 1], [4, 1, 4]]) {
       'ferridriver.toml': `[test]
         testMatch = ["*.test.ts"]
         workers = ${workers}
+        fullyParallel = true
         maxParallelProjects = ${cap}
         reporter = [{ name = "null" }]
         [[test.projects]]

@@ -109,8 +109,9 @@ pub use secrets::SecretsJs;
 pub use sidecars::{SidecarJs, SidecarPool, SidecarsJs, install_sidecars, sidecar_pool};
 pub use test::{
   CONTEXT_OPTIONS, CollectedAnnotation, CollectedFileConfigure, CollectedFileUse, CollectedFixture, CollectedSuite,
-  CollectedTest, CollectedTestHook, CollectedTests, OptionFixtures, TEST_SKIP_SENTINEL, close_test, collect_tests,
-  install_test, open_test, run_script_test, run_standalone_hook, run_test, teardown_worker_fixtures,
+  CollectedTest, CollectedTestHook, CollectedTests, OptionFixtures, TEST_SKIP_SENTINEL, begin_script, begin_test,
+  close_test, collect_tests, install_test, open_test, run_script_body, run_standalone_hook, run_test_body,
+  run_test_hook, teardown_worker_fixtures,
 };
 pub use test_debug::{PendingAction, TestDebugControl};
 pub use video::VideoJs;

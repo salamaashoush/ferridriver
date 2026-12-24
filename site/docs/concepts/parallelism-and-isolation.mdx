@@ -151,7 +151,11 @@ Pre-creating renderer processes increases peak memory and competes for CPU if `w
 
 ## Parallel vs. serial suites
 
-By default, every test is dispatched independently in parallel. Mark a suite `serial` only when tests share external state that cannot be isolated per test (such as an ordered checkout workflow against a shared staging record):
+Test files (and feature files, and the modules of a Rust test binary) run in parallel; the tests within one run in order on one worker, as in Playwright. A test that fails there does not stop the ones after it.
+
+To run the tests of a file in parallel too, set `fullyParallel = true` in the config, pass `--fully-parallel`, or mark one suite with `test.describe.configure({ mode: 'parallel' })`, `#[ferritest_suite(mode = "parallel")]` or the `@mode:parallel` tag. `#[before_all]` and `beforeAll` hooks then run once on every worker that takes tests from the suite.
+
+Mark a suite `serial` only when tests share external state that cannot be isolated per test (such as an ordered checkout workflow against a shared staging record):
 
 <Tabs groupId="lang">
 <Tab label="Rust">
@@ -213,7 +217,7 @@ ferridriver test --shard 3/3 --reporter blob
 ferridriver merge-reports blob-reports/ --reporter html --reporter junit=test-results/junit.xml
 ```
 
-- **Duration-balanced / custom sharding:** pass `--shard-assignment <file>` alongside `--shard N/M` to supply a deterministic test-to-shard mapping (for example, generated from historical test timings). Serial groups are validated so a group is never split across shards.
+- **Duration-balanced / custom sharding:** pass `--shard-assignment <file>` alongside `--shard N/M` to supply a deterministic test-to-shard mapping (for example, generated from historical test timings). Tests that run in order on one worker, a whole file unless it is parallel, are never split across shards.
 - **Exit code:** `ferridriver merge-reports` exits non-zero if any merged test failed, so the merge job can gate CI directly.
 
 ## Retries and flaky detection

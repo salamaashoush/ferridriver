@@ -866,16 +866,18 @@ mod tests {
     let mut plan = TestPlan {
       repetitions_expanded: false,
       suites: vec![crate::model::TestSuite {
-        serial_scope: None,
         name: "s".into(),
         file: "a.spec.ts".into(),
         tests: vec![case("keep"), case("drop")],
-        hooks: crate::model::Hooks::default(),
         annotations: Vec::new(),
-        mode: crate::model::SuiteMode::Parallel,
+        scope: std::sync::Arc::new(crate::model::SuiteScope {
+          mode: Some(crate::model::SuiteMode::Parallel),
+          ..Default::default()
+        }),
       }],
       total_tests: 2,
       shard: None,
+      fully_parallel: false,
     };
     retain_tests(&mut plan, |test| test.id.name == "keep");
     assert_eq!(plan.total_tests, 1);
@@ -967,16 +969,18 @@ mod tests {
     let plan = || TestPlan {
       repetitions_expanded: false,
       suites: vec![crate::model::TestSuite {
-        serial_scope: None,
         name: "s".into(),
         file: "a.spec.ts".into(),
         tests: vec![case("keep"), case("drop")],
-        hooks: crate::model::Hooks::default(),
         annotations: Vec::new(),
-        mode: crate::model::SuiteMode::Parallel,
+        scope: std::sync::Arc::new(crate::model::SuiteScope {
+          mode: Some(crate::model::SuiteMode::Parallel),
+          ..Default::default()
+        }),
       }],
       total_tests: 2,
       shard: None,
+      fully_parallel: false,
     };
     let wanted = case("keep").id.stable_id("cdp-pipe");
     let filter = RequestFilter::new(&request(json!({ "testIds": [wanted] })), Path::new("/repo"));
@@ -1003,6 +1007,7 @@ mod tests {
 
   fn case(name: &str) -> crate::model::TestCase {
     crate::model::TestCase {
+      prepare: None,
       option_fixtures: None,
       metadata: None,
       id: crate::model::TestId {

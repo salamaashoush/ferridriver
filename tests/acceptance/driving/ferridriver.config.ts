@@ -10,6 +10,7 @@ import { defineConfig, devices } from '@ferridriver/test';
 // beside this file. Everything a module CAN decide is here.
 export default defineConfig({
   test: {
+    fullyParallel: true,
     features: ['features/**/*.feature'],
     steps: ['steps/**/*.ts'],
     snapshotPathTemplate: '{testDir}/__screenshots__/{projectName}/{platform}/{arg}{ext}',

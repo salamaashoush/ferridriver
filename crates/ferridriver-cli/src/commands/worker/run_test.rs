@@ -97,14 +97,6 @@ pub(crate) struct FinishSuiteResultPayload {
   pub active_suites: usize,
 }
 
-fn default_suite_key(test: &ferridriver_test::model::TestCase) -> String {
-  test
-    .id
-    .suite
-    .as_ref()
-    .map_or_else(|| test.id.file.clone(), |s| format!("{}::{s}", test.id.file))
-}
-
 fn test_status_label(status: ferridriver_test::model::TestStatus) -> &'static str {
   match status {
     ferridriver_test::model::TestStatus::Passed => "passed",
@@ -183,19 +175,21 @@ pub(super) fn select_test_assignment(
   if let Some(timeout_ms) = job.timeout_ms {
     test.timeout = Some(Duration::from_millis(timeout_ms));
   }
-  let suite_key = job
-    .suite_key
-    .as_deref()
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-    .map_or_else(|| default_suite_key(&test), str::to_owned);
+  let suite_key = job.suite_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
+  let scope = suite_key.map_or_else(
+    || Arc::clone(&suite.scope),
+    |key| {
+      Arc::new(ferridriver_test::model::SuiteScope {
+        key: key.to_owned(),
+        ..(*suite.scope).clone()
+      })
+    },
+  );
 
   Ok(ferridriver_test::dispatcher::TestAssignment {
     test,
     attempt: job.attempt.max(1),
-    suite_key,
-    hooks: Arc::new(suite.hooks.clone()),
-    suite_mode: suite.mode,
+    scope,
   })
 }
 
@@ -361,7 +355,7 @@ pub(super) async fn handle_run_test(
   };
 
   let project = job.project.as_deref().unwrap_or_default().to_owned();
-  let suite_key = assignment.suite_key.clone();
+  let suite_key = assignment.scope.key.clone();
   let mut warm = warm_lock.lock().await;
   let single = warm.run_test(assignment).await;
 
@@ -382,12 +376,8 @@ pub(super) async fn handle_run_test(
 
   let outcome = &single.result.outcome;
   let status = test_status_label(outcome.status).to_owned();
-  let passed = matches!(
-    outcome.status,
-    ferridriver_test::model::TestStatus::Passed
-      | ferridriver_test::model::TestStatus::Skipped
-      | ferridriver_test::model::TestStatus::Flaky
-  );
+  let passed = ferridriver_test::model::outcome_kind(&[outcome.status], outcome.expected_status)
+    != ferridriver_test::model::TestOutcomeKind::Unexpected;
   let payload = RunTestResultPayload {
     test_id: outcome.test_id.stable_id(&project),
     title: outcome.test_id.full_name(),

@@ -9,6 +9,7 @@ use ferridriver_test::runner::TestRunner;
 
 fn make_test(i: usize) -> TestCase {
   TestCase {
+    prepare: None,
     option_fixtures: None,
     metadata: None,
     id: TestId {
@@ -36,16 +37,18 @@ async fn run_bench(label: &str, num_tests: usize, num_workers: u32) -> String {
   let plan = TestPlan {
     repetitions_expanded: false,
     suites: vec![TestSuite {
-      serial_scope: None,
       name: "no_browser".into(),
       file: "bench_lazy_browser.rs".into(),
       tests: (0..num_tests).map(make_test).collect(),
-      hooks: Hooks::default(),
       annotations: Vec::new(),
-      mode: SuiteMode::Parallel,
+      scope: std::sync::Arc::new(ferridriver_test::model::SuiteScope {
+        mode: Some(SuiteMode::Parallel),
+        ..Default::default()
+      }),
     }],
     total_tests: num_tests,
     shard: None,
+    fully_parallel: true,
   };
 
   let config = TestConfig {

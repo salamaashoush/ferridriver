@@ -141,7 +141,9 @@ You can also define `base_url` at `scope = "test"` depending on a per-test serve
 
 All hook macros (`#[before_all]`, `#[after_all]`, `#[before_each]`, `#[after_each]`) take no attributes. Hook parameters resolve fixtures the same way tests do (`&T`, `Arc<T>`, `#[from("...")]`, or `TestContext`), and hooks support both implicit `?` and explicit `IntoTestResult` return types.
 
-- Suite hooks (`#[before_all]` / `#[after_all]`) run once per suite per worker.
+- Suite hooks (`#[before_all]` / `#[after_all]`) run once per suite per worker: before its first test, and before the worker goes on to a test outside the suite. Each has the test timeout to itself.
+- A test that timed out still has its `after_each` hooks run, and one that hangs there still has its fixtures torn down.
+- A worker whose test timed out is replaced, so the tests after it start with fresh worker fixtures and suite hooks.
 - Test hooks (`#[before_each]` / `#[after_each]`) run around every test.
 - **Parent-module inheritance**: hooks declared at the crate root apply to every suite in the binary, and hooks declared in a parent module apply to all nested child modules. `before_*` hooks execute **outermost-to-innermost** (in source order within each module); `after_*` hooks execute **innermost-to-outermost**.
 
@@ -191,7 +193,7 @@ sequenceDiagram
 
   G->>W: inherit Global fixtures
   S->>W: beforeAll (outer -> inner, once per worker per suite)
-  loop each test
+  loop each test of the suite
     W->>F: resolve auto + requested Test fixtures (incl. base_url, context, page, request)
     W->>T: beforeEach (outer -> inner)
     W->>T: run body (timeout; 3x for slow)
@@ -201,7 +203,7 @@ sequenceDiagram
     end
     W->>F: close context + teardown Test fixtures (LIFO)
   end
-  W->>S: afterAll (inner -> outer, on worker shutdown)
+  W->>S: afterAll (inner -> outer, before a test outside the suite)
   W->>G: teardown Worker fixtures (LIFO)
   G->>G: teardown Global fixtures (LIFO)
 ```

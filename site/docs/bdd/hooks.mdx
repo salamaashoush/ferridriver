@@ -156,7 +156,7 @@ Special Gherkin tags control execution behavior directly on a feature, rule, or 
 | `@use(key=value,...)` | Override context options before browser context creation (e.g. `@use(locale=fr-FR,hasTouch)`) |
 | `@key(value)` | Attach a generic info annotation to the scenario (e.g. `@issue(JIRA-42)` → `TestAnnotation::Info`) |
 
-Separate `.feature` files always run in parallel across workers. Within a single `.feature` file, JS/TS BDD suites run scenarios in **declaration order** (matching Playwright) unless `fullyParallel = true` (with `isolate != "feature"`) or `@mode:parallel` is set; pure-Rust `bdd_main!()` suites default to parallel execution within a feature.
+Separate `.feature` files always run in parallel across workers. Within a single `.feature` file, scenarios run in **declaration order** on one worker (matching Playwright) unless `fullyParallel = true` (with `isolate != "feature"`) or `@mode:parallel` is set. This holds for JS/TS and Rust steps alike.
 
 When `@retries:N`, `@timeout:N`, or `@mode:*` tags are repeated (for example, on both a feature and an individual scenario), the last tag wins.
 
@@ -198,6 +198,8 @@ When multiple hooks share the same `order` (including the default `0`), `Before*
 `After*` hooks always run even when earlier `Before*` hooks, steps, or other `After*` hooks fail.
 :::
 
+- **Scenario that times out:** Its `After` hooks still run, on a time budget of their own, and are told it failed.
+- **Hanging `After` hook:** It is given up on after the scenario's timeout, the scenario fails, and its fixtures are still torn down.
 - **Failing `Before` hook:** The scenario is marked failed, its steps do not execute, and all matching `After` hooks still run.
 - **Failing `After` hook:** The scenario is marked failed even if every step passed, and subsequent `After` hooks still run.
 - **Failing `BeforeAll` hook:** The scenarios it was to prepare fail with its error.

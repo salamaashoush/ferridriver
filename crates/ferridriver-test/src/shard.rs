@@ -22,10 +22,13 @@ pub(crate) fn filter_by_shard(
   project: &str,
   assignment: Option<&FxHashMap<String, u32>>,
 ) -> Result<(), String> {
+  let fully_parallel = plan.fully_parallel;
   let mut groups: FxHashMap<String, Option<u32>> = FxHashMap::default();
   if let Some(assignment) = assignment {
     for suite in &plan.suites {
-      let Some(key) = suite.group_key(project) else { continue };
+      let Some(key) = suite.group_key(project, fully_parallel) else {
+        continue;
+      };
       let entry = groups.entry(key.clone()).or_default();
       for test in &suite.tests {
         let Some(&assigned) = assignment.get(&test.id.stable_id(project)) else {
@@ -45,7 +48,7 @@ pub(crate) fn filter_by_shard(
   }
 
   for suite in &mut plan.suites {
-    match suite.group_key(project) {
+    match suite.group_key(project, fully_parallel) {
       Some(key) => {
         let target = groups
           .get(&key)
@@ -83,10 +86,11 @@ fn hashed_shard(key: &str, total: u32) -> u32 {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::model::{ExpectedStatus, Hooks, SuiteMode, TestCase, TestId, TestSuite};
+  use crate::model::{ExpectedStatus, SuiteMode, SuiteScope, TestCase, TestId, TestSuite};
 
   fn case(file: &str, suite: &str, name: &str) -> TestCase {
     TestCase {
+      prepare: None,
       option_fixtures: None,
       id: TestId {
         file: file.into(),
@@ -106,15 +110,22 @@ mod tests {
     }
   }
 
-  fn suite(file: &str, name: &str, mode: SuiteMode, scope: Option<&str>, tests: &[&str]) -> TestSuite {
+  fn suite(file: &str, scope: SuiteScope, tests: &[&str]) -> TestSuite {
     TestSuite {
-      name: name.into(),
+      name: scope.label.clone(),
       file: file.into(),
-      tests: tests.iter().map(|t| case(file, name, t)).collect(),
-      hooks: Hooks::default(),
+      tests: tests.iter().map(|t| case(file, &scope.label, t)).collect(),
       annotations: Vec::new(),
+      scope: std::sync::Arc::new(scope),
+    }
+  }
+
+  fn scope(label: &str, mode: Option<SuiteMode>) -> SuiteScope {
+    SuiteScope {
+      key: label.into(),
+      label: label.into(),
       mode,
-      serial_scope: scope.map(str::to_string),
+      ..SuiteScope::default()
     }
   }
 
@@ -123,6 +134,7 @@ mod tests {
     TestPlan {
       suites,
       total_tests,
+      fully_parallel: true,
       ..TestPlan::default()
     }
   }
@@ -130,17 +142,33 @@ mod tests {
   fn corpus() -> TestPlan {
     let parallel: Vec<String> = (0..40).map(|i| format!("p{i}")).collect();
     let parallel: Vec<&str> = parallel.iter().map(String::as_str).collect();
+    let checkout = scope("checkout", Some(SuiteMode::Serial));
+    let nested = SuiteScope {
+      parent: Some(std::sync::Arc::new(checkout.clone())),
+      ..scope("checkout > pay", None)
+    };
     plan(vec![
-      suite("a.spec.ts", "loose", SuiteMode::Parallel, None, &parallel),
-      suite("b.spec.ts", "checkout", SuiteMode::Serial, None, &["s1", "s2", "s3"]),
-      suite(
-        "b.spec.ts",
-        "checkout > pay",
-        SuiteMode::Serial,
-        Some("checkout"),
-        &["s4", "s5"],
-      ),
+      suite("a.spec.ts", scope("loose", None), &parallel),
+      suite("b.spec.ts", checkout, &["s1", "s2", "s3"]),
+      suite("b.spec.ts", nested, &["s4", "s5"]),
     ])
+  }
+
+  #[test]
+  fn a_file_stays_whole_unless_its_tests_may_run_at_once() {
+    let holding = |fully_parallel: bool| {
+      let shards = (1..=4).map(|current| {
+        let mut p = TestPlan {
+          fully_parallel,
+          ..corpus()
+        };
+        filter_by_shard(&mut p, &ShardInfo { current, total: 4 }, "", None).expect("shard");
+        names(&p).iter().any(|name| name.starts_with('p'))
+      });
+      shards.filter(|holds| *holds).count()
+    };
+    assert_eq!(holding(false), 1);
+    assert_eq!(holding(true), 4);
   }
 
   fn names(plan: &TestPlan) -> Vec<String> {

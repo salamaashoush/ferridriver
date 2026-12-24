@@ -20,6 +20,7 @@ use super::registry::{
   fold_pushed_annotations, optional_bridge, truthy, with_test_registry,
 };
 use super::step::{clear_current_test, enter_test, fixture_slots, se, set_current_test};
+use crate::bindings::uncaught::Interrupt;
 
 /// Playwright raises these as load errors, failing every test in the
 /// file; ferridriver raises them per function, so only the test that
@@ -86,7 +87,7 @@ pub struct OptionFixtures {
 
 /// Set up what a test's `test.extend` chain says about the built-in
 /// options, before the page and context made from them exist, and answer
-/// the values by name. The test stays open for [`run_test`], or for
+/// the values by name. The test stays open for [`begin_test`], or for
 /// [`close_test`] where it never gets that far.
 ///
 /// # Errors
@@ -133,27 +134,29 @@ pub async fn open_test(
         }
       })?;
     } else {
-      let _ = teardown_test_fixtures(&ctx).await;
-      let _ = clear_current_test(&ctx);
+      let _ = finish_test(&ctx).await;
     }
     set_up
   })
   .await?
 }
 
-/// Tear down a test [`open_test`] opened that never ran.
+/// End the VM's current test: resume its fixtures, last set up first, and
+/// clear what it left. Does nothing when no test is open.
 ///
 /// # Errors
 ///
 /// When the VM has shut down or a fixture's teardown fails.
 pub async fn close_test(vm: &ferrijs::VmHandle) -> Result<(), ScriptError> {
   crate::vm_with!(vm => |ctx| {
-    if !with_test_registry(&ctx, |r| r.current.as_ref().is_some_and(|current| current.opened))? {
+    let Some(has_globals) = with_test_registry(&ctx, |r| r.current.as_ref().map(|current| current.has_globals))? else {
       return Ok(());
+    };
+    if has_globals {
+      clear_script_globals(&ctx);
     }
-    let teardown = teardown_test_fixtures(&ctx).await;
-    let _ = clear_current_test(&ctx);
-    teardown
+    fold_pushed_annotations(&ctx);
+    finish_test(&ctx).await
   })
   .await?
 }
@@ -550,16 +553,6 @@ fn flatten_js_error<'js>(
   out.push(value_to_script_error(ctx, value, source));
 }
 
-fn update_body_status(bridge: &Arc<dyn TestHostBridge>, first_err: Option<&Thrown>) {
-  let body_status = match first_err {
-    Some(e) if e.error.message.starts_with(TEST_SKIP_SENTINEL) => "skipped",
-    Some(_) => "failed",
-    None if !bridge.errors().is_empty() => "failed",
-    None => "passed",
-  };
-  bridge.set_status(body_status.to_string());
-}
-
 fn record_thrown_errors(bridge: &Arc<dyn TestHostBridge>, thrown: &Thrown) {
   if thrown.error.message.starts_with(TEST_SKIP_SENTINEL) {
     return;
@@ -570,6 +563,10 @@ fn record_thrown_errors(bridge: &Arc<dyn TestHostBridge>, thrown: &Thrown) {
     None,
     thrown.aria_snapshot.clone(),
   );
+  record_extra_errors(bridge, thrown);
+}
+
+fn record_extra_errors(bridge: &Arc<dyn TestHostBridge>, thrown: &Thrown) {
   for extra in &thrown.extra_errors {
     bridge.record_error(extra.message.clone(), extra.stack.clone(), None, None);
   }
@@ -714,16 +711,15 @@ fn requested_names(reg: &TestRegistry, spec: &RunTestSpec) -> Vec<String> {
   names
 }
 
-/// Execute one registered test end-to-end inside the worker's VM:
-/// build the fixtures object, resolve custom fixtures, run each-hooks
-/// and the body, tear down, and clear the current-test slot. The
-/// returned error carries the raw (bundled) stack — the glue remaps it.
+/// Make a registered test the VM's current one and set up what its hooks
+/// and body ask for: its fixtures, then its suite modifiers, one of which may
+/// skip it. The test stays open, whatever comes of it, until [`close_test`].
 ///
 /// # Errors
 ///
-/// When the VM has shut down, `spec.test_idx` is out of range, setting up
-/// the test fails, the body or a hook throws, or a fixture's teardown fails.
-pub async fn run_test(
+/// When the VM has shut down, `spec.test_idx` is out of range, a fixture
+/// fails to set up or a modifier throws, a skip among them.
+pub async fn begin_test(
   vm: &ferrijs::VmHandle,
   spec: RunTestSpec,
   world: TestWorldData,
@@ -738,16 +734,58 @@ pub async fn run_test(
         spec.test_idx, test_count
       )));
     }
-    enter_test(&ctx, &route_vm, &world, Arc::clone(&bridge))?;
+    enter_test(&ctx, &route_vm, &world, bridge)?;
+    set_up_current_test(&ctx, &spec, &world).await
+  })
+  .await?
+}
 
-    let result = drive_current_test(&ctx, &spec, &world).await;
+/// Run a `beforeEach` or `afterEach` hook of the VM's current test.
+///
+/// # Errors
+///
+/// When the VM has shut down, no test is open or the hook throws.
+pub async fn run_test_hook(vm: &ferrijs::VmHandle, hook_idx: usize, source_label: String) -> Result<(), ScriptError> {
+  crate::vm_with!(vm => |ctx| {
+    let CurrentHandles { world, info, bridge, interrupt } = current_handles(&ctx)?;
+    let after = with_test_registry(&ctx, |r| r.hooks.get(hook_idx).is_some_and(|hook| hook.kind == "afterEach"))?;
+    let hook = invoke_hook_fn(&ctx, hook_idx, &world, &info, &source_label);
+    race_abort(&interrupt, hook).await.map_err(|thrown| {
+      if after {
+        // The runner records the error itself, for the hooks after it.
+        record_extra_errors(&bridge, &thrown);
+      } else {
+        record_thrown_errors(&bridge, &thrown);
+      }
+      bridge.set_failure_context(thrown.aria_snapshot);
+      thrown.error
+    })
+  })
+  .await?
+}
 
-    fold_pushed_annotations(&ctx);
-    let teardown = finish_test(&ctx).await;
-    match (result, teardown) {
-      (Err(e), _) | (Ok(()), Err(e)) => Err(e),
-      (Ok(()), Ok(())) => Ok(()),
-    }
+/// Run the body of the VM's current test. The returned error carries the
+/// raw (bundled) stack — the glue remaps it.
+///
+/// # Errors
+///
+/// When the VM has shut down, no test is open or the body throws.
+pub async fn run_test_body(vm: &ferrijs::VmHandle, test_idx: usize, source_label: String) -> Result<(), ScriptError> {
+  crate::vm_with!(vm => |ctx| {
+    let CurrentHandles { world, info, bridge, interrupt } = current_handles(&ctx)?;
+    let (func, each_arg) = with_test_registry(&ctx, |r| {
+      r.tests
+        .get(test_idx)
+        .map(|t| (t.func.clone(), t.each_arg.clone()))
+        .ok_or_else(|| ScriptError::internal(format!("test index {test_idx} out of range")))
+    })??;
+    invoke_test_body(&ctx, func, each_arg.as_ref(), &world, &info, &source_label, &interrupt)
+      .await
+      .map_err(|thrown| {
+        record_thrown_errors(&bridge, &thrown);
+        bridge.set_failure_context(thrown.aria_snapshot);
+        thrown.error
+      })
   })
   .await?
 }
@@ -756,70 +794,73 @@ pub async fn run_test(
 /// own fixtures, under the names a test body destructures them by.
 const SCRIPT_FIXTURES: [&str; 4] = ["page", "context", "browser", "request"];
 
-/// Execute a plain script as the body of one test: the base chain's
-/// fixtures (an extension's auto fixtures and overrides included) are set
-/// up as for any test, put on the global object together with the base
-/// `test`, and the script's module evaluates from its own bytecode, so
-/// every run starts from a fresh top level and its frames map through its
-/// own source map onto the file the user wrote.
+/// Make a plain script the VM's current test and set up the base chain's
+/// fixtures for it (an extension's auto fixtures and overrides included), as
+/// [`begin_test`] does for a registered one.
 ///
 /// # Errors
 ///
-/// When the VM has shut down, setting up the test fails, the script
-/// throws, or a fixture's teardown fails.
-pub async fn run_script_test(
+/// When the VM has shut down or a fixture fails to set up.
+pub async fn begin_script(
   vm: &ferrijs::VmHandle,
-  script: Arc<crate::bundle::CompiledBundle>,
+  source_label: String,
   world: TestWorldData,
   bridge: Arc<dyn TestHostBridge>,
 ) -> Result<(), ScriptError> {
   let route_vm = vm.clone();
   crate::vm_with!(vm => |ctx| {
-    enter_test(&ctx, &route_vm, &world, Arc::clone(&bridge))?;
-    let result = drive_script(&ctx, &script, &world).await;
-    clear_script_globals(&ctx);
-    fold_pushed_annotations(&ctx);
-    let teardown = finish_test(&ctx).await;
-    match (result, teardown) {
-      (Err(thrown), _) => {
-        record_thrown_errors(&bridge, &thrown);
-        bridge.set_failure_context(thrown.aria_snapshot);
-        Err(thrown.error)
-      },
-      (Ok(()), Err(e)) => Err(e),
-      (Ok(()), Ok(())) => Ok(()),
-    }
+    enter_test(&ctx, &route_vm, &world, bridge)?;
+    let CurrentHandles { world: world_obj, interrupt, .. } = current_handles(&ctx)?;
+    let requested: Vec<String> = SCRIPT_FIXTURES.iter().map(|name| (*name).to_string()).collect();
+    let fixtures = async {
+      resolve_custom_fixtures(&ctx, &world_obj, BASE_FIXTURE_SET, &requested, &world.use_options, &source_label)
+        .await
+        .map_err(Thrown::from)
+    };
+    race_abort(&interrupt, fixtures).await.map_err(|thrown| thrown.error)
   })
   .await?
 }
 
-async fn drive_script(
-  ctx: &Ctx<'_>,
-  script: &crate::bundle::CompiledBundle,
-  world: &TestWorldData,
-) -> Result<(), Thrown> {
-  let world_obj = with_test_registry(ctx, |r| r.current.as_ref().map(|c| c.world.clone()))?
-    .ok_or_else(|| ScriptError::internal("no current test".to_string()))?
-    .restore(ctx)
-    .map_err(se)?;
-  let mut abort_rx = current_abort_rx(ctx)?;
-  let requested: Vec<String> = SCRIPT_FIXTURES.iter().map(|name| (*name).to_string()).collect();
-  race_abort(&mut abort_rx, async {
-    resolve_custom_fixtures(
-      ctx,
-      &world_obj,
-      BASE_FIXTURE_SET,
-      &requested,
-      &world.use_options,
-      &script.module_name,
-    )
-    .await
-    .map_err(Thrown::from)
+/// Run a plain script as the body of the VM's current test: its fixtures are
+/// put on the global object together with the base `test`, and the script's
+/// module evaluates from its own bytecode, so every run starts from a fresh
+/// top level and its frames map through its own source map onto the file the
+/// user wrote.
+///
+/// # Errors
+///
+/// When the VM has shut down, no test is open or the script throws.
+pub async fn run_script_body(
+  vm: &ferrijs::VmHandle,
+  script: Arc<crate::bundle::CompiledBundle>,
+) -> Result<(), ScriptError> {
+  crate::vm_with!(vm => |ctx| {
+    let handles = current_handles(&ctx)?;
+    let bridge = Arc::clone(&handles.bridge);
+    drive_script(&ctx, &script, handles).await.map_err(|thrown| {
+      record_thrown_errors(&bridge, &thrown);
+      bridge.set_failure_context(thrown.aria_snapshot);
+      thrown.error
+    })
   })
-  .await?;
+  .await?
+}
+
+async fn drive_script<'js>(
+  ctx: &Ctx<'js>,
+  script: &crate::bundle::CompiledBundle,
+  handles: CurrentHandles<'js>,
+) -> Result<(), Thrown> {
+  let CurrentHandles { world, interrupt, .. } = handles;
+  with_test_registry(ctx, |r| {
+    if let Some(current) = r.current.as_mut() {
+      current.has_globals = true;
+    }
+  })?;
   let globals = ctx.globals();
   for name in SCRIPT_FIXTURES {
-    let value: Value<'_> = world_obj.get(name).map_err(se)?;
+    let value: Value<'_> = world.get(name).map_err(se)?;
     globals.set(name, value).map_err(se)?;
   }
   let test = crate::bindings::runtime::ensure_ferridriver(ctx)
@@ -844,7 +885,7 @@ async fn drive_script(
     .eval()
     .catch(ctx)
     .map_err(|e| Thrown::caught(ctx, e, &script.module_name))?;
-  race_abort(&mut abort_rx, async {
+  race_abort(&interrupt, async {
     promise
       .into_future::<()>()
       .await
@@ -864,12 +905,12 @@ fn clear_script_globals(ctx: &Ctx<'_>) {
 
 type InterruptRx = tokio::sync::watch::Receiver<Option<ScriptError>>;
 
-/// Subscribe to what may end the current test early.
-fn current_abort_rx(ctx: &Ctx<'_>) -> Result<InterruptRx, ScriptError> {
+/// What may end the current test early.
+fn current_interrupt(ctx: &Ctx<'_>) -> Result<Interrupt, ScriptError> {
   with_test_registry(ctx, |r| {
     r.current
       .as_ref()
-      .map(|c| c.interrupt.subscribe())
+      .map(|c| c.interrupt.clone())
       .ok_or_else(|| ScriptError::internal("no current test".to_string()))
   })?
 }
@@ -930,21 +971,18 @@ pub(crate) async fn finish_test(ctx: &Ctx<'_>) -> Result<(), ScriptError> {
 /// when an unrelated callback (route handler, listener, timer) aborted or
 /// failed, or the abort was swallowed by a `try/catch`, that still
 /// immediately fails the phase.
-async fn race_abort<T>(rx: &mut InterruptRx, fut: impl Future<Output = Result<T, Thrown>>) -> Result<T, Thrown> {
-  if let Some(error) = interruption(rx) {
-    return Err(Thrown::from(error));
-  }
-  tokio::select! {
+///
+/// The phase that is told of an interruption reports it, so it is gone for
+/// the ones after: a test that aborted still cleans up.
+async fn race_abort<T>(interrupt: &Interrupt, fut: impl Future<Output = Result<T, Thrown>>) -> Result<T, Thrown> {
+  let mut rx = interrupt.subscribe();
+  let ended = tokio::select! {
     biased;
-    error = wait_for_interruption(rx) => Err(Thrown::from(error)),
-    res = fut => match res {
-      Err(err) => Err(err),
-      Ok(val) => match interruption(rx) {
-        Some(error) => Err(Thrown::from(error)),
-        None => Ok(val),
-      },
-    }
-  }
+    error = wait_for_interruption(&mut rx) => Err(Thrown::from(error)),
+    ended = fut => ended.and_then(|value| interruption(&rx).map_or(Ok(value), |error| Err(Thrown::from(error)))),
+  };
+  interrupt.send_replace(None);
+  ended
 }
 
 async fn invoke_test_body<'js>(
@@ -954,7 +992,7 @@ async fn invoke_test_body<'js>(
   world_obj: &Object<'js>,
   info_obj: &Object<'js>,
   source_label: &str,
-  abort_rx: &mut InterruptRx,
+  interrupt: &Interrupt,
 ) -> Result<(), Thrown> {
   let func = func.restore(ctx).map_err(se)?;
   let second: Value<'_> = match each_arg {
@@ -963,7 +1001,7 @@ async fn invoke_test_body<'js>(
   };
   let called: rquickjs::Result<MaybePromise<'_>> = func.call((world_obj.clone(), second));
   let mp = called.catch(ctx).map_err(|e| Thrown::caught(ctx, e, source_label))?;
-  race_abort(abort_rx, async {
+  race_abort(interrupt, async {
     mp.into_future::<Value<'_>>()
       .await
       .catch(ctx)
@@ -973,155 +1011,76 @@ async fn invoke_test_body<'js>(
   .await
 }
 
-struct PreparedTestRun {
-  world: Persistent<Object<'static>>,
-  test_info: Persistent<Object<'static>>,
+/// What the functions of the current test are called with.
+struct CurrentHandles<'js> {
+  world: Object<'js>,
+  info: Object<'js>,
   bridge: Arc<dyn TestHostBridge>,
-  fixture_set: usize,
-  each_arg: Option<serde_json::Value>,
-  func: Persistent<Function<'static>>,
-  per_function: Vec<(String, Vec<String>)>,
-  custom: Vec<String>,
-  has_custom_fixtures: bool,
-  abort_rx: InterruptRx,
+  interrupt: Interrupt,
 }
 
-fn prepare_current_test(ctx: &Ctx<'_>, spec: &RunTestSpec) -> Result<PreparedTestRun, ScriptError> {
-  with_test_registry(ctx, |r| {
-    let current = r
-      .current
+fn current_handles<'js>(ctx: &Ctx<'js>) -> Result<CurrentHandles<'js>, ScriptError> {
+  let (world, info, bridge, interrupt) = with_test_registry(ctx, |r| {
+    r.current
       .as_ref()
-      .ok_or_else(|| ScriptError::internal("no current test".to_string()))?;
-    let t = &r.tests[spec.test_idx];
-    let has_custom_fixtures = r.fixture_sets.get(t.fixture_set).is_some_and(|s| !s.is_empty());
-    let per_function = requested_per_function(r, spec);
-    let custom = if has_custom_fixtures {
-      requested_names(r, spec)
-    } else {
-      Vec::new()
-    };
-    Ok(PreparedTestRun {
-      world: current.world.clone(),
-      test_info: current.test_info.clone(),
-      bridge: Arc::clone(&current.bridge),
-      fixture_set: t.fixture_set,
-      each_arg: t.each_arg.clone(),
-      func: t.func.clone(),
-      per_function,
-      custom,
-      has_custom_fixtures,
-      abort_rx: current.interrupt.subscribe(),
-    })
-  })?
+      .map(|c| {
+        (
+          c.world.clone(),
+          c.test_info.clone(),
+          Arc::clone(&c.bridge),
+          c.interrupt.clone(),
+        )
+      })
+      .ok_or_else(|| ScriptError::internal("no current test".to_string()))
+  })??;
+  Ok(CurrentHandles {
+    world: world.restore(ctx).map_err(se)?,
+    info: info.restore(ctx).map_err(se)?,
+    bridge,
+    interrupt,
+  })
 }
 
-async fn drive_current_test(ctx: &Ctx<'_>, spec: &RunTestSpec, world: &TestWorldData) -> Result<(), ScriptError> {
-  let mut run = prepare_current_test(ctx, spec)?;
-  let world_obj = run.world.restore(ctx).map_err(se)?;
-  let info_obj = run.test_info.restore(ctx).map_err(se)?;
-  if let Ok(fn_val) = run.func.clone().restore(ctx) {
-    info_obj.set("fn", fn_val).map_err(se)?;
+async fn set_up_current_test(ctx: &Ctx<'_>, spec: &RunTestSpec, world: &TestWorldData) -> Result<(), ScriptError> {
+  let CurrentHandles {
+    world: world_obj,
+    info,
+    interrupt,
+    ..
+  } = current_handles(ctx)?;
+  let (fixture_set, func, per_function, custom) = with_test_registry(ctx, |r| {
+    let t = &r.tests[spec.test_idx];
+    let has_custom = r.fixture_sets.get(t.fixture_set).is_some_and(|s| !s.is_empty());
+    (
+      t.fixture_set,
+      t.func.clone(),
+      requested_per_function(r, spec),
+      has_custom.then(|| requested_names(r, spec)),
+    )
+  })?;
+  if let Ok(func) = func.restore(ctx) {
+    info.set("fn", func).map_err(se)?;
   }
-
-  if !run.per_function.is_empty() {
-    validate_requested_names(ctx, &world_obj, run.fixture_set, &run.per_function)?;
-  }
-  if run.has_custom_fixtures {
-    race_abort(&mut run.abort_rx, async {
+  validate_requested_names(ctx, &world_obj, fixture_set, &per_function)?;
+  let set_up = async {
+    if let Some(custom) = custom {
       resolve_custom_fixtures(
         ctx,
         &world_obj,
-        run.fixture_set,
-        &run.custom,
+        fixture_set,
+        &custom,
         &world.use_options,
         &spec.source_label,
       )
-      .await
-      .map_err(Thrown::from)
-    })
-    .await
-    .map_err(|t| t.error)?;
-  }
-
-  let mut first_err: Option<Thrown> = None;
-
-  // Modifiers first, then hooks — Playwright's order
-  // (`worker/workerMain.ts:556`). A `skip` here must stop the test
-  // before its beforeEach hooks run, but afterEach still runs, so the
-  // failure travels the same road a hook failure does.
-  for &m in &spec.modifiers {
-    if let Err(e) = race_abort(&mut run.abort_rx, async {
-      apply_suite_modifier(ctx, m, &world_obj, &info_obj, &spec.source_label)
-        .await
-        .map_err(Thrown::from)
-    })
-    .await
-    {
-      first_err = Some(e);
-      break;
+      .await?;
     }
-  }
-
-  if first_err.is_none() {
-    for &h in &spec.hooks_before {
-      if let Err(e) = race_abort(
-        &mut run.abort_rx,
-        invoke_hook_fn(ctx, h, &world_obj, &info_obj, &spec.source_label),
-      )
-      .await
-      {
-        record_thrown_errors(&run.bridge, &e);
-        first_err = Some(e);
-        break;
-      }
+    // Before the hooks, as Playwright has them (`worker/workerMain.ts`).
+    for &modifier in &spec.modifiers {
+      apply_suite_modifier(ctx, modifier, &world_obj, &info, &spec.source_label).await?;
     }
-  }
-
-  if first_err.is_none()
-    && let Err(e) = invoke_test_body(
-      ctx,
-      run.func,
-      run.each_arg.as_ref(),
-      &world_obj,
-      &info_obj,
-      &spec.source_label,
-      &mut run.abort_rx,
-    )
-    .await
-  {
-    record_thrown_errors(&run.bridge, &e);
-    first_err = Some(e);
-  }
-
-  update_body_status(&run.bridge, first_err.as_ref());
-
-  // afterEach hooks always run (Playwright); the first error wins.
-  for &h in &spec.hooks_after {
-    let hook_res = if first_err.is_none() {
-      race_abort(
-        &mut run.abort_rx,
-        invoke_hook_fn(ctx, h, &world_obj, &info_obj, &spec.source_label),
-      )
-      .await
-    } else {
-      invoke_hook_fn(ctx, h, &world_obj, &info_obj, &spec.source_label).await
-    };
-    if let Err(e) = hook_res {
-      record_thrown_errors(&run.bridge, &e);
-      if !e.error.message.starts_with(TEST_SKIP_SENTINEL) {
-        run.bridge.set_status("failed".to_string());
-      }
-      first_err.get_or_insert(e);
-    }
-  }
-
-  match first_err {
-    Some(thrown) => {
-      run.bridge.set_failure_context(thrown.aria_snapshot);
-      Err(thrown.error)
-    },
-    None => Ok(()),
-  }
+    Ok(())
+  };
+  race_abort(&interrupt, set_up).await.map_err(|thrown| thrown.error)
 }
 
 /// Evaluate one suite modifier with the test's fixtures and apply it.
@@ -1246,8 +1205,8 @@ pub async fn run_standalone_hook(
       fixture_set,
       &[(format!("{kind} hook"), requested.clone())],
     )?;
-    let mut abort_rx = current_abort_rx(&ctx)?;
-    let result = race_abort(&mut abort_rx, async {
+    let interrupt = current_interrupt(&ctx)?;
+    let result = race_abort(&interrupt, async {
       resolve_custom_fixtures(&ctx, &world_obj, fixture_set, &requested, &world.use_options, &source_label)
         .await
         .map_err(Thrown::from)?;

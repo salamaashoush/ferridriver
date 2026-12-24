@@ -3,6 +3,7 @@
 
 mod info;
 mod outcome;
+mod scope;
 #[cfg(test)]
 mod tests;
 
@@ -17,13 +18,14 @@ pub use ferrijs_test::model::{
   HookOwner, HookPhase, HookRegistration, HookScope, ShardInfo, StepCategory, StepLocation, StepStatus, SuiteMode,
   TestId, TestStep, hex_prefix, nest_steps,
 };
-pub use info::{OpenStep, OpenSteps, RecordedStep, StepHandle, TestInfo, TestOutput};
+pub use info::{AttemptProgress, OpenStep, OpenSteps, RecordedStep, StepHandle, TestInfo, TestOutput};
 pub use outcome::{
   Attachment, AttachmentBody, Context, ExpectedStatus, IntoTestResult, TestAnnotation, TestFailure, TestModifiers,
   TestOutcome, TestOutcomeKind, TestStatus, outcome_kind,
 };
 #[doc(hidden)]
 pub use outcome::{caller_frame, suite_frame};
+pub use scope::{EachHook, Grouping, Hooks, ScopeLifetime, SuiteScope};
 
 // ── Test Function ──
 
@@ -57,6 +59,10 @@ pub struct TestCase {
   pub expected_status: ExpectedStatus,
   /// Per-test fixture overrides from `test.use()`. Merged with global config by the worker.
   pub use_options: Option<serde_json::Value>,
+  /// Makes what the test's hooks and body run in, for a host that keeps it
+  /// outside the fixture pool. Runs on the test's budget before its
+  /// `beforeEach` hooks, and registers its own teardown on the pool.
+  pub prepare: Option<TestFn>,
   /// Sets up the test's own versions of the built-in options, such as a
   /// `storageState` a fixture makes, before a context is made from them.
   pub option_fixtures: Option<OptionsFn>,
@@ -104,34 +110,23 @@ pub struct TestSuite {
   pub name: String,
   pub file: String,
   pub tests: Vec<TestCase>,
-  pub hooks: Hooks,
   /// Suite-level annotations (applied to all children).
   pub annotations: Vec<TestAnnotation>,
-  /// Execution mode for this suite.
-  pub mode: SuiteMode,
-  /// The serial scope a serial suite belongs to, named by its describe
-  /// path within the file (empty for a file-level `describe.configure
-  /// ({ mode: 'serial' })`). A `describe` nested in a serial one is a
-  /// suite of its own but not a group of its own: every suite of one
-  /// file naming the same scope runs as one group, on one worker. `None`
-  /// makes a serial suite its own scope.
-  pub serial_scope: Option<String>,
+  /// What the tests are declared in.
+  pub scope: Arc<SuiteScope>,
 }
 
 impl TestSuite {
-  /// The scope label this suite's serial group is named by, or `None`
-  /// when its tests schedule independently.
+  /// The machine-independent name of what this suite's tests run with under
+  /// `project`: the config-root-relative file, then the scope. `None` when
+  /// each of them schedules on its own.
   #[must_use]
-  pub fn serial_label(&self) -> Option<&str> {
-    (self.mode != SuiteMode::Parallel).then(|| self.serial_scope.as_deref().unwrap_or(&self.name))
-  }
-
-  /// The machine-independent name of this suite's serial group under
-  /// `project`: the config-root-relative file, then the scope. `None`
-  /// for a parallel suite.
-  #[must_use]
-  pub fn group_key(&self, project: &str) -> Option<String> {
-    let label = self.serial_label()?;
+  pub fn group_key(&self, project: &str, fully_parallel: bool) -> Option<String> {
+    let label = match self.scope.grouping(fully_parallel) {
+      Grouping::File => "",
+      Grouping::Scope(scope) => &scope.label,
+      Grouping::SharedHooks | Grouping::Alone => return None,
+    };
     let file = self
       .tests
       .first()
@@ -148,19 +143,6 @@ impl TestSuite {
     }
     Some(key)
   }
-}
-
-/// Lifecycle hooks attached to a suite.
-#[derive(Clone, Default)]
-pub struct Hooks {
-  /// Runs once per suite per worker (no test context).
-  pub before_all: Vec<SuiteHookFn>,
-  /// Runs once per suite per worker on teardown (no test context).
-  pub after_all: Vec<SuiteHookFn>,
-  /// Runs before each test (receives test info with tags, name, step API).
-  pub before_each: Vec<HookFn>,
-  /// Runs after each test, even on failure (receives test info).
-  pub after_each: Vec<HookFn>,
 }
 
 /// Suite-scoped hook (`before_all` / `after_all`). Receives only the fixture pool.
@@ -212,6 +194,9 @@ pub struct TestPlan {
   pub total_tests: usize,
   /// Shard info if sharding is active.
   pub shard: Option<ShardInfo>,
+  /// The project's `fullyParallel`: whether the tests of a file that says
+  /// nothing about it may run at once.
+  pub fully_parallel: bool,
 }
 
 impl TestPlan {
@@ -250,14 +235,19 @@ impl TestPlan {
 // ── Plan Builder ──
 
 /// Suite metadata for plan building.
+#[derive(Default)]
 pub struct SuiteDef {
-  /// Suite ID (e.g. `"file::SuiteName"`). Must match `TestCase.id.suite`.
+  /// Suite ID (e.g. `"file::SuiteName"`), which hooks, child suites and
+  /// tests refer to.
   pub id: String,
+  /// The suite around this one, defined before it.
+  pub parent: Option<String>,
   pub name: String,
+  /// See [`SuiteScope::label`].
+  pub label: String,
   pub file: String,
-  pub mode: SuiteMode,
-  /// See [`TestSuite::serial_scope`].
-  pub serial_scope: Option<String>,
+  /// `None` to follow the suite around it.
+  pub mode: Option<SuiteMode>,
 }
 
 /// Hook registration for plan building.
@@ -277,34 +267,31 @@ pub enum HookKind {
 
 /// Builds a `TestPlan` from flat test cases, suite definitions, and hooks.
 ///
-/// Groups tests by `TestCase.id.suite`, attaches hooks to matching suites,
-/// and respects suite mode (parallel/serial). This is the single place
-/// where suite→test→hook association happens — callers (NAPI, CLI, macros)
-/// just register flat data.
+/// Links each suite to the one around it, so that a hook reaches the tests
+/// of every suite inside the one it is declared in. This is the single place
+/// where that happens; callers just register flat data.
+#[derive(Default)]
 pub struct TestPlanBuilder {
-  tests: Vec<TestCase>,
+  tests: Vec<(String, TestCase)>,
   suites: Vec<SuiteDef>,
   hooks: Vec<HookDef>,
-}
-
-impl Default for TestPlanBuilder {
-  fn default() -> Self {
-    Self::new()
-  }
 }
 
 impl TestPlanBuilder {
   #[must_use]
   pub fn new() -> Self {
-    Self {
-      tests: Vec::new(),
-      suites: Vec::new(),
-      hooks: Vec::new(),
-    }
+    Self::default()
   }
 
+  /// Add a test to the suite its id names.
   pub fn add_test(&mut self, test: TestCase) {
-    self.tests.push(test);
+    self.tests.push((test.id.suite.clone().unwrap_or_default(), test));
+  }
+
+  /// Add a test to the suite defined as `suite_id`, for a front end that has
+  /// two suites of one name.
+  pub fn add_test_in(&mut self, suite_id: impl Into<String>, test: TestCase) {
+    self.tests.push((suite_id.into(), test));
   }
 
   pub fn add_suite(&mut self, suite: SuiteDef) {
@@ -317,77 +304,70 @@ impl TestPlanBuilder {
 
   /// Consume the builder and produce a `TestPlan`.
   ///
-  /// Tests are grouped by `id.suite` (matching `SuiteDef.id`).
-  /// Tests without a suite go into a default parallel suite.
-  /// Hooks are attached to their matching suite by `suite_id`.
+  /// A test whose suite was never defined goes into one of its own.
   #[must_use]
   pub fn build(self) -> TestPlan {
     use rustc_hash::FxHashMap;
 
-    // Index suite metadata by ID.
-    let suite_meta: FxHashMap<String, (String, String, SuiteMode, Option<String>)> = self
-      .suites
-      .into_iter()
-      .map(|s| (s.id, (s.name, s.file, s.mode, s.serial_scope)))
-      .collect();
-
-    // Group tests by suite key, suites in the order their first test was
-    // added: the dispatcher queues them in plan order, and Playwright runs
-    // files in discovery order and tests in declaration order.
-    let mut grouped: Vec<(String, Vec<TestCase>)> = Vec::new();
-    let mut position: FxHashMap<String, usize> = FxHashMap::default();
-    for tc in self.tests {
-      let key = tc.id.suite.clone().unwrap_or_default();
-      let index = *position.entry(key.clone()).or_insert_with(|| {
-        grouped.push((key, Vec::new()));
-        grouped.len() - 1
-      });
-      grouped[index].1.push(tc);
-    }
-
-    // Build hooks per suite.
     let mut hook_map: FxHashMap<String, Hooks> = FxHashMap::default();
     for h in self.hooks {
       let hooks = hook_map.entry(h.suite_id).or_default();
       match h.kind {
         HookKind::BeforeAll(f) => hooks.before_all.push(f),
         HookKind::AfterAll(f) => hooks.after_all.push(f),
-        HookKind::BeforeEach(f) => hooks.before_each.push(f),
-        HookKind::AfterEach(f) => hooks.after_each.push(f),
+        HookKind::BeforeEach(f) => hooks.before_each.push(f.into()),
+        HookKind::AfterEach(f) => hooks.after_each.push(f.into()),
       }
     }
 
-    // Assemble suites.
-    let mut plan_suites: Vec<TestSuite> = Vec::new();
-    let mut total = 0usize;
-
-    for (suite_key, tests) in grouped {
-      total += tests.len();
-      let (name, file, mode, serial_scope) = if suite_key.is_empty() {
-        ("tests".to_string(), String::new(), SuiteMode::Parallel, None)
-      } else if let Some((n, f, m, scope)) = suite_meta.get(&suite_key) {
-        (n.clone(), f.clone(), *m, scope.clone())
-      } else {
-        // Suite ID exists on tests but no SuiteDef was registered — use defaults.
-        (suite_key.clone(), String::new(), SuiteMode::Parallel, None)
-      };
-      let hooks = hook_map.remove(&suite_key).unwrap_or_default();
-      plan_suites.push(TestSuite {
-        name,
-        file,
-        tests,
-        hooks,
-        annotations: Vec::new(),
-        mode,
-        serial_scope,
+    let mut defined: FxHashMap<String, (String, String, Arc<SuiteScope>)> = FxHashMap::default();
+    for def in self.suites {
+      let parent = def.parent.as_ref().and_then(|id| defined.get(id));
+      let scope = Arc::new(SuiteScope {
+        hooks: hook_map.remove(&def.id).unwrap_or_default(),
+        parent: parent.map(|(_, _, scope)| Arc::clone(scope)),
+        key: def.id.clone(),
+        label: def.label,
+        mode: def.mode,
+        lifetime: ScopeLifetime::default(),
       });
+      defined.insert(def.id, (def.name, def.file, scope));
+    }
+
+    // Suites in the order their first test was added: the dispatcher queues
+    // them in plan order, and Playwright runs files in discovery order and
+    // tests in declaration order.
+    let mut suites: Vec<TestSuite> = Vec::new();
+    let mut position: FxHashMap<String, usize> = FxHashMap::default();
+    let total_tests = self.tests.len();
+    for (key, test) in self.tests {
+      let index = *position.entry(key).or_insert_with_key(|key| {
+        let (name, file, scope) = defined.get(key).cloned().unwrap_or_else(|| {
+          let scope = SuiteScope {
+            hooks: hook_map.remove(key).unwrap_or_default(),
+            key: key.clone(),
+            label: key.clone(),
+            ..SuiteScope::default()
+          };
+          let name = if key.is_empty() { "tests" } else { key };
+          (name.to_string(), String::new(), Arc::new(scope))
+        });
+        suites.push(TestSuite {
+          name,
+          file,
+          tests: Vec::new(),
+          annotations: Vec::new(),
+          scope,
+        });
+        suites.len() - 1
+      });
+      suites[index].tests.push(test);
     }
 
     TestPlan {
-      repetitions_expanded: false,
-      suites: plan_suites,
-      total_tests: total,
-      shard: None,
+      suites,
+      total_tests,
+      ..TestPlan::default()
     }
   }
 }

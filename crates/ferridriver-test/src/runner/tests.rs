@@ -125,16 +125,16 @@ mod project_plan_tests {
 
   use super::TestRunner;
   use crate::config::{ProjectConfig, TestConfig};
-  use crate::model::{ExpectedStatus, Hooks, SuiteMode, TestCase, TestId, TestPlan, TestSuite};
+  use crate::model::{ExpectedStatus, SuiteMode, TestCase, TestId, TestPlan, TestSuite};
 
   fn plan_named(suite: &str) -> TestPlan {
     TestPlan {
       repetitions_expanded: false,
       suites: vec![TestSuite {
-        serial_scope: None,
         name: suite.to_string(),
         file: format!("{suite}.feature"),
         tests: vec![TestCase {
+          prepare: None,
           option_fixtures: None,
           metadata: None,
           id: TestId {
@@ -154,12 +154,15 @@ mod project_plan_tests {
           expected_status: ExpectedStatus::Pass,
           use_options: None,
         }],
-        hooks: Hooks::default(),
         annotations: Vec::new(),
-        mode: SuiteMode::Parallel,
+        scope: std::sync::Arc::new(crate::model::SuiteScope {
+          mode: Some(SuiteMode::Parallel),
+          ..Default::default()
+        }),
       }],
       total_tests: 1,
       shard: None,
+      fully_parallel: false,
     }
   }
 
@@ -198,6 +201,7 @@ mod project_plan_tests {
       total_tests: suites.len(),
       suites,
       shard: None,
+      fully_parallel: false,
     }
   }
 
@@ -548,14 +552,14 @@ fn a_pinned_profile_shares_one_browser_across_every_worker() {
 }
 
 fn single_smoke_plan(test_fn: crate::model::TestFn) -> crate::model::TestPlan {
-  use crate::model::{ExpectedStatus, Hooks, SuiteMode, TestCase, TestId, TestPlan, TestSuite};
+  use crate::model::{ExpectedStatus, SuiteMode, TestCase, TestId, TestPlan, TestSuite};
   TestPlan {
     repetitions_expanded: false,
     suites: vec![TestSuite {
-      serial_scope: None,
       name: "smoke".into(),
       file: "smoke.spec.ts".into(),
       tests: vec![TestCase {
+        prepare: None,
         option_fixtures: None,
         metadata: None,
         id: TestId {
@@ -575,12 +579,15 @@ fn single_smoke_plan(test_fn: crate::model::TestFn) -> crate::model::TestPlan {
         expected_status: ExpectedStatus::Pass,
         use_options: None,
       }],
-      hooks: Hooks::default(),
       annotations: Vec::new(),
-      mode: SuiteMode::Parallel,
+      scope: std::sync::Arc::new(crate::model::SuiteScope {
+        mode: Some(SuiteMode::Parallel),
+        ..Default::default()
+      }),
     }],
     total_tests: 1,
     shard: None,
+    fully_parallel: false,
   }
 }
 
@@ -710,23 +717,26 @@ gKAnG/ecnQIhAPuAo/Z+rADs8kOxhHJiOAdblgFKQmgiWuTWkyCSUFi3
 fn two_test_shard_plan() -> crate::model::TestPlan {
   use std::sync::Arc;
 
-  use crate::model::{ExpectedStatus, Hooks, SuiteMode, TestCase, TestId, TestPlan, TestSuite};
+  use crate::model::{ExpectedStatus, SuiteMode, TestCase, TestId, TestPlan, TestSuite};
 
   let noop: crate::model::TestFn = Arc::new(|_| Box::pin(async { Ok(()) }));
   TestPlan {
     repetitions_expanded: false,
     total_tests: 2,
     shard: None,
+    fully_parallel: false,
     suites: vec![TestSuite {
       name: "a.spec.ts".into(),
       file: "a.spec.ts".into(),
-      mode: SuiteMode::Parallel,
-      serial_scope: None,
-      hooks: Hooks::default(),
+      scope: std::sync::Arc::new(crate::model::SuiteScope {
+        mode: Some(SuiteMode::Parallel),
+        ..Default::default()
+      }),
       annotations: Vec::new(),
       tests: ["alpha", "beta"]
         .into_iter()
         .map(|name| TestCase {
+          prepare: None,
           option_fixtures: None,
           id: TestId {
             root_path: None,
@@ -891,13 +901,15 @@ async fn worker_teardown_error_emits_worker_info_to_reporter_on_error() {
 
   let mut plan = two_test_shard_plan();
   plan.suites[0].tests.truncate(1);
-  plan.suites[0]
+  let mut scope = crate::model::SuiteScope::default();
+  scope
     .hooks
     .before_all
     .push(Arc::new(|_pool| Box::pin(async { Ok(()) })));
-  plan.suites[0].hooks.after_all.push(Arc::new(|_pool| {
+  scope.hooks.after_all.push(Arc::new(|_pool| {
     Box::pin(async { Err(crate::model::TestFailure::msg("teardown exploded")) })
   }));
+  plan.suites[0].scope = Arc::new(scope);
 
   let cfg = TestConfig {
     name: Some("chromium".into()),

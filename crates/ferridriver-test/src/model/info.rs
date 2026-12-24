@@ -10,7 +10,8 @@ use tokio::sync::Mutex;
 use crate::reporter::EventBus;
 
 use super::{
-  Attachment, AttachmentBody, StepCategory, StepLocation, StepStatus, TestAnnotation, TestFailure, TestId, TestStep,
+  Attachment, AttachmentBody, StepCategory, StepLocation, StepStatus, TestAnnotation, TestFailure, TestId, TestStatus,
+  TestStep,
 };
 
 // ── Test Info (runtime context available during test execution) ──
@@ -120,6 +121,52 @@ pub struct TestInfo {
   /// mutex: the writer is a console sink running on the script VM's
   /// thread, with no async context to await in.
   pub output: Arc<std::sync::Mutex<TestOutput>>,
+  /// How far the attempt has come.
+  pub progress: Arc<AttemptProgress>,
+}
+
+/// What the runner tells an attempt's hooks and host about it as it goes,
+/// and what the host tells the runner back.
+#[derive(Debug, Default)]
+pub struct AttemptProgress {
+  status: std::sync::Mutex<Option<TestStatus>>,
+  /// When the phase now running began, and the time it has. No phase, or a
+  /// time of zero, is unlimited.
+  phase: std::sync::Mutex<Option<(Instant, Duration)>>,
+  retire_worker: std::sync::atomic::AtomicBool,
+}
+
+impl AttemptProgress {
+  /// How the test ended, once its body has: what an `afterEach` hook asks.
+  #[must_use]
+  pub fn status(&self) -> Option<TestStatus> {
+    *self.status.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+  }
+
+  pub(crate) fn set_status(&self, status: TestStatus) {
+    *self.status.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(status);
+  }
+
+  pub(crate) fn start_phase(&self, limit: Duration) {
+    *self.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), limit));
+  }
+
+  /// What is left of the running phase's time, `None` when it has no limit.
+  #[must_use]
+  pub fn remaining(&self) -> Option<Duration> {
+    let phase = *self.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (began, limit) = phase.filter(|(_, limit)| !limit.is_zero())?;
+    Some(limit.saturating_sub(began.elapsed()))
+  }
+
+  /// The host's runtime cannot be trusted with another test.
+  pub fn retire_worker(&self) {
+    self.retire_worker.store(true, Ordering::Relaxed);
+  }
+
+  pub(crate) fn retires_worker(&self) -> bool {
+    self.retire_worker.load(Ordering::Relaxed)
+  }
 }
 
 /// Output a test produced while it ran, kept apart by stream.
@@ -217,6 +264,7 @@ impl TestInfo {
       trace_step_calls: Arc::new(std::sync::Mutex::new(rustc_hash::FxHashMap::default())),
       open_steps: Arc::default(),
       output: Arc::new(std::sync::Mutex::new(TestOutput::default())),
+      progress: Arc::default(),
     }
   }
 

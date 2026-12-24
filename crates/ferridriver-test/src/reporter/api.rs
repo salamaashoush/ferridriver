@@ -584,7 +584,7 @@ fn file_nodes(plan: &TestPlan) -> Vec<Node<'_>> {
       for describe in &describes {
         target = node_for(&mut target.children, describe, &suite.file);
       }
-      target.mode.get_or_insert(suite.mode);
+      target.mode.get_or_insert_with(|| suite.scope.mode(plan.fully_parallel));
       target.cases.push(test);
     }
   }
@@ -842,10 +842,11 @@ mod tests {
   use std::sync::Arc;
 
   use super::*;
-  use crate::model::{Hooks, SuiteMode, TestCase, TestSuite};
+  use crate::model::{SuiteMode, TestCase, TestSuite};
 
   fn dummy_case(file: &str, suite: Option<&str>, name: &str) -> TestCase {
     TestCase {
+      prepare: None,
       option_fixtures: None,
       id: TestId {
         root_path: None,
@@ -895,33 +896,37 @@ mod tests {
       repetitions_expanded: false,
       total_tests: 3,
       shard: None,
+      fully_parallel: false,
       suites: vec![
         TestSuite {
           name: "a.spec.ts::serial group".into(),
           file: "a.spec.ts".into(),
           tests: vec![dummy_case("a.spec.ts", Some("a.spec.ts::serial group"), "s1")],
-          hooks: Hooks::default(),
           annotations: Vec::new(),
-          mode: SuiteMode::Serial,
-          serial_scope: None,
+          scope: std::sync::Arc::new(crate::model::SuiteScope {
+            mode: Some(SuiteMode::Serial),
+            ..Default::default()
+          }),
         },
         TestSuite {
           name: "a.spec.ts::parallel group".into(),
           file: "a.spec.ts".into(),
           tests: vec![dummy_case("a.spec.ts", Some("a.spec.ts::parallel group"), "p1")],
-          hooks: Hooks::default(),
           annotations: Vec::new(),
-          mode: SuiteMode::Parallel,
-          serial_scope: None,
+          scope: std::sync::Arc::new(crate::model::SuiteScope {
+            mode: Some(SuiteMode::Parallel),
+            ..Default::default()
+          }),
         },
         TestSuite {
           name: "a.spec.ts::default group".into(),
           file: "a.spec.ts".into(),
           tests: vec![dummy_case("a.spec.ts", Some("a.spec.ts::default group"), "d1")],
-          hooks: Hooks::default(),
           annotations: Vec::new(),
-          mode: SuiteMode::Ordered,
-          serial_scope: None,
+          scope: std::sync::Arc::new(crate::model::SuiteScope {
+            mode: Some(SuiteMode::Ordered),
+            ..Default::default()
+          }),
         },
       ],
     };

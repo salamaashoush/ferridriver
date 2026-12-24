@@ -39,6 +39,7 @@ mod tests {
         name: "suite".into(),
         file: file.into(),
         tests: vec![crate::model::TestCase {
+          prepare: None,
           option_fixtures: None,
           id: TestId {
             file: file.into(),
@@ -56,10 +57,11 @@ mod tests {
           use_options: None,
           metadata: None,
         }],
-        hooks: crate::model::Hooks::default(),
         annotations: Vec::new(),
-        mode: crate::model::SuiteMode::Parallel,
-        serial_scope: None,
+        scope: std::sync::Arc::new(crate::model::SuiteScope {
+          mode: Some(crate::model::SuiteMode::Parallel),
+          ..Default::default()
+        }),
       }],
       total_tests: 1,
       ..TestPlan::default()

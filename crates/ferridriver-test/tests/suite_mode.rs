@@ -66,7 +66,7 @@ fn suite_options_reach_every_test_and_the_closest_one_wins() {
     plan
       .suites
       .iter()
-      .flat_map(|suite| suite.tests.iter().map(move |test| (suite.mode, test)))
+      .flat_map(|suite| suite.tests.iter().map(move |test| (suite.scope.mode(false), test)))
       .find(|(_, test)| test.id.name == name)
       .expect("discovered")
   };
@@ -127,7 +127,11 @@ fn suite_mode_attribute_sets_serial_and_parallel() {
     .iter()
     .find(|s| s.name == "serial_suite")
     .expect("serial_suite discovered");
-  assert_eq!(serial.mode, SuiteMode::Serial, "serial_suite should be marked Serial");
+  assert_eq!(
+    serial.scope.mode(false),
+    SuiteMode::Serial,
+    "serial_suite should be marked Serial"
+  );
   assert_eq!(serial.tests.len(), 2);
 
   let parallel = plan
@@ -136,7 +140,7 @@ fn suite_mode_attribute_sets_serial_and_parallel() {
     .find(|s| s.name == "parallel_suite")
     .expect("parallel_suite discovered");
   assert_eq!(
-    parallel.mode,
+    parallel.scope.mode(false),
     SuiteMode::Parallel,
     "parallel_suite should default to Parallel"
   );

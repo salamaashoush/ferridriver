@@ -53,8 +53,8 @@ async fn store_info(world: &mut BrowserWorld) {
 }
 
 // ── Suite hooks ──
-// A `BeforeAll` hook runs once per feature per worker, in a world of its
-// own, before that feature's first scenario.
+// A `BeforeAll` hook runs once per worker, in a world of its own, before the
+// worker's first scenario.
 
 static BEFORE_ALL_RAN: AtomicBool = AtomicBool::new(false);
 

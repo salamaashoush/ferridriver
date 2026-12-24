@@ -7,13 +7,16 @@ use std::sync::Arc;
 
 use ferridriver_script::{
   CollectedTests, CompiledBundle, ExtensionHost, InMemoryVars, RunContext, ScriptCaps, ScriptEngineConfig, Session,
-  TEST_SKIP_SENTINEL, bundle_and_compile_named, collect_tests, eval_bundle, run_test, teardown_worker_fixtures,
+  TEST_SKIP_SENTINEL, bundle_and_compile_named, collect_tests, eval_bundle, teardown_worker_fixtures,
 };
 use ferridriver_test::host::{RunTestSpec, TestInfoData, TestWorldData};
 
 mod support;
+#[path = "support/run_test.rs"]
+mod test_phases;
 
 use support::MockBridge;
+use test_phases::run_test;
 
 struct Harness {
   session: Session,

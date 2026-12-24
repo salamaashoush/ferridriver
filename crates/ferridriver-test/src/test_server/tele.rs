@@ -559,17 +559,20 @@ mod tests {
       suites: Vec::new(),
       total_tests: 0,
       shard: None,
+      fully_parallel: false,
     };
     let mut suite = crate::model::TestSuite {
-      serial_scope: None,
       name: "checkout".into(),
       file: "/repo/tests/checkout.spec.ts".into(),
       tests: Vec::new(),
-      hooks: crate::model::Hooks::default(),
       annotations: Vec::new(),
-      mode: crate::model::SuiteMode::Parallel,
+      scope: std::sync::Arc::new(crate::model::SuiteScope {
+        mode: Some(crate::model::SuiteMode::Parallel),
+        ..Default::default()
+      }),
     };
     suite.tests.push(crate::model::TestCase {
+      prepare: None,
       option_fixtures: None,
       metadata: None,
       id: test_id(),

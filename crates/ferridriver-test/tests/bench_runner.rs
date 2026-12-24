@@ -29,6 +29,7 @@ fn data_url(html: &str) -> String {
 
 fn make_nav_test(i: usize) -> TestCase {
   TestCase {
+    prepare: None,
     option_fixtures: None,
     metadata: None,
     id: TestId {
@@ -73,6 +74,7 @@ fn make_nav_test(i: usize) -> TestCase {
 
 fn make_interaction_test(i: usize) -> TestCase {
   TestCase {
+    prepare: None,
     option_fixtures: None,
     metadata: None,
     id: TestId {
@@ -145,16 +147,18 @@ async fn run_bench(label: &str, num_tests: usize, num_workers: u32) -> (Duration
   let plan = TestPlan {
     repetitions_expanded: false,
     suites: vec![TestSuite {
-      serial_scope: None,
       name: "bench".into(),
       file: "bench.rs".into(),
       tests: make_tests(num_tests),
-      hooks: Hooks::default(),
       annotations: Vec::new(),
-      mode: SuiteMode::Parallel,
+      scope: std::sync::Arc::new(ferridriver_test::model::SuiteScope {
+        mode: Some(SuiteMode::Parallel),
+        ..Default::default()
+      }),
     }],
     total_tests: num_tests,
     shard: None,
+    fully_parallel: true,
   };
 
   let config = TestConfig {

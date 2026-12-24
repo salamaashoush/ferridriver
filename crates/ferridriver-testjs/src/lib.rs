@@ -12,7 +12,7 @@
 //! This is the only crate that depends on both `ferridriver-script`
 //! and `ferridriver-test`; it contains no rquickjs code — every VM
 //! interaction goes through the typed surface `ferridriver-script`
-//! exports (`collect_tests`, `run_test`, `run_standalone_hook`,
+//! exports (`collect_tests`, `run_test_body`, `run_standalone_hook`,
 //! [`ferridriver_test::host::TestHostBridge`]).
 
 mod translate;
@@ -20,6 +20,7 @@ mod translate;
 use ferridriver_script::CompiledBundleExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use dashmap::DashMap;
 use ferridriver_script::{CollectedTests, CompiledBundle, bundle_and_compile_named, collect_tests, eval_bundle};
@@ -324,11 +325,15 @@ impl JsTestSession {
     &self.session
   }
 
-  /// Send this session's `console.*` to `output` for the duration of one
-  /// test; [`ConsoleBinding`] unbinds when it drops.
-  pub(crate) fn capture_console(&self, test_info: Arc<ferridriver_test::model::TestInfo>) -> ConsoleBinding<'_> {
+  /// Send this session's `console.*` to `test_info` until
+  /// [`Self::release_console`].
+  pub(crate) fn capture_console(&self, test_info: Arc<ferridriver_test::model::TestInfo>) {
     self.console.bind(test_info);
-    ConsoleBinding { console: &self.console }
+  }
+
+  /// What is printed from here on belongs to no test.
+  pub(crate) fn release_console(&self) {
+    self.console.unbind();
   }
 
   #[must_use]
@@ -342,19 +347,6 @@ impl JsTestSession {
 /// global) keeps concurrent `TestRunner` runs — parallel projects, the
 /// runner's own tests — from evicting each other's live VMs, and makes
 /// watch-mode invalidation trivial (new plan ⇒ new pool).
-/// Holds a session's console on one test's output. Unbinds on drop, so a
-/// body that panics or times out cannot leave the next test's lines going
-/// to a finished test.
-pub struct ConsoleBinding<'a> {
-  console: &'a TestConsole,
-}
-
-impl Drop for ConsoleBinding<'_> {
-  fn drop(&mut self) {
-    self.console.unbind();
-  }
-}
-
 pub struct SessionPool {
   bundle: Arc<CompiledBundle>,
   cwd: Arc<Path>,
@@ -363,16 +355,25 @@ pub struct SessionPool {
   /// session, eliminating one redundant `QuickJS` VM creation + bundle eval.
   seed: Mutex<Option<JsTestSession>>,
   slots: DashMap<u32, Arc<OnceCell<Arc<JsTestSession>>>>,
+  /// What the worker fixtures' teardown may take before the VM is halted.
+  teardown_limit: Option<Duration>,
 }
 
 impl SessionPool {
-  fn new(bundle: Arc<CompiledBundle>, cwd: PathBuf, expected: Registrations, seed: Option<JsTestSession>) -> Self {
+  fn new(
+    bundle: Arc<CompiledBundle>,
+    cwd: PathBuf,
+    expected: Registrations,
+    seed: Option<JsTestSession>,
+    timeout_ms: u64,
+  ) -> Self {
     Self {
       bundle,
       cwd: Arc::from(cwd),
       expected,
       seed: Mutex::new(seed),
       slots: DashMap::new(),
+      teardown_limit: (timeout_ms > 0).then(|| Duration::from_millis(timeout_ms)),
     }
   }
 
@@ -442,29 +443,6 @@ impl SessionPool {
       .cloned()
   }
 
-  /// Drop a worker's session so the next test rebuilds it.
-  ///
-  /// A force-halt (timeout interrupt) or an allocation fault stops the
-  /// interpreter wherever it was, so everything the VM holds — module
-  /// state, a half-applied fixture chain, a half-written global — is
-  /// suspect. The registrations still look intact, which is exactly why
-  /// this cannot be left to a health check: the next `get` re-evaluates
-  /// the bundle and `JsTestSession::load` re-verifies the registration
-  /// counts against the collection snapshot before any test runs in it.
-  ///
-  /// Re-loading is also what defines what an extension's module-level
-  /// state means across a poison: it is rebuilt from the bundle, not
-  /// carried over.
-  pub fn poison(&self, worker_index: u32) {
-    if self.slots.remove(&worker_index).is_some() {
-      tracing::warn!(
-        target: "ferridriver::testjs",
-        worker = worker_index,
-        "worker VM was force-halted; rebuilding it before the next test",
-      );
-    }
-  }
-
   /// Resume every suspended worker-scoped fixture and drop the cached
   /// sessions. Call once after `TestRunner::run` returns.
   ///
@@ -494,7 +472,11 @@ impl SessionPool {
       return Ok(());
     };
     let Some(session) = cell.get() else { return Ok(()) };
-    ferridriver_script::teardown_worker_fixtures(&session.vm_handle())
+    let torn_down = async {
+      session.session().start_phase(self.teardown_limit).await?;
+      ferridriver_script::teardown_worker_fixtures(&session.vm_handle()).await
+    };
+    torn_down
       .await
       .map_err(|e| format!("worker fixture teardown failed: {}", self.bundle.format_error(&e)))
   }
@@ -612,6 +594,7 @@ pub async fn build_ts_plan(config: &TestConfig, cwd: &Path) -> anyhow::Result<Op
     cwd.to_path_buf(),
     Registrations::of(&source.collected),
     source.collected_session.take(),
+    config.timeout,
   ));
   let plan = translate_tests(&source, config, cwd, &pool)?;
   Ok(Some((plan, pool)))
@@ -627,6 +610,7 @@ fn empty_plan() -> TestPlan {
     suites: Vec::new(),
     total_tests: 0,
     shard: None,
+    fully_parallel: false,
   }
 }
 
@@ -677,56 +661,7 @@ pub async fn run_ts_tests_with(mut config: TestConfig, overrides: CliOverrides) 
   config = with_default_match(config);
 
   if overrides.ui || overrides.watch {
-    let ui_mode = overrides.ui;
-    let ui_port = overrides.ui_port;
-    let factory_config = config.clone();
-    let factory_cwd = cwd.clone();
-    // Each watch cycle owns a fresh pool; the previous cycle's suspended
-    // worker fixtures are resumed before its sessions drop.
-    let live_pool: Arc<Mutex<Option<Arc<SessionPool>>>> = Arc::new(Mutex::new(None));
-    let factory: ferridriver_test::runner::WatchPlanFactory = Box::new(move |_changed| {
-      let config = factory_config.clone();
-      let cwd = factory_cwd.clone();
-      let live_pool = Arc::clone(&live_pool);
-      Box::pin(async move {
-        let previous = live_pool
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner)
-          .take();
-        if let Some(pool) = previous
-          && let Err(error) = pool.teardown().await
-        {
-          eprintln!("Error: {error}");
-        }
-        match build_ts_plan(&config, &cwd).await {
-          Ok(Some((plan, pool))) => {
-            *live_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pool);
-            ferridriver_test::runner::PlanBuild::ok(plan)
-          },
-          Ok(None) => {
-            eprintln!(
-              "no test files found (testMatch: {:?}, scriptMatch: {:?})",
-              config.test_match, config.script_match
-            );
-            ferridriver_test::runner::PlanBuild::ok(empty_plan())
-          },
-          Err(e) => ferridriver_test::runner::PlanBuild::failed(empty_plan(), e.to_string()),
-        }
-      })
-    });
-    let hooks = match global_hooks(&config, &cwd).await {
-      Ok(hooks) => hooks,
-      Err(e) => {
-        eprintln!("Error: {}", e.message);
-        return 1;
-      },
-    };
-    let mut runner = ferridriver_test::runner::TestRunner::with_hooks(config, hooks, overrides);
-    return if ui_mode {
-      runner.run_test_server(factory, cwd, None, ui_port).await
-    } else {
-      runner.run_watch(factory, cwd).await
-    };
+    return Box::pin(watch_ts_tests(config, overrides, cwd)).await;
   }
 
   let (plan, pool) = match build_ts_plan(&config, &cwd).await {
@@ -760,6 +695,59 @@ pub async fn run_ts_tests_with(mut config: TestConfig, overrides: CliOverrides) 
       eprintln!("Error: {error}");
       ferridriver_test::exit::worst(code, ferridriver_test::exit::INFRASTRUCTURE)
     },
+  }
+}
+
+async fn watch_ts_tests(config: TestConfig, overrides: CliOverrides, cwd: PathBuf) -> i32 {
+  let ui_mode = overrides.ui;
+  let ui_port = overrides.ui_port;
+  let factory_config = config.clone();
+  let factory_cwd = cwd.clone();
+  // Each watch cycle owns a fresh pool; the previous cycle's suspended
+  // worker fixtures are resumed before its sessions drop.
+  let live_pool: Arc<Mutex<Option<Arc<SessionPool>>>> = Arc::new(Mutex::new(None));
+  let factory: ferridriver_test::runner::WatchPlanFactory = Box::new(move |_changed| {
+    let config = factory_config.clone();
+    let cwd = factory_cwd.clone();
+    let live_pool = Arc::clone(&live_pool);
+    Box::pin(async move {
+      let previous = live_pool
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+      if let Some(pool) = previous
+        && let Err(error) = pool.teardown().await
+      {
+        eprintln!("Error: {error}");
+      }
+      match build_ts_plan(&config, &cwd).await {
+        Ok(Some((plan, pool))) => {
+          *live_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pool);
+          ferridriver_test::runner::PlanBuild::ok(plan)
+        },
+        Ok(None) => {
+          eprintln!(
+            "no test files found (testMatch: {:?}, scriptMatch: {:?})",
+            config.test_match, config.script_match
+          );
+          ferridriver_test::runner::PlanBuild::ok(empty_plan())
+        },
+        Err(e) => ferridriver_test::runner::PlanBuild::failed(empty_plan(), e.to_string()),
+      }
+    })
+  });
+  let hooks = match global_hooks(&config, &cwd).await {
+    Ok(hooks) => hooks,
+    Err(e) => {
+      eprintln!("Error: {}", e.message);
+      return 1;
+    },
+  };
+  let mut runner = ferridriver_test::runner::TestRunner::with_hooks(config, hooks, overrides);
+  if ui_mode {
+    runner.run_test_server(factory, cwd, None, ui_port).await
+  } else {
+    runner.run_watch(factory, cwd).await
   }
 }
 

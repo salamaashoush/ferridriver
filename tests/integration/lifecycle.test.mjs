@@ -85,3 +85,140 @@ for (const isolate of ['worker', 'feature', 'scenario']) {
     assert.match(result.text, /nothing to stop/);
   });
 }
+
+// `status` is the word `testInfo.status` has for it, `result` the one an
+// `After` hook reads. A runaway loop never lets go of the VM it runs in.
+const ENDS = [
+  { name: 'passes', body: '', status: 'passed', result: 'PASSED', code: 0 },
+  { name: 'fails', body: `throw new Error('no');`, status: 'failed', result: 'FAILED', code: 1 },
+  { name: 'fails as expected', body: `throw new Error('no');`, status: 'failed', result: 'FAILED', code: 0, expected: true },
+  { name: 'times out', body: 'await new Promise(() => {});', status: 'timedOut', result: 'FAILED', code: 1 },
+  { name: 'runs away', body: 'for (;;);', status: 'timedOut', result: 'FAILED', code: 1 },
+  { name: 'skips itself', body: 'test.skip();', status: 'skipped', result: 'SKIPPED', code: 0 },
+];
+
+for (const { name, body, status, result: verdict, code, expected } of ENDS) {
+  test(`hooks and fixtures are left when a test ${name}`, async () => {
+    const settings = 'timeout = 500';
+    const fromSpec = await spec(`import { test as base } from '@ferridriver/test';
+      const test = base.extend({ res: async ({}, use) => { note('up'); await use(1); note('down'); } });
+      const each = scope => {
+        test.beforeAll(() => note(scope + ' beforeAll'));
+        test.afterAll(() => note(scope + ' afterAll'));
+        test.beforeEach(({ res }) => note(scope + ' beforeEach'));
+        test.afterEach(({}, info) => note(scope + ' afterEach ' + info.status));
+      };
+      each('file');
+      test.describe('outer', () => {
+        each('outer');
+        test.describe('inner', () => {
+          test${expected ? '.fail' : ''}('it', async ({ res }) => { note('body'); ${body} });
+        });
+      });`, { settings });
+    assert.deepEqual(fromSpec.events, [
+      'file beforeAll', 'outer beforeAll', 'up', 'file beforeEach', 'outer beforeEach', 'body',
+      `outer afterEach ${status}`, `file afterEach ${status}`, 'down', 'outer afterAll', 'file afterAll',
+    ], fromSpec.text);
+    assert.equal(fromSpec.code, code, fromSpec.text);
+
+    const fromScenario = await scenarios(`
+      const test = ferridriver.test.extend({ res: async ({}, use) => { note('up'); await use(1); note('down'); } });
+      BeforeAll(() => note('beforeAll'));
+      AfterAll(() => note('afterAll'));
+      Before(() => note('before'));
+      After(({ result }) => note('after ' + result.status));
+      bindSteps(test).Given('it runs', async ({ res }) => { note('body'); ${body} });`,
+      expected ? FEATURE.replace('  Scenario', '  @fail\n  Scenario') : FEATURE, { settings });
+    assert.deepEqual(
+      fromScenario.events,
+      ['beforeAll', 'up', 'before', 'body', `after ${verdict}`, 'down', 'afterAll'],
+      fromScenario.text,
+    );
+    assert.equal(fromScenario.code, code, fromScenario.text);
+  });
+}
+
+for (const [name, hang] of [['waits forever', 'await new Promise(() => {});'], ['runs away', 'for (;;);']]) {
+  test(`a hook after a test that ${name} costs that test and no other`, async () => {
+    const settings = 'timeout = 500';
+    const fromSpec = await spec(`import { test as base } from '@ferridriver/test';
+      const test = base.extend({ res: async ({}, use) => { await use(1); note('down'); } });
+      test.afterEach(async ({ res }, info) => { if (info.title === 'one') { ${hang} } });
+      test('one', () => note('one'));
+      test('two', () => note('two'));`, { settings });
+    const fromScenario = await scenarios(`
+      const test = ferridriver.test.extend({ res: async ({}, use) => { await use(1); note('down'); } });
+      After(async ({ pickle }) => { if (pickle.name === 'one') { ${hang} } });
+      bindSteps(test).Given('{word} runs', async ({ res }, name) => note(name));`,
+      'Feature: f\n  Scenario: one\n    Given one runs\n  Scenario: two\n    Given two runs\n', { settings });
+    for (const result of [fromSpec, fromScenario]) {
+      assert.deepEqual(result.events, ['one', 'down', 'two', 'down'], result.text);
+      assert.equal(result.code, 1, result.text);
+      assert.match(result.text, /1 passed/);
+    }
+  });
+}
+
+test('a test that skips before its hooks has none of them run', async () => {
+  const result = await spec(`import { test } from '@ferridriver/test';
+    test.beforeEach(() => note('beforeEach'));
+    test.afterEach(() => note('afterEach'));
+    test.describe('off', () => {
+      test.skip(() => true, 'not here');
+      test('one', () => note('one'));
+    });`);
+  passed(result);
+  assert.deepEqual(result.events, []);
+});
+
+test('two describes with one title keep their own hooks', async () => {
+  const result = await spec(`import { test } from '@ferridriver/test';
+    for (const name of ['a', 'b']) {
+      test.describe('twin', () => {
+        test.beforeAll(() => note('beforeAll ' + name));
+        test.beforeEach(() => note('beforeEach ' + name));
+        test.afterAll(() => note('afterAll ' + name));
+        test(name, () => note(name));
+      });
+    }`);
+  passed(result);
+  assert.deepEqual(result.events, [
+    'beforeAll a', 'beforeEach a', 'a', 'afterAll a', 'beforeAll b', 'beforeEach b', 'b', 'afterAll b',
+  ]);
+});
+
+test('a file is let go of before the next one starts', async () => {
+  const file = name => `${NOTE}import { test } from '@ferridriver/test';
+    test.beforeAll(() => note('${name} up'));
+    test.afterAll(() => note('${name} down'));
+    test('${name}', () => note('${name}'));`;
+  const result = await runIn('test', { 'a.spec.ts': file('a'), 'b.spec.ts': file('b') });
+  passed(result);
+  assert.deepEqual(result.events, ['a up', 'a', 'a down', 'b up', 'b', 'b down']);
+});
+
+test('the tests of a file run in order unless the run is fully parallel', async () => {
+  const wait = `const other = async (mine, theirs) => {
+    note(mine);
+    for (let i = 0; i < 40 && !readFileSync('events.log', 'utf8').includes(theirs); i += 1)
+      await new Promise(done => setTimeout(done, 50));
+    if (!readFileSync('events.log', 'utf8').includes(theirs)) throw new Error('ran alone');
+  };`;
+  const source = `import { readFileSync } from 'node:fs';
+    import { test } from '@ferridriver/test';
+    ${wait}
+    test('one', () => other('one', 'two'));
+    test('two', () => other('two', 'one'));`;
+  const steps = `import { readFileSync } from 'node:fs';
+    ${wait}
+    Given('{word} waits for {word}', (mine, theirs) => other(mine, theirs));`;
+  const feature = 'Feature: f\n  Scenario: a\n    Given one waits for two\n  Scenario: b\n    Given two waits for one\n';
+  const together = { args: ['--workers', '2'], settings: 'fullyParallel = true' };
+  const inOrder = { args: ['--workers', '2'] };
+  for (const [ran, code] of [
+    [await spec(source, inOrder), 1],
+    [await spec(source, together), 0],
+    [await scenarios(steps, feature, inOrder), 1],
+    [await scenarios(steps, feature, together), 0],
+  ]) assert.equal(ran.code, code, ran.text);
+});

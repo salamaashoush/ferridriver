@@ -317,7 +317,7 @@ async fn worker_completion_propagates_fixture_cleanup_failure() {
   );
   let browser = Arc::new(BrowserHandle::new(ferridriver::options::LaunchPlan::default()));
   let (results, _) = tokio::sync::mpsc::channel(1);
-  let error = worker
+  let exit = worker
     .run(
       browser,
       pool.clone(),
@@ -327,10 +327,8 @@ async fn worker_completion_propagates_fixture_cleanup_failure() {
       Arc::new(std::sync::atomic::AtomicBool::new(false)),
       None,
     )
-    .await
-    .err()
-    .expect("worker must not acknowledge failed cleanup");
-  assert!(error.to_string().contains("sashoush worker cleanup failed"));
+    .await;
+  assert!(exit.errors.join("; ").contains("sashoush worker cleanup failed"));
   assert!(pool.try_get_cached::<()>("sashoush").is_none());
 }
 
@@ -438,6 +436,7 @@ async fn test_runner_runs_test_scoped_on_teardown_on_pass_fail_and_panic() {
   RUNNER_TEARDOWN_COUNT.store(0, Ordering::SeqCst);
 
   let make_case = |name: &str, body: ferridriver_test::TestFn| TestCase {
+    prepare: None,
     option_fixtures: None,
     id: TestId {
       file: "fixtures.rs".into(),
@@ -460,8 +459,8 @@ async fn test_runner_runs_test_scoped_on_teardown_on_pass_fail_and_panic() {
     id: "teardown_suite".into(),
     name: "teardown_suite".into(),
     file: "fixtures.rs".into(),
-    mode: SuiteMode::Parallel,
-    serial_scope: None,
+    mode: Some(SuiteMode::Parallel),
+    ..SuiteDef::default()
   });
   builder.add_test(make_case(
     "passing_test",
@@ -520,8 +519,8 @@ async fn before_all_failure_fails_the_run() {
     id: "bad_before_all".into(),
     name: "bad_before_all".into(),
     file: "fixtures.rs".into(),
-    mode: SuiteMode::Parallel,
-    serial_scope: None,
+    mode: Some(SuiteMode::Parallel),
+    ..SuiteDef::default()
   });
   builder.add_hook(HookDef {
     suite_id: "bad_before_all".into(),
@@ -530,6 +529,7 @@ async fn before_all_failure_fails_the_run() {
     })),
   });
   builder.add_test(TestCase {
+    prepare: None,
     option_fixtures: None,
     id: TestId {
       file: "fixtures.rs".into(),
@@ -577,8 +577,8 @@ async fn after_each_failure_fails_passing_test_and_runs_remaining_hooks() {
     id: "bad_after_each".into(),
     name: "bad_after_each".into(),
     file: "fixtures.rs".into(),
-    mode: SuiteMode::Parallel,
-    serial_scope: None,
+    mode: Some(SuiteMode::Parallel),
+    ..SuiteDef::default()
   });
   builder.add_hook(HookDef {
     suite_id: "bad_after_each".into(),
@@ -597,6 +597,7 @@ async fn after_each_failure_fails_passing_test_and_runs_remaining_hooks() {
     })),
   });
   builder.add_test(TestCase {
+    prepare: None,
     option_fixtures: None,
     id: TestId {
       file: "fixtures.rs".into(),
@@ -646,8 +647,8 @@ async fn after_all_failure_fails_the_run() {
     id: "bad_after_all".into(),
     name: "bad_after_all".into(),
     file: "fixtures.rs".into(),
-    mode: SuiteMode::Parallel,
-    serial_scope: None,
+    mode: Some(SuiteMode::Parallel),
+    ..SuiteDef::default()
   });
   builder.add_hook(HookDef {
     suite_id: "bad_after_all".into(),
@@ -658,6 +659,7 @@ async fn after_all_failure_fails_the_run() {
     kind: HookKind::AfterAll(Arc::new(|_| Box::pin(async { Err(TestFailure::msg("afterAll boom")) }))),
   });
   builder.add_test(TestCase {
+    prepare: None,
     option_fixtures: None,
     id: TestId {
       file: "fixtures.rs".into(),
@@ -723,10 +725,11 @@ async fn runner_seeds_global_fixtures_and_overridable_base_url_for_request() {
     id: "global_suite".into(),
     name: "global_suite".into(),
     file: "fixtures.rs".into(),
-    mode: SuiteMode::Parallel,
-    serial_scope: None,
+    mode: Some(SuiteMode::Parallel),
+    ..SuiteDef::default()
   });
   builder.add_test(TestCase {
+    prepare: None,
     option_fixtures: None,
     id: TestId {
       file: "fixtures.rs".into(),

@@ -51,6 +51,7 @@ fn fail<T: std::fmt::Display>(msg: T) -> TestFailure {
 
 fn make_nav_test(i: usize) -> TestCase {
   TestCase {
+    prepare: None,
     option_fixtures: None,
     metadata: None,
     id: TestId {
@@ -86,6 +87,7 @@ fn make_nav_test(i: usize) -> TestCase {
 
 fn make_click_test(i: usize) -> TestCase {
   TestCase {
+    prepare: None,
     option_fixtures: None,
     metadata: None,
     id: TestId {
@@ -136,6 +138,7 @@ fn make_click_test(i: usize) -> TestCase {
 
 fn make_eval_test(i: usize) -> TestCase {
   TestCase {
+    prepare: None,
     option_fixtures: None,
     metadata: None,
     id: TestId {
@@ -192,16 +195,18 @@ async fn run_one(workers: u32) -> Duration {
   let plan = TestPlan {
     repetitions_expanded: false,
     suites: vec![TestSuite {
-      serial_scope: None,
       name: "bench_napi_compare".into(),
       file: "bench_napi_compare.rs".into(),
       tests: make_tests(),
-      hooks: Hooks::default(),
       annotations: Vec::new(),
-      mode: SuiteMode::Parallel,
+      scope: std::sync::Arc::new(ferridriver_test::model::SuiteScope {
+        mode: Some(SuiteMode::Parallel),
+        ..Default::default()
+      }),
     }],
     total_tests: 100,
     shard: None,
+    fully_parallel: true,
   };
 
   let config = TestConfig {

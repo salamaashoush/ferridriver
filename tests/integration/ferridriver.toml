@@ -1,6 +1,7 @@
 [test]
 testMatch = ["tests/integration/*.test.mjs"]
 workers = 4
+fullyParallel = true
 timeout = 30000
 retries = 0
 outputDir = "test-results/integration"

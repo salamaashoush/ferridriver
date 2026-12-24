@@ -11,7 +11,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::config::TestConfig;
-use crate::model::{ExpectedStatus, SuiteMode, TestAnnotation, TestId, TestPlan};
+use crate::model::{ExpectedStatus, TestAnnotation, TestId, TestPlan, TestSuite};
 
 /// Bumped when a field changes meaning or disappears; new fields do not
 /// bump it.
@@ -109,7 +109,7 @@ pub struct ListedTest {
 pub fn list_plan(plan: &TestPlan, project: &str, config: &TestConfig) -> Vec<ListedTest> {
   let mut listed = Vec::with_capacity(plan.total_tests);
   for suite in &plan.suites {
-    let group_key = suite.group_key(project);
+    let group_key = suite.group_key(project, plan.fully_parallel);
     for test in &suite.tests {
       let mut title_path = test.id.title_path();
       if let Some(first) = title_path.first_mut() {
@@ -136,7 +136,7 @@ pub fn list_plan(plan: &TestPlan, project: &str, config: &TestConfig) -> Vec<Lis
         .map_or(config.timeout, |t| u64::try_from(t.as_millis()).unwrap_or(u64::MAX));
       listed.push(ListedTest {
         id: test.id.clone(),
-        serial_group: serial_group_name(suite.mode, &test.id),
+        serial_group: serial_group_name(suite, &test.id),
         record: ListRecord {
           stable_id: test.id.stable_id(project),
           project: project.to_string(),
@@ -214,9 +214,9 @@ pub fn terse_name(id: &TestId) -> String {
 /// schedules on its own. nextest gives every listed name a process of its
 /// own, and tests that build on each other have to share one.
 #[must_use]
-pub fn serial_group_name(mode: SuiteMode, id: &TestId) -> Option<String> {
-  let suite = id.suite.as_deref().filter(|suite| !suite.is_empty())?;
-  (mode == SuiteMode::Serial).then(|| format!("{suite} (serial)"))
+pub fn serial_group_name(suite: &TestSuite, id: &TestId) -> Option<String> {
+  let name = id.suite.as_deref().filter(|suite| !suite.is_empty())?;
+  suite.scope.serial().map(|_| format!("{name} (serial)"))
 }
 
 /// The names of a terse listing, each once: `listed` is what the listing
@@ -302,10 +302,11 @@ pub fn print(listed: &[ListedTest], errors: &[ListError], json: bool) -> std::io
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::model::{Hooks, TestCase, TestSuite};
+  use crate::model::{TestCase, TestSuite};
 
   fn case(name: &str, line: usize, annotations: Vec<TestAnnotation>) -> TestCase {
     TestCase {
+      prepare: None,
       option_fixtures: None,
       id: TestId {
         file: "tests/cart.spec.ts".into(),
@@ -348,12 +349,15 @@ mod tests {
             },
           ],
         )],
-        hooks: Hooks::default(),
         annotations: Vec::new(),
-        mode: SuiteMode::Serial,
-        serial_scope: None,
+        scope: std::sync::Arc::new(crate::model::SuiteScope {
+          label: "checkout".into(),
+          mode: Some(crate::model::SuiteMode::Serial),
+          ..Default::default()
+        }),
       }],
       total_tests: 1,
+      fully_parallel: true,
       ..TestPlan::default()
     };
     let config = TestConfig::default();
@@ -385,9 +389,18 @@ mod tests {
       name: name.into(),
       ..TestId::default()
     };
-    let mode = if serial { SuiteMode::Serial } else { SuiteMode::Parallel };
+    let suite = TestSuite {
+      name: suite.into(),
+      file: String::new(),
+      tests: Vec::new(),
+      annotations: Vec::new(),
+      scope: std::sync::Arc::new(crate::model::SuiteScope {
+        mode: serial.then_some(crate::model::SuiteMode::Serial),
+        ..Default::default()
+      }),
+    };
     ListedTest {
-      serial_group: serial_group_name(mode, &id),
+      serial_group: serial_group_name(&suite, &id),
       id,
       record: ListRecord {
         stable_id: String::new(),

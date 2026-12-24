@@ -36,7 +36,8 @@ pub use options::CONTEXT_OPTIONS;
 pub use registry::{CollectedAnnotation, CollectedSuiteMode, TEST_SKIP_SENTINEL, base_is_sealed, seal_base_fixtures};
 pub(crate) use registry::{TestRegistry, current_bridge, destructured_keys, fixture_set_of, with_test_registry};
 pub use runner::{
-  OptionFixtures, close_test, open_test, run_script_test, run_standalone_hook, run_test, teardown_worker_fixtures,
+  OptionFixtures, begin_script, begin_test, close_test, open_test, run_script_body, run_standalone_hook, run_test_body,
+  run_test_hook, teardown_worker_fixtures,
 };
 pub(crate) use runner::{finish_test, resolve_custom_fixtures, until_interrupted};
 pub(crate) use step::{
@@ -169,6 +170,10 @@ fn make_selectors_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/support/run_test.rs"]
+mod test_phases;
+
+#[cfg(test)]
 mod tests {
   use std::sync::{Arc, Mutex};
 
@@ -181,6 +186,8 @@ mod tests {
   use crate::bundle::{bundle_and_compile_named, eval_bundle};
   use crate::engine::{ExtensionHost, RunContext, ScriptCaps, ScriptEngineConfig, Session};
 
+  use super::test_phases::{run_test, run_test_observed};
+
   #[derive(Default)]
   struct MiniBridge {
     skipped: Mutex<bool>,
@@ -190,7 +197,7 @@ mod tests {
     annotations: Mutex<Vec<(String, Option<String>)>>,
     errors: Mutex<Vec<String>>,
     attachments: Mutex<Vec<ferridriver_test::reporter::api::Attachment>>,
-    status: Mutex<Option<String>>,
+    body_failed: Mutex<Option<bool>>,
     test_id: Mutex<Option<String>>,
     duration_ms: Mutex<u64>,
   }
@@ -235,10 +242,8 @@ mod tests {
       *self.duration_ms.lock().expect("lock")
     }
     fn status(&self) -> Option<String> {
-      self.status.lock().expect("lock").clone()
-    }
-    fn set_status(&self, status: String) {
-      *self.status.lock().expect("lock") = Some(status);
+      let failed = (*self.body_failed.lock().expect("lock"))?;
+      Some(if failed { "failed" } else { "passed" }.to_string())
     }
     fn test_id(&self) -> Option<String> {
       self.test_id.lock().expect("lock").clone()
@@ -616,7 +621,7 @@ test('custom error with errors array', async () => {
       let vm = vm.clone();
       async move {
         let bridge = Arc::new(MiniBridge::default());
-        let res = run_test(
+        let res = run_test_observed(
           &vm,
           RunTestSpec {
             test_idx: idx,
@@ -627,6 +632,7 @@ test('custom error with errors array', async () => {
           },
           TestWorldData::default(),
           Arc::clone(&bridge) as _,
+          |failed| *bridge.body_failed.lock().expect("lock") = Some(failed),
         )
         .await;
         (res, bridge.errors.lock().expect("lock").clone())
@@ -756,7 +762,7 @@ test('full info parity', myTestBody);
     *bridge.duration_ms.lock().expect("lock") = 123;
 
     let vm = session.vm_handle();
-    run_test(
+    run_test_observed(
       &vm,
       RunTestSpec {
         test_idx: 0,
@@ -767,6 +773,7 @@ test('full info parity', myTestBody);
       },
       parity_world(),
       Arc::clone(&bridge) as _,
+      |failed| *bridge.body_failed.lock().expect("lock") = Some(failed),
     )
     .await
     .expect("test succeeds");

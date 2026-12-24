@@ -79,6 +79,10 @@ pub(crate) struct RunnerArgs {
   #[arg(long, value_name = "FILE", help_heading = "Selection")]
   pub test_list: Option<std::path::PathBuf>,
 
+  /// Run the tests of each file in parallel too.
+  #[arg(long, help_heading = "Run")]
+  pub fully_parallel: bool,
+
   /// Stop after the first failure.
   #[arg(long, help_heading = "Run")]
   pub fail_fast: bool,

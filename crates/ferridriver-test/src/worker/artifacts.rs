@@ -4,8 +4,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{AttemptEnd, AttemptRun, VideoHandle};
+use super::{AttemptEnd, AttemptRun, Cut, VideoHandle};
 use crate::model::{Attachment, AttachmentBody, ExpectedStatus, TestFailure, TestInfo, TestStatus};
+
+/// What the message of a `test.skip()` raised in a test starts with.
+pub(super) const SKIP_SENTINEL: &str = "__FERRIDRIVER_SKIP__:";
 
 /// Whether the attempt failed in a way `error-context.md` would carry
 /// none of the page for: some error was recorded and none of them
@@ -16,7 +19,7 @@ pub(super) fn wants_page_snapshot<E>(result: &Result<Result<(), TestFailure>, E>
   }
   let hard = match result {
     Ok(Ok(())) => None,
-    Ok(Err(failure)) if failure.message.contains("__FERRIDRIVER_SKIP__:") => None,
+    Ok(Err(failure)) if failure.message.contains(SKIP_SENTINEL) => None,
     Ok(Err(failure)) => Some(failure.error_context.is_some()),
     Err(_) => Some(false),
   };
@@ -76,7 +79,7 @@ pub(super) fn write_error_context(
   page_snapshot: Option<&str>,
   redactor: &ferridriver_trace::redact::Redactor,
 ) -> Option<Attachment> {
-  if errors.is_empty() || errors.iter().any(|e| e.message.contains("__FERRIDRIVER_SKIP__:")) {
+  if errors.is_empty() || errors.iter().any(|e| e.message.contains(SKIP_SENTINEL)) {
     return None;
   }
   let id = &test_info.test_id;
@@ -221,12 +224,13 @@ pub(super) fn record_failure_in_trace(run: &AttemptRun, ended: &AttemptEnd, scre
   // raised it: the viewer's Errors tab is built from these, and an
   // assertion message is what a reader is looking for first.
   if ended.test_failed {
-    let message = match &ended.timeout_result {
+    let message = match &ended.ended {
       Ok(Err(e)) => Some(e.message.clone()),
-      Err(_) => Some(format!(
+      Err(Cut::Interrupted) => Some(INTERRUPTED.to_string()),
+      Err(Cut::TimedOut) => Some(format!(
         "Test timeout of {}ms exceeded{}.",
         ended.timeout_dur.as_millis(),
-        ended.timed_out_while.map_or_default(|phase| format!(" while {phase}"))
+        ended.cut_while.map_or_default(|phase| format!(" while {phase}"))
       )),
       Ok(Ok(())) => None,
     };
@@ -342,6 +346,9 @@ pub(super) fn failure_attachments(
   attachments
 }
 
+/// What a test the run ended under fails with.
+const INTERRUPTED: &str = "Test was interrupted.";
+
 /// How the body ended, before soft assertions and `test.fail()`.
 pub(super) enum RawResult {
   Ended(TestStatus, Option<TestFailure>),
@@ -353,19 +360,19 @@ pub(super) enum RawResult {
 /// screenshot when the failure brought none), timed out, or skipped from
 /// inside the body.
 pub(super) fn raw_result(
-  timeout_result: Result<Result<(), TestFailure>, ferridriver::pause::Timedout>,
+  ended: Result<Result<(), TestFailure>, Cut>,
   screenshot: Option<Vec<u8>>,
   timeout_dur: Duration,
-  timed_out_while: Option<&'static str>,
+  cut_while: Option<&'static str>,
   pending_calls: &str,
 ) -> RawResult {
-  match timeout_result {
+  match ended {
     Ok(Ok(())) => RawResult::Ended(TestStatus::Passed, None),
     Ok(Err(failure)) => {
       // Runtime skip: test body called test.skip() — treat as skip, not failure.
       // This mirrors Playwright's TestSkipError thrown by test.skip() inside body.
-      if failure.message.contains("__FERRIDRIVER_SKIP__:") {
-        let reason = failure.message.split("__FERRIDRIVER_SKIP__:").nth(1).unwrap_or("");
+      if failure.message.contains(SKIP_SENTINEL) {
+        let reason = failure.message.split(SKIP_SENTINEL).nth(1).unwrap_or("");
         tracing::debug!(target: "ferridriver::worker", "test skipped at runtime: {reason}");
         return RawResult::SkippedAtRuntime;
       }
@@ -376,12 +383,22 @@ pub(super) fn raw_result(
       }
       RawResult::Ended(TestStatus::Failed, Some(failure))
     },
-    Err(_) => RawResult::Ended(
+    Err(Cut::Interrupted) => RawResult::Ended(
+      TestStatus::Interrupted,
+      Some(TestFailure {
+        message: INTERRUPTED.to_string(),
+        stack: None,
+        diff: None,
+        screenshot,
+        error_context: None,
+      }),
+    ),
+    Err(Cut::TimedOut) => RawResult::Ended(
       TestStatus::TimedOut,
       Some(TestFailure {
         message: format!(
           "test timed out after {timeout_dur:?}{}{pending_calls}",
-          timed_out_while.map_or_default(|phase| format!(" while {phase}")),
+          cut_while.map_or_default(|phase| format!(" while {phase}")),
         ),
         stack: None,
         diff: None,

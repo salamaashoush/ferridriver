@@ -1,54 +1,51 @@
-//! Test dispatcher: MPMC work queue supporting parallel and serial suites.
+//! Test dispatcher: a queue of test groups workers take from.
 //!
-//! Parallel tests go to a shared channel (natural load balancing).
-//! Serial suites go as batches — one worker picks up the entire suite.
+//! A group is the tests one worker runs in order: a file, a serial or
+//! ordered scope, a share of the tests around one `beforeAll`, or a single
+//! test ([`crate::model::SuiteScope::grouping`]).
 
 use std::sync::Arc;
 
-use crate::model::{Hooks, SuiteMode, TestCase};
+use crate::model::{SuiteScope, TestCase};
 
 /// A single test assigned to a worker.
+#[derive(Clone)]
 pub struct TestAssignment {
-  pub test: TestCase,
-  pub attempt: u32,
-  /// Suite key for hook tracking (e.g. `"file.rs::suite_name"`).
-  pub suite_key: String,
-  /// Shared hooks for this test's suite.
-  pub hooks: Arc<Hooks>,
-  /// Suite execution mode.
-  pub suite_mode: SuiteMode,
-}
-
-/// A batch of serial tests — all run on one worker, in order.
-pub struct SerialBatch {
-  pub suite_key: String,
-  pub assignments: Vec<TestAssignment>,
-  pub hooks: Arc<Hooks>,
-}
-
-/// One more attempt of a test that failed.
-pub struct Retry {
   /// The case exactly as it was first scheduled.
   pub test: TestCase,
   pub attempt: u32,
-  pub suite_key: String,
-  pub hooks: Arc<Hooks>,
-  pub suite_mode: SuiteMode,
-  /// The rest of the serial group, which resumes after the retry.
-  pub serial_tail: Vec<TestAssignment>,
+  /// What the test is declared in: its hooks, and its serial group.
+  pub scope: Arc<SuiteScope>,
 }
 
-/// Work item pulled by a worker.
-pub enum WorkItem {
-  /// Single parallel test.
-  Single(Box<TestAssignment>),
-  /// Batch of serial tests (one worker runs all, in order).
-  Serial(SerialBatch),
+/// Tests one worker runs, in order.
+#[derive(Clone, Default)]
+pub struct TestGroup {
+  pub assignments: Vec<TestAssignment>,
 }
 
-impl WorkItem {
-  /// Every lock the item's tests declared: the whole item holds them, as
-  /// a serial suite runs on one worker from first test to last.
+impl From<TestAssignment> for TestGroup {
+  fn from(assignment: TestAssignment) -> Self {
+    Self {
+      assignments: vec![assignment],
+    }
+  }
+}
+
+impl TestGroup {
+  /// The next attempt of `failed`, with the tests of its serial scope that
+  /// never started behind it, so that the scope still runs in order on one
+  /// worker.
+  #[must_use]
+  pub fn retry(mut failed: TestAssignment, tail: Vec<TestAssignment>) -> Self {
+    failed.attempt += 1;
+    let mut group = Self::from(failed);
+    group.assignments.extend(tail);
+    group
+  }
+
+  /// Every lock the group's tests declared: the whole group holds them,
+  /// as it runs on one worker from first test to last.
   pub(crate) fn lock_names(&self) -> Vec<String> {
     self
       .tests()
@@ -57,13 +54,9 @@ impl WorkItem {
       .collect()
   }
 
-  /// The tests the item runs, in order.
+  /// The tests of the group, in order.
   pub(crate) fn tests(&self) -> impl Iterator<Item = &TestCase> {
-    let assignments = match self {
-      Self::Single(assignment) => std::slice::from_ref(&**assignment),
-      Self::Serial(batch) => batch.assignments.as_slice(),
-    };
-    assignments.iter().map(|assignment| &assignment.test)
+    self.assignments.iter().map(|assignment| &assignment.test)
   }
 
   /// The options its tests need a worker of their own for.
@@ -72,13 +65,7 @@ impl WorkItem {
   }
 
   pub(crate) fn repeat_each_index(&self) -> u32 {
-    match self {
-      Self::Single(assignment) => assignment.test.id.repeat_each_index,
-      Self::Serial(batch) => batch
-        .assignments
-        .first()
-        .map_or(0, |assignment| assignment.test.id.repeat_each_index),
-    }
+    self.tests().next().map_or(0, |test| test.id.repeat_each_index)
   }
 }
 
@@ -88,7 +75,7 @@ pub struct WorkQueue(Arc<std::sync::Mutex<QueuedWork>>);
 
 #[derive(Default)]
 struct QueuedWork {
-  items: std::collections::VecDeque<WorkItem>,
+  items: std::collections::VecDeque<TestGroup>,
   closed: bool,
 }
 
@@ -106,7 +93,7 @@ impl WorkQueue {
     self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
   }
 
-  fn add(&self, item: WorkItem, turn: Turn) {
+  fn add(&self, item: TestGroup, turn: Turn) {
     let mut queued = self.lock();
     if queued.closed {
       return;
@@ -117,7 +104,7 @@ impl WorkQueue {
     }
   }
 
-  fn take(&self) -> Option<WorkItem> {
+  fn take(&self) -> Option<TestGroup> {
     self.lock().items.pop_front()
   }
 
@@ -137,7 +124,7 @@ impl WorkQueue {
   }
 }
 
-/// Queues a run's work: parallel tests one by one, serial suites as batches.
+/// Queues a run's work.
 pub struct Dispatcher {
   queue: WorkQueue,
   /// Hard-stop signal. When set, workers must drop the item they took
@@ -156,40 +143,9 @@ impl Dispatcher {
     }
   }
 
-  /// Enqueue a single parallel test.
-  pub fn enqueue_single(&self, assignment: TestAssignment) {
-    self.queue.add(WorkItem::Single(Box::new(assignment)), Turn::Last);
-  }
-
-  /// Enqueue an entire serial suite as a batch.
-  pub fn enqueue_serial(&self, batch: SerialBatch) {
-    self.queue.add(WorkItem::Serial(batch), Turn::Last);
-  }
-
-  /// Re-enqueue a failed test for another attempt with every setting it
-  /// was scheduled with. A serial test goes back as a batch together with
-  /// the rest of its group, so the group still runs in order on one worker.
-  pub fn retry_shared(&self, retry: Retry, turn: Turn) {
-    let assignment = TestAssignment {
-      test: retry.test,
-      attempt: retry.attempt,
-      suite_key: retry.suite_key.clone(),
-      hooks: Arc::clone(&retry.hooks),
-      suite_mode: retry.suite_mode,
-    };
-    let item = if retry.suite_mode == SuiteMode::Parallel {
-      WorkItem::Single(Box::new(assignment))
-    } else {
-      let mut assignments = Vec::with_capacity(retry.serial_tail.len() + 1);
-      assignments.push(assignment);
-      assignments.extend(retry.serial_tail);
-      WorkItem::Serial(SerialBatch {
-        suite_key: retry.suite_key,
-        assignments,
-        hooks: retry.hooks,
-      })
-    };
-    self.queue.add(item, turn);
+  /// Queue `group` before or after what is queued already.
+  pub fn enqueue(&self, group: TestGroup, turn: Turn) {
+    self.queue.add(group, turn);
   }
 
   /// The queue, for a worker to take from.
@@ -581,7 +537,7 @@ impl RosterPlace {
 
   /// The next queued item, or `None` once the queue is empty or closed,
   /// in which case the worker has left the roster.
-  pub fn next_or_leave(&self, queue: &WorkQueue) -> Option<WorkItem> {
+  pub fn next_or_leave(&self, queue: &WorkQueue) -> Option<TestGroup> {
     let mut state = self.roster.lock();
     if let Some(grant) = self.pending_grant.get() {
       grant.resolve_under_lock(&mut state);
@@ -614,6 +570,7 @@ mod tests {
 
   fn case(name: &str) -> TestCase {
     TestCase {
+      prepare: None,
       option_fixtures: None,
       id: TestId {
         file: "a.spec.ts".into(),
@@ -637,33 +594,18 @@ mod tests {
     }
   }
 
-  fn assignment(name: &str, mode: SuiteMode) -> TestAssignment {
-    TestAssignment {
+  fn group(name: &str) -> TestGroup {
+    TestGroup::from(TestAssignment {
       test: case(name),
       attempt: 1,
-      suite_key: "a.spec.ts::group".into(),
-      hooks: Arc::new(Hooks::default()),
-      suite_mode: mode,
-    }
+      scope: Arc::default(),
+    })
   }
 
   #[test]
   fn a_retry_keeps_every_setting_the_test_was_scheduled_with() {
-    let dispatcher = Dispatcher::new();
-    dispatcher.retry_shared(
-      Retry {
-        test: case("flaky"),
-        attempt: 2,
-        suite_key: "a.spec.ts::group".into(),
-        hooks: Arc::new(Hooks::default()),
-        suite_mode: SuiteMode::Parallel,
-        serial_tail: Vec::new(),
-      },
-      Turn::Last,
-    );
-    let Some(WorkItem::Single(retried)) = dispatcher.queue().take() else {
-      panic!("a parallel retry goes back alone");
-    };
+    let failed = group("flaky").assignments.remove(0);
+    let retried = TestGroup::retry(failed, Vec::new()).assignments.remove(0);
     assert_eq!(retried.attempt, 2);
     assert_eq!(retried.test.timeout, Some(Duration::from_millis(400)));
     assert_eq!(retried.test.retries, Some(3.into()));
@@ -674,19 +616,23 @@ mod tests {
   }
 
   #[test]
-  fn a_retry_runs_before_or_after_the_tests_still_queued() {
+  fn a_serial_retry_takes_the_rest_of_its_group_with_it() {
+    let failed = group("two").assignments.remove(0);
+    let retried = TestGroup::retry(failed, group("three").assignments);
+    let order: Vec<(&str, u32)> = retried
+      .assignments
+      .iter()
+      .map(|a| (a.test.id.name.as_str(), a.attempt))
+      .collect();
+    assert_eq!(order, [("two", 2), ("three", 1)]);
+  }
+
+  #[test]
+  fn a_group_runs_before_or_after_the_ones_still_queued() {
     for (turn, expected) in [(Turn::Next, ["retry", "queued"]), (Turn::Last, ["queued", "retry"])] {
       let dispatcher = Dispatcher::new();
-      dispatcher.enqueue_single(assignment("queued", SuiteMode::Parallel));
-      let retry = Retry {
-        test: case("retry"),
-        attempt: 2,
-        suite_key: "a.spec.ts::group".into(),
-        hooks: Arc::new(Hooks::default()),
-        suite_mode: SuiteMode::Parallel,
-        serial_tail: Vec::new(),
-      };
-      dispatcher.retry_shared(retry, turn);
+      dispatcher.enqueue(group("queued"), Turn::Last);
+      dispatcher.enqueue(group("retry"), turn);
       let queue = dispatcher.queue();
       let order: Vec<String> = std::iter::from_fn(|| queue.take())
         .flat_map(|item| item.tests().map(|test| test.id.name.clone()).collect::<Vec<_>>())
@@ -695,38 +641,12 @@ mod tests {
     }
   }
 
-  #[test]
-  fn a_serial_retry_takes_the_rest_of_its_group_with_it() {
-    let dispatcher = Dispatcher::new();
-    dispatcher.retry_shared(
-      Retry {
-        test: case("two"),
-        attempt: 2,
-        suite_key: "a.spec.ts::group".into(),
-        hooks: Arc::new(Hooks::default()),
-        suite_mode: SuiteMode::Serial,
-        serial_tail: vec![assignment("three", SuiteMode::Serial)],
-      },
-      Turn::Last,
-    );
-    let Some(WorkItem::Serial(batch)) = dispatcher.queue().take() else {
-      panic!("a serial retry goes back as a batch");
-    };
-    let order: Vec<(&str, u32)> = batch
-      .assignments
-      .iter()
-      .map(|a| (a.test.id.name.as_str(), a.attempt))
-      .collect();
-    assert_eq!(order, [("two", 2), ("three", 1)]);
-    assert_eq!(batch.assignments[0].suite_mode, SuiteMode::Serial);
-  }
-
   #[tokio::test]
   async fn a_worker_leaves_an_empty_queue_and_later_work_enlists_another() {
     let dispatcher = Dispatcher::new();
     let queue = dispatcher.queue();
     let roster = WorkerRoster::new(2, 2);
-    dispatcher.enqueue_single(assignment("first", SuiteMode::Parallel));
+    dispatcher.enqueue(group("first"), Turn::Last);
     let places = roster.enlist(&queue);
     assert_eq!(places.len(), 1, "one queued test wants one worker");
     let place = places.into_iter().next().expect("a place");
@@ -739,9 +659,9 @@ mod tests {
       .await
       .expect("the roster empties when its last worker leaves");
 
-    dispatcher.enqueue_single(assignment("retry", SuiteMode::Parallel));
-    dispatcher.enqueue_single(assignment("other", SuiteMode::Parallel));
-    dispatcher.enqueue_single(assignment("third", SuiteMode::Parallel));
+    dispatcher.enqueue(group("retry"), Turn::Last);
+    dispatcher.enqueue(group("other"), Turn::Last);
+    dispatcher.enqueue(group("third"), Turn::Last);
     assert_eq!(roster.enlist(&queue).len(), 2, "no more workers than the project's cap");
   }
 

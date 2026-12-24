@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::dispatcher::WorkItem;
+use crate::dispatcher::TestGroup;
 
 const FILE: &str = "test-timings.json";
 const VERSION: u32 = 1;
@@ -59,7 +59,7 @@ impl Timings {
 
   /// What `item` is expected to take: the sum of its tests' last
   /// durations, or `None` while any of them has never run.
-  pub(crate) fn estimate(&self, item: &WorkItem, project: &str) -> Option<u64> {
+  pub(crate) fn estimate(&self, item: &TestGroup, project: &str) -> Option<u64> {
     item.tests().try_fold(0u64, |total, test| {
       Some(total.saturating_add(self.last(test, project)?))
     })

@@ -8,6 +8,7 @@ testMatch = ["tests/**/*.spec.ts", "tests/**/*.test.ts"]
 # has its own config too (tests/device/ferridriver.toml).
 testIgnore = ["tests/acceptance/**", "tests/device/**"]
 steps = ["tests/steps/**/*.ts"]
+fullyParallel = true
 baseUrl = "http://127.0.0.1:47831"
 # Projects share the worker budget, including browser teardown.
 maxParallelProjects = 0

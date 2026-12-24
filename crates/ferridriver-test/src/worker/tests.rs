@@ -1,5 +1,5 @@
 use super::{
-  EffectiveContextConfig, after_hooks_step, artifact_dir_name, build_context_options, config_viewport,
+  EffectiveContextConfig, after_hooks_step, artifacts::artifact_dir_name, build_context_options, config_viewport,
   failure_attachments,
 };
 use crate::config::{ContextConfig, ViewportConfig, expand_device_keys};
@@ -295,6 +295,10 @@ struct HookCounters {
   after_each: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
+fn reported(call: crate::model::HookFn) -> crate::model::EachHook {
+  call.into()
+}
+
 fn counting_hooks() -> (std::sync::Arc<crate::model::Hooks>, HookCounters) {
   use std::sync::Arc;
   use std::sync::atomic::{AtomicU32, Ordering};
@@ -326,7 +330,7 @@ fn counting_hooks() -> (std::sync::Arc<crate::model::Hooks>, HookCounters) {
         })
       }
     })],
-    before_each: vec![Arc::new({
+    before_each: vec![reported(Arc::new({
       let c = Arc::clone(&counters.before_each);
       move |_pool, _info| {
         let c = Arc::clone(&c);
@@ -335,8 +339,8 @@ fn counting_hooks() -> (std::sync::Arc<crate::model::Hooks>, HookCounters) {
           Ok(())
         })
       }
-    })],
-    after_each: vec![Arc::new({
+    }))],
+    after_each: vec![reported(Arc::new({
       let c = Arc::clone(&counters.after_each);
       move |_pool, _info| {
         let c = Arc::clone(&c);
@@ -345,7 +349,7 @@ fn counting_hooks() -> (std::sync::Arc<crate::model::Hooks>, HookCounters) {
           Ok(())
         })
       }
-    })],
+    }))],
   });
   (hooks, counters)
 }
@@ -360,6 +364,7 @@ fn hot_dispatch_case(
 
   let calls = Arc::clone(body_calls);
   crate::model::TestCase {
+    prepare: None,
     option_fixtures: None,
     id: crate::model::TestId {
       root_path: None,
@@ -422,9 +427,12 @@ async fn worker_run_single_test_and_runner_hot_dispatch() {
       TestAssignment {
         test: hot_dispatch_case("direct-1", false, &body_calls),
         attempt: 1,
-        suite_key: "hot_dispatch.spec.rs::standby".to_owned(),
-        hooks: Arc::clone(&hooks),
-        suite_mode: SuiteMode::Parallel,
+        scope: Arc::new(crate::model::SuiteScope {
+          key: "hot_dispatch.spec.rs::standby".to_owned(),
+          hooks: (*hooks).clone(),
+          mode: Some(SuiteMode::Parallel),
+          ..Default::default()
+        }),
       },
     )
     .await;
@@ -473,18 +481,24 @@ async fn warm_worker_preserves_suite_state_until_shutdown() {
     .run_test(TestAssignment {
       test: hot_dispatch_case("warm-1", false, &body_calls),
       attempt: 1,
-      suite_key: "hot_dispatch.spec.rs::standby".to_owned(),
-      hooks: Arc::clone(&hooks),
-      suite_mode: SuiteMode::Parallel,
+      scope: Arc::new(crate::model::SuiteScope {
+        key: "hot_dispatch.spec.rs::standby".to_owned(),
+        hooks: (*hooks).clone(),
+        mode: Some(SuiteMode::Parallel),
+        ..Default::default()
+      }),
     })
     .await;
   let w2 = warm
     .run_test(TestAssignment {
       test: hot_dispatch_case("warm-2", true, &body_calls),
       attempt: 1,
-      suite_key: "hot_dispatch.spec.rs::standby".to_owned(),
-      hooks: Arc::clone(&hooks),
-      suite_mode: SuiteMode::Parallel,
+      scope: Arc::new(crate::model::SuiteScope {
+        key: "hot_dispatch.spec.rs::standby".to_owned(),
+        hooks: (*hooks).clone(),
+        mode: Some(SuiteMode::Parallel),
+        ..Default::default()
+      }),
     })
     .await;
   let elapsed = t0.elapsed();
@@ -546,9 +560,12 @@ async fn warm_worker_finish_suite_eviction_teardown_errors_global_cleanup_and_sl
       TestAssignment {
         test: hot_dispatch_case("teardown-surface", false, &body_calls),
         attempt: 1,
-        suite_key: "suite-fail-teardown".to_owned(),
-        hooks: Arc::clone(&failing_hooks),
-        suite_mode: SuiteMode::Parallel,
+        scope: Arc::new(crate::model::SuiteScope {
+          key: "suite-fail-teardown".to_owned(),
+          hooks: (*failing_hooks).clone(),
+          mode: Some(SuiteMode::Parallel),
+          ..Default::default()
+        }),
       },
     )
     .await;
@@ -608,9 +625,12 @@ async fn warm_worker_finish_suite_eviction_teardown_errors_global_cleanup_and_sl
     .run_test(TestAssignment {
       test: hot_dispatch_case("s-a", false, &body_calls),
       attempt: 1,
-      suite_key: "suite-a".to_owned(),
-      hooks: Arc::clone(&failing_hooks),
-      suite_mode: SuiteMode::Parallel,
+      scope: Arc::new(crate::model::SuiteScope {
+        key: "suite-a".to_owned(),
+        hooks: (*failing_hooks).clone(),
+        mode: Some(SuiteMode::Parallel),
+        ..Default::default()
+      }),
     })
     .await;
   assert!(r_a.teardown_error.is_none());
@@ -620,9 +640,12 @@ async fn warm_worker_finish_suite_eviction_teardown_errors_global_cleanup_and_sl
     .run_test(TestAssignment {
       test: hot_dispatch_case("s-b", false, &body_calls),
       attempt: 1,
-      suite_key: "suite-b".to_owned(),
-      hooks: Arc::clone(&hooks_ok),
-      suite_mode: SuiteMode::Parallel,
+      scope: Arc::new(crate::model::SuiteScope {
+        key: "suite-b".to_owned(),
+        hooks: (*hooks_ok).clone(),
+        mode: Some(SuiteMode::Parallel),
+        ..Default::default()
+      }),
     })
     .await;
   assert_eq!(warm.active_suite_count(), 2);
@@ -632,9 +655,12 @@ async fn warm_worker_finish_suite_eviction_teardown_errors_global_cleanup_and_sl
     .run_test(TestAssignment {
       test: hot_dispatch_case("s-c", false, &body_calls),
       attempt: 1,
-      suite_key: "suite-c".to_owned(),
-      hooks: Arc::clone(&hooks_ok),
-      suite_mode: SuiteMode::Parallel,
+      scope: Arc::new(crate::model::SuiteScope {
+        key: "suite-c".to_owned(),
+        hooks: (*hooks_ok).clone(),
+        mode: Some(SuiteMode::Parallel),
+        ..Default::default()
+      }),
     })
     .await;
   assert_eq!(warm.active_suite_count(), 2);
@@ -717,7 +743,7 @@ mocks:
     Arc::new(crate::runner::BrowserHandle::new(
       ferridriver::options::LaunchPlan::default(),
     )),
-    super::build_suite_effective_context_config(&config),
+    super::context_config::build_suite_effective_context_config(&config),
     tmp.path().to_path_buf(),
     None,
     crate::context_pool::ContextPool::new(0),

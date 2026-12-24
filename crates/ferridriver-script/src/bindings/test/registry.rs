@@ -183,6 +183,8 @@ pub(crate) struct CurrentTest {
   /// [`open_test`](super::open_test) set the option fixtures up, and the
   /// test itself is still to run.
   pub(crate) opened: bool,
+  /// Its fixtures are on the global object, for a plain script.
+  pub(crate) has_globals: bool,
   /// Lazily initialized on first `testInfo.annotations` access so tests that
   /// never touch `annotations` skip two JS array allocations and teardown fold.
   pub(crate) annotations: Option<AnnotationsMirror>,

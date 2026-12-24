@@ -547,6 +547,22 @@ impl FixturePool {
   }
 }
 
+impl FixturePool {
+  /// Give up on the fixture [`Self::teardown_all`] was cancelled in, so
+  /// that the next call goes on with the ones under it.
+  pub(crate) fn abandon_teardown(&self) {
+    let hung = self
+      .inner
+      .teardown_stack
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .pop();
+    if let Some(hung) = hung {
+      tracing::warn!(target: "ferridriver::fixture", fixture = hung.name, "gave up tearing down the fixture");
+    }
+  }
+}
+
 fn teardown_future(callback: TeardownFn, value: ArcValue) -> TeardownFuture {
   use futures::FutureExt;
   Box::pin(async move {

@@ -59,6 +59,7 @@ ferridriver init --bdd
 
 | Flag | Description |
 | --- | --- |
+| `--fully-parallel` | Run the scenarios of each feature in parallel too |
 | `-j`, `--workers N` | Parallel worker count or CPU percentage (e.g. `4` or `50%`) |
 | `--project NAME` | Run only the named `[test.projects]` entries (repeatable) |
 | `--retries N` | Retry count for failing scenarios |

@@ -39,8 +39,6 @@ pub struct InfoBridge {
   attachment_count: AtomicUsize,
   /// Sync mirror of recorded attachments for `testInfo.attachments`.
   recorded_attachments: Mutex<Vec<crate::reporter::api::Attachment>>,
-  /// Current attempt status for `testInfo.status` (e.g. observed in `afterEach`).
-  status: Mutex<Option<String>>,
   failure_context: Mutex<Option<String>>,
   /// Memoized `(file, line, column) -> StepLocation` remaps so repeated
   /// assertions inside loops pay one source-map lookup instead of thousands.
@@ -68,7 +66,6 @@ impl InfoBridge {
       static_annotations,
       attachment_count: AtomicUsize::new(0),
       recorded_attachments: Mutex::new(Vec::new()),
-      status: Mutex::new(None),
       failure_context: Mutex::new(None),
       location_cache: Mutex::new(rustc_hash::FxHashMap::default()),
     }
@@ -277,9 +274,8 @@ impl TestHostBridge for InfoBridge {
   }
 
   fn status(&self) -> Option<String> {
-    let explicit = Self::lock(&self.status).clone();
-    if let Some(status) = explicit {
-      return Some(status);
+    if let Some(status) = self.test_info.progress.status() {
+      return Some(status.as_str().to_string());
     }
     if self.modifiers.skipped.load(Ordering::Relaxed) {
       return Some("skipped".to_string());
@@ -288,10 +284,6 @@ impl TestHostBridge for InfoBridge {
       return Some("failed".to_string());
     }
     None
-  }
-
-  fn set_status(&self, status: String) {
-    *Self::lock(&self.status) = Some(status);
   }
 
   fn test_id(&self) -> Option<String> {

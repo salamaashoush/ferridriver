@@ -151,9 +151,18 @@ impl HookRegistry {
   ///
   /// The first error for `Before*` hooks, or all errors combined for `After*` hooks.
   pub async fn run_scenario(&self, point: HookPoint, world: &mut BrowserWorld, tags: &[String]) -> Result<()> {
+    Self::run(point, &self.get(point, tags), world).await
+  }
+
+  /// Run `hooks` of `point` in order, as [`Self::run_scenario`] does.
+  ///
+  /// # Errors
+  ///
+  /// The first error for `Before*` hooks, or all errors combined for `After*` hooks.
+  pub async fn run(point: HookPoint, hooks: &[&Hook], world: &mut BrowserWorld) -> Result<()> {
     let run_all = point.is_after();
     let mut errors = Vec::new();
-    for hook in self.get(point, tags) {
+    for hook in hooks {
       let res = match &hook.handler {
         HookHandler::Scenario(handler) => handler(world).await,
         HookHandler::Global(handler) => handler().await,
@@ -170,17 +179,22 @@ impl HookRegistry {
     combine_hook_errors(errors)
   }
 
-  /// Run suite-level hooks for a given point.
-  ///
-  /// `BeforeAll` / `AfterAll` may come from either a world-aware TS hook or
-  /// a world-less Rust hook, so this dispatch supports both variants. `After*`
-  /// hooks run to completion even if one fails.
-  ///
-  /// # Errors
-  ///
-  /// The first error for `Before*` hooks, or all errors combined for `After*` hooks.
-  pub async fn run_suite(&self, point: HookPoint, world: &mut BrowserWorld, tags: &[String]) -> Result<()> {
-    self.run_scenario(point, world, tags).await
+  /// The `BeforeAll` / `AfterAll` hooks that apply to a whole run: a tag
+  /// filter ties one to the features it matches.
+  #[must_use]
+  pub fn of_run(&self, point: HookPoint) -> Vec<&Hook> {
+    let hooks = self.by_point[point.index()].iter();
+    hooks.filter(|hook| hook.tag_filter.is_none()).collect()
+  }
+
+  /// The hooks that run once around a feature with `tags`: its own and
+  /// the `BeforeAll` / `AfterAll` ones [`Self::of_run`] leaves out.
+  #[must_use]
+  pub fn of_feature(&self, point: HookPoint, tags: &[String]) -> Vec<&Hook> {
+    let run_wide = matches!(point, HookPoint::BeforeAll | HookPoint::AfterAll);
+    let mut hooks = self.get(point, tags);
+    hooks.retain(|hook| !run_wide || hook.tag_filter.is_some());
+    hooks
   }
 
   /// Run all step hooks for a given point.

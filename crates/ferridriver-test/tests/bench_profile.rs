@@ -278,6 +278,7 @@ async fn profile_dispatch(iters: u32) -> Vec<String> {
 // ── 8. Runner overhead measurement ──
 async fn profile_runner_overhead() -> Vec<String> {
   let noop_test = TestCase {
+    prepare: None,
     option_fixtures: None,
     metadata: None,
     id: TestId {
@@ -300,16 +301,18 @@ async fn profile_runner_overhead() -> Vec<String> {
   let plan = TestPlan {
     repetitions_expanded: false,
     suites: vec![TestSuite {
-      serial_scope: None,
       name: "noop".into(),
       file: "bench".into(),
       tests: vec![noop_test],
-      hooks: Hooks::default(),
       annotations: Vec::new(),
-      mode: SuiteMode::Parallel,
+      scope: std::sync::Arc::new(ferridriver_test::model::SuiteScope {
+        mode: Some(SuiteMode::Parallel),
+        ..Default::default()
+      }),
     }],
     total_tests: 1,
     shard: None,
+    fully_parallel: true,
   };
   let config = TestConfig {
     workers: Some(1),

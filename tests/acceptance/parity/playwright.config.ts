@@ -16,6 +16,7 @@ export default defineConfig({
     {
       testDir: '.',
       testMatch: ['*.spec.ts'],
+      fullyParallel: true,
       // {projectName} and {platform} both resolve, so a baseline is
       // never shared across engines or operating systems.
       snapshotPathTemplate: '{testDir}/__screenshots__/{projectName}/{platform}/{arg}{ext}',

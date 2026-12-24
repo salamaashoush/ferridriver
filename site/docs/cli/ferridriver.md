@@ -85,6 +85,7 @@ Shared by `test` and `bdd`:
 
 ```text
 --project NAME             Run only named `[test.projects]` entries (repeatable)
+--fully-parallel           Run the tests of each file in parallel too
 -j, --workers N            Parallel worker count or CPU percentage (e.g. `4`, `50%`)
 -u, --update-snapshots [MODE]
                            Update snapshots: `all`, `changed` (default for bare `-u`), `missing`, `none`, `default`

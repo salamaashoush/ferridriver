@@ -78,6 +78,7 @@ impl ProjectRun {
       filter_plan_for_project(&mut narrowed, &self.config, project);
     }
     narrowed.expand_repetitions(self.config.repeat_each);
+    narrowed.fully_parallel = self.config.fully_parallel;
     narrowed
   }
 }
@@ -291,27 +292,23 @@ impl TestRunner {
 
     // ── Single aggregate RunFinished ──
     if reporting_enabled {
-      let status = if agg.failed > 0 || infrastructure_failed {
-        crate::reporter::RunStatus::Failed
-      } else if self.run_stop.is_requested() {
-        crate::reporter::RunStatus::Interrupted
-      } else {
-        crate::reporter::RunStatus::Passed
-      };
+      let status = self.run_status(agg.exit_code != exit::PASSED && agg.exit_code != exit::INTERRUPTED);
       Self::emit_run_finished(&bus, &agg, total_tests, run_start.elapsed(), status);
     }
 
     // Every project is finished with its scratch directory now.
     drop(scratch);
 
-    if self.run_stop.is_requested() {
+    if self.run_stop.is_timed_out() {
+      agg.exit_code = exit::worst(agg.exit_code, exit::FAILED);
+    } else if self.run_stop.is_requested() {
       agg.exit_code = exit::worst(agg.exit_code, exit::INTERRUPTED);
     }
     agg.total = total_tests;
     agg
   }
 
-  fn emit_run_finished(
+  pub(super) fn emit_run_finished(
     bus: &EventBus,
     ran: &ExecuteSummary,
     total: usize,
@@ -606,6 +603,7 @@ impl TestRunner {
         .project_plans
         .get(&projects[idx].name)
         .map_or_else(|| plan.clone(), |own| (*own).clone());
+      p.fully_parallel = mc.fully_parallel;
       filter_plan_for_project(&mut p, &mc, &projects[idx]);
       let needed_by = dependents.get(&idx).map_or(&[][..], Vec::as_slice);
       let filters = if needed_by.is_empty() {
@@ -1211,13 +1209,10 @@ pub(super) fn topo_sort_projects(projects: &[ProjectConfig]) -> Result<Vec<usize
 /// Playwright's `shuffleTestGroups`: the order is the units sorted by a
 /// hash of the seed and each unit's first test, so one seed always gives
 /// one order.
-pub(super) fn shuffle_work(units: &mut [crate::dispatcher::WorkItem], seed: &str) {
+pub(super) fn shuffle_work(groups: &mut [crate::dispatcher::TestGroup], seed: &str) {
   use sha2::Digest as _;
-  units.sort_by_cached_key(|unit| {
-    let first = match unit {
-      crate::dispatcher::WorkItem::Single(assignment) => Some(&assignment.test.id),
-      crate::dispatcher::WorkItem::Serial(batch) => batch.assignments.first().map(|a| &a.test.id),
-    };
+  groups.sort_by_cached_key(|group| {
+    let first = group.tests().next().map(|test| &test.id);
     let key = first.map_or_default(crate::model::TestId::execution_key);
     sha2::Sha256::digest(format!(
       "{seed}\x1e{}\x1e{key}",

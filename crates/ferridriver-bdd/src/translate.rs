@@ -7,18 +7,19 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use ferridriver_script::TEST_SKIP_SENTINEL;
 use ferridriver_test::FixturePool;
 use ferridriver_test::config::TestConfig;
 use ferridriver_test::model::{
-  ExpectedStatus, Hooks, StepCategory, SuiteMode, TestAnnotation, TestCase, TestFailure, TestFn, TestId, TestInfo,
-  TestPlan, TestSuite,
+  AttachmentBody, EachHook, ExpectedStatus, Hooks, ScopeLifetime, StepCategory, SuiteMode, SuiteScope, TestAnnotation,
+  TestCase, TestFailure, TestFn, TestId, TestInfo, TestPlan, TestStatus, TestSuite,
 };
 
 use crate::executor::{ScenarioExecutor, StepEvent, StepObserver};
 use crate::feature::FeatureSet;
-use crate::hook::HookPoint;
+use crate::hook::{Hook, HookPoint, HookRegistry};
 use crate::registry::StepRegistry;
-use crate::scenario::{self, ScenarioExecution, ScenarioStep, StepStatus};
+use crate::scenario::{self, ScenarioExecution, ScenarioStatus, ScenarioStep, StepStatus};
 use crate::world::BrowserWorld;
 
 /// Translate parsed Gherkin features into a `TestPlan` for the core test runner.
@@ -29,6 +30,12 @@ pub fn translate_features(
   options: &scenario::ExpandOptions,
 ) -> TestPlan {
   let mut suites = Vec::new();
+  let run_scope = Arc::new(SuiteScope {
+    key: "bdd run".into(),
+    lifetime: ScopeLifetime::Worker,
+    hooks: suite_hooks(registry, &HookReach::Run, config),
+    ..SuiteScope::default()
+  });
 
   for feature in &feature_set.features {
     let scenarios = scenario::expand_feature_with(feature, options);
@@ -39,10 +46,9 @@ pub fn translate_features(
     let feature_name = feature.feature.name.clone();
     let feature_path = feature.path.display().to_string();
     let feature_tags = crate::feature::extract_tags(&feature.feature.tags);
-
-    // Execution mode tags (@serial, @mode:serial, @mode:parallel, @mode:default).
-    let mode = suite_mode_from_tags(scenarios.iter().flat_map(|s| s.tags.iter().map(String::as_str)))
-      .unwrap_or(SuiteMode::Parallel);
+    let mode = suite_mode_from_tags(scenarios.iter().flat_map(|s| s.tags.iter().map(String::as_str)));
+    let mut hooks = suite_hooks(registry, &HookReach::Feature(feature_tags), config);
+    hooks.after_each.push(after_scenario_hook());
 
     let test_cases: Vec<TestCase> = scenarios
       .into_iter()
@@ -50,39 +56,22 @@ pub fn translate_features(
       .collect();
 
     suites.push(TestSuite {
-      serial_scope: None,
-      name: feature_name,
-      file: feature_path,
+      name: feature_name.clone(),
+      file: feature_path.clone(),
       tests: test_cases,
-      hooks: build_feature_hooks(registry, &feature_tags, config),
       annotations: Vec::new(),
-      mode,
+      scope: Arc::new(SuiteScope {
+        key: feature_path,
+        label: feature_name,
+        mode,
+        hooks,
+        parent: Some(Arc::clone(&run_scope)),
+        ..SuiteScope::default()
+      }),
     });
   }
 
-  // Apply scenario ordering.
-  if config.order.starts_with("random") {
-    let seed: u64 = if let Some(seed_str) = config.order.strip_prefix("random:") {
-      seed_str.parse().unwrap_or_else(|_| {
-        // Hash the seed string if it's not a number.
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        seed_str.hash(&mut hasher);
-        hasher.finish()
-      })
-    } else {
-      // Use current time as seed when no explicit seed given.
-      std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(42, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-    };
-
-    tracing::info!("shuffling scenarios with seed {seed}");
-
-    for suite in &mut suites {
-      fisher_yates_shuffle(&mut suite.tests, seed);
-    }
-  }
+  apply_scenario_order(&mut suites, &config.order);
 
   let total_tests = suites.iter().map(|s| s.tests.len()).sum();
   TestPlan {
@@ -90,48 +79,93 @@ pub fn translate_features(
     suites,
     total_tests,
     shard: None,
+    fully_parallel: config.fully_parallel,
   }
 }
 
-fn build_feature_hooks(registry: &Arc<StepRegistry>, feature_tags: &[String], config: &TestConfig) -> Hooks {
-  Hooks {
-    before_all: [HookPoint::BeforeAll, HookPoint::BeforeFeature]
-      .into_iter()
-      .filter_map(|point| suite_hook(registry, point, feature_tags, config))
-      .collect(),
-    after_all: [HookPoint::AfterFeature, HookPoint::AfterAll]
-      .into_iter()
-      .filter_map(|point| suite_hook(registry, point, feature_tags, config))
-      .collect(),
-    before_each: Vec::new(),
-    after_each: Vec::new(),
+/// Put the scenarios of each feature in the order asked for: as written, or
+/// `random` or `random:<seed>`.
+pub(crate) fn apply_scenario_order(suites: &mut [TestSuite], order: &str) {
+  if !order.starts_with("random") {
+    return;
+  }
+  let seed: u64 = if let Some(seed_str) = order.strip_prefix("random:") {
+    seed_str.parse().unwrap_or_else(|_| {
+      use std::hash::{Hash, Hasher};
+      let mut hasher = std::collections::hash_map::DefaultHasher::new();
+      seed_str.hash(&mut hasher);
+      hasher.finish()
+    })
+  } else {
+    std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .map_or(42, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+  };
+  tracing::info!("shuffling scenarios with seed {seed}");
+  for suite in suites {
+    fisher_yates_shuffle(&mut suite.tests, seed);
   }
 }
 
-/// The hooks of `point` around the feature, or `None` when no registered
-/// one applies to it, so the runner opens no suite browser context for a
-/// feature that has nothing to run there.
+/// What a scope's hooks run around.
+#[derive(Clone)]
+enum HookReach {
+  Run,
+  /// A feature with these tags.
+  Feature(Vec<String>),
+}
+
+impl HookReach {
+  fn hooks<'a>(&self, registry: &'a StepRegistry, point: HookPoint) -> Vec<&'a Hook> {
+    match self {
+      Self::Run => registry.hooks().of_run(point),
+      Self::Feature(tags) => registry.hooks().of_feature(point, tags),
+    }
+  }
+}
+
+fn suite_hooks(registry: &Arc<StepRegistry>, reach: &HookReach, config: &TestConfig) -> Hooks {
+  let of = |points: &[HookPoint]| {
+    let hooks = points
+      .iter()
+      .filter_map(|point| suite_hook(registry, *point, reach, config));
+    hooks.collect()
+  };
+  match reach {
+    HookReach::Run => Hooks {
+      before_all: of(&[HookPoint::BeforeAll]),
+      after_all: of(&[HookPoint::AfterAll]),
+      ..Hooks::default()
+    },
+    HookReach::Feature(_) => Hooks {
+      before_all: of(&[HookPoint::BeforeAll, HookPoint::BeforeFeature]),
+      after_all: of(&[HookPoint::AfterFeature, HookPoint::AfterAll]),
+      ..Hooks::default()
+    },
+  }
+}
+
+/// The hooks of `point` within `reach`, or `None` when there are none, so
+/// the runner opens no suite browser context where nothing runs.
 fn suite_hook(
   registry: &Arc<StepRegistry>,
   point: HookPoint,
-  feature_tags: &[String],
+  reach: &HookReach,
   config: &TestConfig,
 ) -> Option<ferridriver_test::model::SuiteHookFn> {
-  if registry.hooks().get(point, feature_tags).is_empty() {
+  if reach.hooks(registry, point).is_empty() {
     return None;
   }
   let registry = Arc::clone(registry);
-  let feature_tags = feature_tags.to_vec();
+  let reach = reach.clone();
   let browser_config = Arc::new(config.browser.clone());
   Some(Arc::new(move |pool| {
     let registry = Arc::clone(&registry);
-    let feature_tags = feature_tags.clone();
+    let reach = reach.clone();
     let browser_config = Arc::clone(&browser_config);
     Box::pin(async move {
-      let mut world = build_suite_world(pool, &browser_config).await?;
-      registry
-        .hooks()
-        .run_suite(point, &mut world, &feature_tags)
+      let mut world = Box::pin(build_suite_world(pool, &browser_config)).await?;
+      HookRegistry::run(point, &reach.hooks(&registry, point), &mut world)
         .await
         .map_err(TestFailure::from)
     })
@@ -143,7 +177,16 @@ fn suite_hook(
 async fn build_suite_world(
   pool: FixturePool,
   browser_config: &ferridriver_test::config::BrowserConfig,
-) -> Result<BrowserWorld, TestFailure> {
+) -> Result<Box<BrowserWorld>, TestFailure> {
+  let modifiers = Arc::new(ferridriver_test::model::TestModifiers::default());
+  Box::pin(world_on(&pool, modifiers, browser_config)).await
+}
+
+async fn world_on(
+  pool: &FixturePool,
+  modifiers: Arc<ferridriver_test::model::TestModifiers>,
+  browser_config: &ferridriver_test::config::BrowserConfig,
+) -> Result<Box<BrowserWorld>, TestFailure> {
   let browser: Arc<ferridriver::Browser> = pool
     .get("browser")
     .await
@@ -166,18 +209,18 @@ async fn build_suite_world(
     .await
     .map_err(|e| TestFailure::wrap("fixture 'test_info' failed", &e))?;
 
-  Ok(BrowserWorld::new(ferridriver_test::model::TestFixtures {
+  Ok(Box::new(BrowserWorld::new(ferridriver_test::model::TestFixtures {
     browser,
     page,
     context,
     request,
     test_info,
-    modifiers: Arc::new(ferridriver_test::model::TestModifiers::default()),
+    modifiers,
     browser_config: browser_config.clone(),
     bdd_args: None,
     bdd_data_table: None,
     bdd_doc_string: None,
-  }))
+  })))
 }
 
 /// Extract per-scenario retry override from `@retries:N` tags (playwright-bdd).
@@ -386,11 +429,102 @@ pub fn scenario_line(scenario: &ScenarioExecution) -> Option<usize> {
     .and_then(|(_, l)| l.parse::<usize>().ok())
 }
 
+/// A scenario the runner has set up: what its phases share.
+struct OpenScenario {
+  world: tokio::sync::Mutex<Box<BrowserWorld>>,
+  scenario: Arc<ScenarioExecution>,
+  executor: ScenarioExecutor,
+}
+
+/// What an [`OpenScenario`] is kept under in its test's fixture pool.
+const OPEN_SCENARIO: &str = "__bdd_scenario";
+
+impl OpenScenario {
+  async fn run(&self) -> Result<(), TestFailure> {
+    let mut world = self.world.lock().await;
+    let observer = TestInfoObserver {
+      test_info: Arc::clone(world.test_info()),
+      feature_path: self.scenario.feature_path.display().to_string(),
+      open: std::sync::Mutex::new(None),
+    };
+    let ran = self.executor.run_steps(&mut world, &self.scenario, &observer).await;
+    if ran.status() == ScenarioStatus::Skipped {
+      let skipped = ran.steps.iter().find(|step| step.status == StepStatus::Skipped);
+      let reason = skipped.and_then(|step| step.error.as_deref()).unwrap_or_default();
+      return Err(TestFailure::msg(format!("{TEST_SKIP_SENTINEL}{reason}")));
+    }
+    match ran.error {
+      Some(message) => Err(ran.origin.failure(message)),
+      None => Ok(()),
+    }
+  }
+
+  async fn run_after_hooks(&self) -> Result<(), TestFailure> {
+    let mut world = self.world.lock().await;
+    let ended = self.executor.run_after_hooks(&mut world, &self.scenario).await;
+    let test_info = Arc::clone(world.test_info());
+    let passed = matches!(
+      test_info.progress.status(),
+      Some(TestStatus::Passed | TestStatus::Skipped)
+    );
+    if (ended.is_err() || !passed)
+      && let Some(bytes) = self.executor.failure_screenshot(&world).await
+    {
+      attach_failure_screenshot(&test_info, bytes).await;
+    }
+    ended.map_err(TestFailure::msg)
+  }
+}
+
+/// The `AfterScenario` hooks, as the runner's own: they run however the
+/// scenario ended. They have never been steps of the report.
+fn after_scenario_hook() -> EachHook {
+  EachHook {
+    call: Arc::new(|pool, _| {
+      Box::pin(async move {
+        match pool.try_get_cached::<OpenScenario>(OPEN_SCENARIO) {
+          Some(open) => open.run_after_hooks().await,
+          None => Ok(()),
+        }
+      })
+    }),
+    reported: false,
+  }
+}
+
+/// Written to disk so reporters clone a path, not the PNG bytes, and the UI
+/// server can serve it with a download link.
+async fn attach_failure_screenshot(test_info: &TestInfo, bytes: Vec<u8>) {
+  let _ = std::fs::create_dir_all(&test_info.output_dir);
+  let path = test_info
+    .output_dir
+    .join(format!("failure-screenshot-retry{}.png", test_info.retry));
+  let body = match std::fs::write(&path, &bytes) {
+    Ok(()) => AttachmentBody::Path(path),
+    Err(_) => AttachmentBody::Bytes(bytes),
+  };
+  test_info
+    .attach("failure-screenshot".to_string(), "image/png".to_string(), body)
+    .await;
+}
+
+/// The world of a scenario, on its test's own fixtures.
+async fn scenario_world(
+  pool: &FixturePool,
+  browser_config: &ferridriver_test::config::BrowserConfig,
+) -> Result<Box<BrowserWorld>, TestFailure> {
+  let modifiers = pool
+    .get("__test_modifiers")
+    .await
+    .map_err(|e| TestFailure::wrap("fixture '__test_modifiers' failed", &e))?;
+  Box::pin(world_on(pool, modifiers, browser_config)).await
+}
+
 fn translate_scenario(scenario: ScenarioExecution, registry: Arc<StepRegistry>, config: &TestConfig) -> TestCase {
   let step_timeout = Duration::from_millis(config.timeout);
   let screenshot_on_failure = config.screenshot_on_failure;
   let strict = config.strict;
-  let browser_config = config.browser.clone();
+  let browser_config = Arc::new(config.browser.clone());
 
   // Build the immutable TestCase metadata up front (borrows `scenario`),
   // then move the scenario into an Arc so the per-invocation closure shares
@@ -406,91 +540,32 @@ fn translate_scenario(scenario: ScenarioExecution, registry: Arc<StepRegistry>, 
   let id = scenario_id(&scenario, line);
   let scenario = Arc::new(scenario);
 
-  let test_fn: TestFn = Arc::new(move |pool: FixturePool| {
+  let executor = ScenarioExecutor::new(registry, step_timeout, strict, screenshot_on_failure);
+  let prepare: TestFn = Arc::new(move |pool: FixturePool| {
     let scenario = Arc::clone(&scenario);
-    let registry = Arc::clone(&registry);
-    let browser_config = browser_config.clone();
-
+    let executor = executor.clone();
+    let browser_config = Arc::clone(&browser_config);
     Box::pin(async move {
-      // Get fixtures injected by the core worker.
-      let browser: Arc<ferridriver::Browser> = pool
-        .get("browser")
-        .await
-        .map_err(|e| TestFailure::wrap("fixture 'browser' failed", &e))?;
-      let page: ferridriver::Page = pool
-        .get::<ferridriver::Page>("page")
-        .await
-        .map(Arc::unwrap_or_clone)
-        .map_err(|e| TestFailure::wrap("fixture 'page' failed", &e))?;
-      let context: Arc<ferridriver::context::BrowserContext> = pool
-        .get("context")
-        .await
-        .map_err(|e| TestFailure::wrap("fixture 'context' failed", &e))?;
-      let test_info: Arc<TestInfo> = pool
-        .get("test_info")
-        .await
-        .map_err(|e| TestFailure::wrap("fixture 'test_info' failed", &e))?;
-      let request: Arc<ferridriver::http_client::HttpClient> = pool
-        .get("request")
-        .await
-        .map_err(|e| TestFailure::wrap("fixture 'request' failed", &e))?;
-
-      let modifiers = pool
-        .get("__test_modifiers")
-        .await
-        .map_err(|e| TestFailure::wrap("fixture \'__test_modifiers\' failed", &e))?;
-
-      // Build unified TestFixtures and construct BrowserWorld from it.
-      let fixtures = ferridriver_test::model::TestFixtures {
-        browser,
-        page,
-        context,
-        request,
-        test_info: Arc::clone(&test_info),
-        modifiers,
-        browser_config,
-        bdd_args: None,
-        bdd_data_table: None,
-        bdd_doc_string: None,
+      let open = OpenScenario {
+        world: tokio::sync::Mutex::new(Box::pin(scenario_world(&pool, &browser_config)).await?),
+        scenario,
+        executor,
       };
-      let mut world = BrowserWorld::new(fixtures);
-
-      // Delegate to the single execution engine with a TestInfo observer.
-      let executor = ScenarioExecutor::new(Arc::clone(&registry), step_timeout, strict, screenshot_on_failure);
-      let observer = TestInfoObserver {
-        test_info: Arc::clone(&test_info),
-        feature_path: scenario.feature_path.display().to_string(),
-        open: std::sync::Mutex::new(None),
-      };
-      let result = executor.run_scenario_observed(&mut world, &scenario, &observer).await;
-
-      // Attach failure screenshot via TestInfo (for test reports).
-      // Written to disk so reporters clone a path, not the PNG bytes,
-      // and the UI server can serve it with a download link.
-      if let Some(bytes) = result.failure_screenshot {
-        let _ = std::fs::create_dir_all(&test_info.output_dir);
-        let path = test_info
-          .output_dir
-          .join(format!("failure-screenshot-retry{}.png", test_info.retry));
-        let body = match std::fs::write(&path, &bytes) {
-          Ok(()) => ferridriver_test::model::AttachmentBody::Path(path),
-          Err(_) => ferridriver_test::model::AttachmentBody::Bytes(bytes),
-        };
-        test_info
-          .attach("failure-screenshot".to_string(), "image/png".to_string(), body)
-          .await;
-      }
-
-      match result.error {
-        Some(message) => Err(result.origin.failure(message)),
-        None => Ok(()),
-      }
+      pool.inject(OPEN_SCENARIO, Arc::new(open));
+      Ok(())
+    })
+  });
+  let test_fn: TestFn = Arc::new(|pool: FixturePool| {
+    Box::pin(async move {
+      let open: Arc<OpenScenario> = pool.get(OPEN_SCENARIO).await?;
+      open.run().await
     })
   });
 
   TestCase {
     option_fixtures: None,
     id,
+    prepare: Some(prepare),
     test_fn,
     fixture_requests: vec![
       "browser".to_string(),

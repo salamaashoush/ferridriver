@@ -170,7 +170,7 @@ sequenceDiagram
 Notice three guarantees:
 
 - The `Browser` survives across tests on a worker; the `BrowserContext` is created fresh and closed after every test.
-- `afterEach` hooks and fixture teardowns run in LIFO order even when the test body fails.
+- `afterEach` hooks run, inner suites first, and fixtures are torn down in LIFO order even when the test body fails or times out.
 - Retries re-enter the dispatcher cleanly with a fresh context, possibly on a different worker.
 
 ## Why the architecture looks like this
