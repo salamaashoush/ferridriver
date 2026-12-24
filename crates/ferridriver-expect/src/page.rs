@@ -46,14 +46,34 @@ impl<P: AsSubject<Page>> Expect<P> {
   }
 
   /// Playwright: `toHaveURL(urlOrRegExp, options?: { ignoreCase?, timeout? })`.
+  /// A string is resolved against the context's `baseURL` first, so
+  /// `/login` and `http://acme.test` (for `http://acme.test/`) both match.
   pub fn to_have_url(&self, expected: impl Into<StringOrRegex>) -> Matcher<'_, IgnoreCaseOptions> {
     let expected = expected.into();
-    self.page_text(|options: IgnoreCaseOptions| {
-      let how = Comparison {
-        ignore_case: options.ignore_case,
-        ..Comparison::default()
-      };
-      Asked::text("toHaveURL", "to.have.url", expected, how)
+    let on_page = Expect {
+      subject: self.subject.as_subject(),
+      timeout: self.timeout,
+      is_not: self.is_not,
+      is_soft: self.is_soft,
+      message: self.message.clone(),
+      location: self.location,
+    };
+    Matcher::new(move |options: IgnoreCaseOptions, timeout| {
+      Box::pin(async move {
+        let expected = match expected {
+          StringOrRegex::String(url) => on_page.subject.resolve_with_base_url(&url).await.into(),
+          pattern @ StringOrRegex::Regex { .. } => pattern,
+        };
+        let how = Comparison {
+          ignore_case: options.ignore_case,
+          ..Comparison::default()
+        };
+        let matcher = on_page.page_text(move |()| Asked::text("toHaveURL", "to.have.url", expected, how));
+        match timeout {
+          Some(limit) => matcher.timeout(limit).await,
+          None => matcher.await,
+        }
+      })
     })
   }
 

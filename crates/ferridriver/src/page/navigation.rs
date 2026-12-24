@@ -150,20 +150,21 @@ impl Page {
   }
 
   /// Resolve a user-supplied URL against the owning context's
-  /// `baseURL` option. Returns the input unchanged when no context
-  /// is attached, no `baseURL` is set, or the input is already
-  /// absolute. See
-  /// [`crate::options::construct_url_with_base`] for the resolution
-  /// rules.
-  pub(crate) async fn resolve_with_base_url(&self, url: &str) -> String {
-    let Some(ctx) = self.shared.context_ref.as_ref() else {
-      return url.to_string();
+  /// `baseURL` option, as `new URL(url, baseURL)` does: `http://acme.test`
+  /// becomes `http://acme.test/`. What does not parse is returned
+  /// unchanged. Public for the assertion crates, which compare against a
+  /// URL written the same way.
+  pub async fn resolve_with_base_url(&self, url: &str) -> String {
+    let base = match self.shared.context_ref.as_ref() {
+      Some(ctx) => {
+        let state = ctx.state.read().await;
+        state
+          .get_context_options(&ctx.key.to_composite())
+          .and_then(|options| options.base_url)
+      },
+      None => None,
     };
-    let state = ctx.state.read().await;
-    let Some(bag) = state.get_context_options(&ctx.key.to_composite()) else {
-      return url.to_string();
-    };
-    crate::options::construct_url_with_base(bag.base_url.as_deref(), url)
+    crate::options::construct_url_with_base(base.as_deref(), url)
   }
 
   /// Navigate back in history. Returns the main-document `Response` on
