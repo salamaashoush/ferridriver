@@ -393,8 +393,8 @@ pub(super) fn raw_result(
 }
 
 /// A teardown failure (from `afterEach`, test fixture `on_teardown`, or an
-/// after-hooks timeout) fails a test that had passed, and appends another
-/// error on one that had already failed.
+/// after-hooks timeout) fails a test that had passed or skipped itself, and
+/// appends another error on one that had already failed.
 pub(super) fn with_teardown_failure(
   status: TestStatus,
   error: Option<TestFailure>,
@@ -405,7 +405,7 @@ pub(super) fn with_teardown_failure(
   match teardown_failure {
     Some(failure) => {
       errors.push(failure.clone());
-      if status == TestStatus::Passed {
+      if matches!(status, TestStatus::Passed | TestStatus::Skipped) {
         let next = if is_timeout {
           TestStatus::TimedOut
         } else {

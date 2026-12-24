@@ -570,7 +570,8 @@ impl Worker {
         break;
       }
       if mode == crate::model::SuiteMode::Serial
-        && (result.outcome.status == TestStatus::Failed || result.outcome.status == TestStatus::TimedOut)
+        && crate::model::outcome_kind(&[result.outcome.status], result.outcome.expected_status)
+          == crate::model::TestOutcomeKind::Unexpected
       {
         serial_failed = true;
       }
@@ -1534,16 +1535,28 @@ impl Worker {
       RawResult::SkippedAtRuntime => {
         let mut annotations = test.annotations.clone();
         annotations.extend(test_info.get_annotations().await);
+        let mut errors = Vec::new();
+        let (status, error) = apply_teardown_outcomes(
+          TestStatus::Skipped,
+          None,
+          &mut errors,
+          teardown_errors,
+          teardown_timeout,
+        );
+        let max_attempts = self.attempts_after(test, attempt, &errors);
+        let should_retry = status != TestStatus::Skipped && attempt < max_attempts;
         let outcome = TestOutcome {
           test_id: test_id.clone(),
-          status: TestStatus::Skipped,
+          status,
           duration: start.elapsed(),
           attempt,
           max_attempts,
+          error,
+          errors,
           annotations,
           ..self.outcome_base(test, started_at)
         };
-        return (outcome, false);
+        return (outcome, should_retry);
       },
     };
 
