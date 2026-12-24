@@ -90,11 +90,11 @@ impl napi::bindgen_prelude::ToNapiValue for ContextEventArg {
       },
       // SAFETY: `env` is the live environment napi-rs handed this conversion.
       ContextEventArg::Request { page, request } => unsafe {
-        crate::network::Request::to_napi_value(env, crate::network::Request::from_core_with_page(request, page))
+        crate::identity::RequestObject::to_napi_value(env, crate::identity::RequestObject::of_page(request, page))
       },
       // SAFETY: `env` is the live environment napi-rs handed this conversion.
       ContextEventArg::Response { page, response } => unsafe {
-        crate::network::Response::to_napi_value(env, crate::network::Response::from_core_with_page(response, page))
+        crate::identity::ResponseObject::to_napi_value(env, crate::identity::ResponseObject::of_page(response, page))
       },
       // SAFETY: `env` is the live environment napi-rs handed this conversion.
       ContextEventArg::Worker(worker) => unsafe {

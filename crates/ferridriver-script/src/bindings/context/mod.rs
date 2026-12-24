@@ -879,12 +879,9 @@ crate::bindings::macros::qjs_impl! {
   /// Throws when the engine cannot allocate the `Browser` object.
   #[qjs(rename = "browser")]
   pub fn browser<'js>(&self, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-    use rquickjs::class::Class;
     match self.inner.browser() {
-      Some(b) => {
-        let wrapper = crate::bindings::browser::BrowserJs::new(std::sync::Arc::new(b.clone()));
-        let instance = Class::instance(ctx.clone(), wrapper)?;
-        rquickjs::IntoJs::into_js(instance, &ctx)
+      Some(browser) => {
+        rquickjs::IntoJs::into_js(crate::bindings::identity::browser_object(&ctx, browser.clone())?, &ctx)
       },
       None => Ok(Value::new_null(ctx)),
     }

@@ -26,19 +26,19 @@ pub(crate) fn page_event_to_js<'js>(
     PageEvent::Console(m) => {
       Class::instance(ctx.clone(), crate::bindings::console_message::ConsoleMessageJs::new(m))?.into_js(ctx)
     },
-    PageEvent::Request(r) | PageEvent::RequestFinished(r) | PageEvent::RequestFailed(r) => Class::instance(
-      ctx.clone(),
-      crate::bindings::network::RequestJs::new_with_page(r, page.clone()),
-    )?
-    .into_js(ctx),
-    PageEvent::Response(r) => Class::instance(
-      ctx.clone(),
-      crate::bindings::network::ResponseJs::new_with_page(r, page.clone()),
-    )?
-    .into_js(ctx),
-    PageEvent::WebSocket(ws) => {
-      Class::instance(ctx.clone(), crate::bindings::network::WebSocketJs::new(ws))?.into_js(ctx)
+    PageEvent::Request(r) | PageEvent::RequestFinished(r) | PageEvent::RequestFailed(r) => {
+      crate::bindings::identity::RequestObject {
+        request: r,
+        page: Some(page.clone()),
+      }
+      .into_js(ctx)
     },
+    PageEvent::Response(r) => crate::bindings::identity::ResponseObject {
+      response: r,
+      page: Some(page.clone()),
+    }
+    .into_js(ctx),
+    PageEvent::WebSocket(ws) => crate::bindings::identity::socket_object(ctx, ws)?.into_js(ctx),
     PageEvent::Dialog(d) | PageEvent::DialogClosed(d) => crate::bindings::identity::dialog_object(ctx, d)?.into_js(ctx),
     PageEvent::FileChooser(fc) => {
       Class::instance(ctx.clone(), crate::bindings::file_chooser::FileChooserJs::new(fc))?.into_js(ctx)
@@ -160,7 +160,7 @@ where
 }
 
 /// Binding-side wait loop for a `(Request) => boolean` predicate: the
-/// predicate needs a live `RequestJs`, so it runs in the JS runtime
+/// predicate needs a live `Request`, so it runs in the JS runtime
 /// while the loop drains the page event broadcast.
 pub(crate) async fn wait_request_predicate<'js>(
   ctx: rquickjs::Ctx<'js>,
@@ -168,21 +168,26 @@ pub(crate) async fn wait_request_predicate<'js>(
   mut rx: ferridriver::EventSubscription<ferridriver::events::PageEvent>,
   pred: rquickjs::Function<'js>,
   timeout_ms: u64,
-) -> rquickjs::Result<crate::bindings::network::RequestJs> {
-  use crate::bindings::network::RequestJs;
+) -> rquickjs::Result<crate::bindings::identity::RequestObject> {
+  use crate::bindings::identity::RequestObject;
   use ferridriver::events::PageEvent;
   let request: rquickjs::Result<_> = rx
     .first_accepted("request", timeout_ms, async |event| {
       let PageEvent::Request(request) = event else {
         return Ok(None);
       };
-      let shown = RequestJs::new_with_page(request.clone(), page.clone());
-      let shown = rquickjs::class::Class::instance(ctx.clone(), shown)?;
+      let shown = RequestObject {
+        request: request.clone(),
+        page: Some(page.clone()),
+      };
       Ok(call_predicate_truthy(&pred, shown, &ctx).await?.then_some(request))
     })
     .await
     .into_js_with(&ctx)?;
-  Ok(RequestJs::new_with_page(request?, page))
+  Ok(RequestObject {
+    request: request?,
+    page: Some(page),
+  })
 }
 
 /// Response-side twin of [`wait_request_predicate`].
@@ -192,21 +197,26 @@ pub(crate) async fn wait_response_predicate<'js>(
   mut rx: ferridriver::EventSubscription<ferridriver::events::PageEvent>,
   pred: rquickjs::Function<'js>,
   timeout_ms: u64,
-) -> rquickjs::Result<crate::bindings::network::ResponseJs> {
-  use crate::bindings::network::ResponseJs;
+) -> rquickjs::Result<crate::bindings::identity::ResponseObject> {
+  use crate::bindings::identity::ResponseObject;
   use ferridriver::events::PageEvent;
   let response: rquickjs::Result<_> = rx
     .first_accepted("response", timeout_ms, async |event| {
       let PageEvent::Response(response) = event else {
         return Ok(None);
       };
-      let shown = ResponseJs::new_with_page(response.clone(), page.clone());
-      let shown = rquickjs::class::Class::instance(ctx.clone(), shown)?;
+      let shown = ResponseObject {
+        response: response.clone(),
+        page: Some(page.clone()),
+      };
       Ok(call_predicate_truthy(&pred, shown, &ctx).await?.then_some(response))
     })
     .await
     .into_js_with(&ctx)?;
-  Ok(ResponseJs::new_with_page(response?, page))
+  Ok(ResponseObject {
+    response: response?,
+    page: Some(page),
+  })
 }
 
 impl super::PageJs {

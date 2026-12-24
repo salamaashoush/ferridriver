@@ -124,13 +124,14 @@ crate::bindings::macros::qjs_impl! {
       ctx: rquickjs::Ctx<'js>,
       url: String,
       options: Opt<rquickjs::Value<'js>>,
-    ) -> rquickjs::Result<crate::bindings::convert::Null<crate::bindings::network::ResponseJs>> {
+    ) -> rquickjs::Result<crate::bindings::convert::Null<crate::bindings::identity::ResponseObject>> {
       call_site
         .scope(async move {
           let opts = crate::bindings::page::parse_goto_options(&ctx, options)?;
           let response = self.inner.goto(&url).maybe_options(opts).await.into_js_with(&ctx)?;
-          Ok(response.map(|r| {
-            crate::bindings::network::ResponseJs::new_with_page(r, self.inner.page().clone())
+          Ok(response.map(|response| crate::bindings::identity::ResponseObject {
+            response,
+            page: Some(self.inner.page().clone()),
           }))
         })
         .await
@@ -168,7 +169,7 @@ crate::bindings::macros::qjs_impl! {
       options: Opt<rquickjs::Value<'js>>,
     ) -> rquickjs::promise::Promised<
       impl std::future::Future<
-        Output = rquickjs::Result<crate::bindings::convert::Null<crate::bindings::network::ResponseJs>>,
+        Output = rquickjs::Result<crate::bindings::convert::Null<crate::bindings::identity::ResponseObject>>,
       > + 'js,
     > {
       // Listening from the call: the navigation is usually started before
@@ -182,7 +183,10 @@ crate::bindings::macros::qjs_impl! {
         let opts = opts.map_err(|deferred| deferred.raise(&ctx))?;
         let response = navigation.options(opts).await.into_js_with(&ctx)?;
         Ok(crate::bindings::convert::Null(
-          response.map(|r| crate::bindings::network::ResponseJs::new_with_page(r, page)),
+          response.map(|response| crate::bindings::identity::ResponseObject {
+            response,
+            page: Some(page),
+          }),
         ))
       }))
     }

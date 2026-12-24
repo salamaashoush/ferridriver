@@ -118,7 +118,7 @@ impl Route {
     let inner = guard
       .as_ref()
       .ok_or_else(|| napi::Error::from_reason("Route already handled"))?;
-    Ok(crate::network::Request::from_core(inner.network_request()))
+    Ok(crate::network::Request::from_core(inner.network_request(), None))
   }
 
   /// The request headers as a flat key/value object.

@@ -146,15 +146,15 @@ pub(super) fn context_event_to_js<'js>(
     .into_js(ctx),
     ContextEvent::Request { page, request }
     | ContextEvent::RequestFinished { page, request }
-    | ContextEvent::RequestFailed { page, request } => Class::instance(
-      ctx.clone(),
-      crate::bindings::network::RequestJs::new_with_page(request, page),
-    )?
+    | ContextEvent::RequestFailed { page, request } => crate::bindings::identity::RequestObject {
+      request,
+      page: Some(page),
+    }
     .into_js(ctx),
-    ContextEvent::Response { page, response } => Class::instance(
-      ctx.clone(),
-      crate::bindings::network::ResponseJs::new_with_page(response, page),
-    )?
+    ContextEvent::Response { page, response } => crate::bindings::identity::ResponseObject {
+      response,
+      page: Some(page),
+    }
     .into_js(ctx),
     ContextEvent::ServiceWorker(worker) => crate::bindings::identity::worker_object(ctx, worker)?.into_js(ctx),
     ContextEvent::Close(context) => crate::bindings::identity::context_object(ctx, context)?.into_js(ctx),

@@ -5,8 +5,8 @@
 //! and the three top-level `chromium` / `firefox` / `webkit`
 //! singletons exposed by `import { chromium } from 'playwright'`.
 
-use crate::browser::Browser;
 use crate::error::IntoNapi;
+use crate::identity::BrowserObject;
 use crate::types::{BrowserTypeOptions, ConnectOptions, ConnectOverCdpOptions, LaunchOptions};
 use ferridriver::options as core_opts;
 use napi::Result;
@@ -42,29 +42,29 @@ impl BrowserType {
   }
 
   /// Playwright `browserType.launch(options?) -> Promise<Browser>`.
-  #[napi]
-  pub async fn launch(&self, options: Option<LaunchOptions>) -> Result<Browser> {
+  #[napi(ts_return_type = "Promise<Browser>")]
+  pub async fn launch(&self, options: Option<LaunchOptions>) -> Result<BrowserObject> {
     let core = lower_launch_options(options.unwrap_or_default());
     let inner = self.inner.launch().options(core).await.into_napi()?;
-    Ok(Browser::wrap(inner))
+    Ok(BrowserObject(inner))
   }
 
   /// Playwright `browserType.connect(wsEndpoint, options?) -> Promise<Browser>`.
-  #[napi]
-  pub async fn connect(&self, ws_endpoint: String, options: Option<ConnectOptions>) -> Result<Browser> {
+  #[napi(ts_return_type = "Promise<Browser>")]
+  pub async fn connect(&self, ws_endpoint: String, options: Option<ConnectOptions>) -> Result<BrowserObject> {
     let core = lower_connect_options(options.unwrap_or_default());
     let inner = self.inner.connect(ws_endpoint).options(core).await.into_napi()?;
-    Ok(Browser::wrap(inner))
+    Ok(BrowserObject(inner))
   }
 
   /// Playwright `browserType.connectOverCDP(endpointURL, options?) -> Promise<Browser>`.
   /// Chromium-only.
-  #[napi(js_name = "connectOverCDP")]
+  #[napi(js_name = "connectOverCDP", ts_return_type = "Promise<Browser>")]
   pub async fn connect_over_cdp(
     &self,
     endpoint_url: String,
     options: Option<ConnectOverCdpOptions>,
-  ) -> Result<Browser> {
+  ) -> Result<BrowserObject> {
     let core = lower_connect_over_cdp_options(options.unwrap_or_default());
     let inner = self
       .inner
@@ -72,7 +72,7 @@ impl BrowserType {
       .options(core)
       .await
       .into_napi()?;
-    Ok(Browser::wrap(inner))
+    Ok(BrowserObject(inner))
   }
 
   /// Playwright

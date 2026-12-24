@@ -123,7 +123,7 @@ impl NetworkIdle {
       return;
     };
     let before = frame.requests.len();
-    frame.requests.retain(|held| !held.same_request(request));
+    frame.requests.retain(|held| *held != *request);
     if before != frame.requests.len() && frame.requests.is_empty() {
       self.start_timer(frame_id, frame);
     }

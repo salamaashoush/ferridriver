@@ -20,7 +20,6 @@ use ferridriver::options::{
 use rquickjs::function::Opt;
 use rquickjs::{Ctx, JsLifetime, Value, class::Class, class::Trace};
 
-use super::browser::BrowserJs;
 use crate::bindings::convert::serde_from_js;
 use crate::bindings::convert::throw_named;
 
@@ -82,9 +81,7 @@ impl BrowserTypeJs {
       .launch(self.inner, core)
       .await
       .map_err(|e| crate::bindings::convert::ferri_throw(&ctx, &e))?;
-    let wrapper = BrowserJs::new(Arc::new(inner));
-    let instance = Class::instance(ctx.clone(), wrapper)?;
-    rquickjs::IntoJs::into_js(instance, &ctx)
+    rquickjs::IntoJs::into_js(crate::bindings::identity::browser_object(&ctx, inner)?, &ctx)
   }
 
   /// Playwright `browserType.launchServer(options?)`: Chromium serving its
@@ -148,9 +145,7 @@ impl BrowserTypeJs {
       .connect(self.inner, &ws_endpoint, core)
       .await
       .map_err(|e| crate::bindings::convert::ferri_throw(&ctx, &e))?;
-    let wrapper = BrowserJs::new(Arc::new(inner));
-    let instance = Class::instance(ctx.clone(), wrapper)?;
-    rquickjs::IntoJs::into_js(instance, &ctx)
+    rquickjs::IntoJs::into_js(crate::bindings::identity::browser_object(&ctx, inner)?, &ctx)
   }
 
   /// Playwright `browserType.connectOverCDP(endpointURL, options?)`. Chromium-only.
@@ -175,9 +170,7 @@ impl BrowserTypeJs {
       .connect_over_cdp(self.inner, &endpoint_url, core)
       .await
       .map_err(|e| crate::bindings::convert::ferri_throw(&ctx, &e))?;
-    let wrapper = BrowserJs::new(Arc::new(inner));
-    let instance = Class::instance(ctx.clone(), wrapper)?;
-    rquickjs::IntoJs::into_js(instance, &ctx)
+    rquickjs::IntoJs::into_js(crate::bindings::identity::browser_object(&ctx, inner)?, &ctx)
   }
 
   /// Playwright `browserType.launchPersistentContext(userDataDir, options?)`.

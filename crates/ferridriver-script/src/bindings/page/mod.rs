@@ -89,6 +89,13 @@ impl PageJs {
     RouteOwner::Page(self.inner.backend_page_id())
   }
 
+  fn response_object(&self, response: ferridriver::network::Response) -> crate::bindings::identity::ResponseObject {
+    crate::bindings::identity::ResponseObject {
+      response,
+      page: Some(self.inner.clone()),
+    }
+  }
+
   fn backend_page_id(&self) -> usize {
     self.inner.backend_page_id()
   }
@@ -143,12 +150,12 @@ crate::bindings::macros::qjs_impl! {
     ctx: rquickjs::Ctx<'js>,
     url: String,
     options: Opt<rquickjs::Value<'js>>,
-  ) -> rquickjs::Result<crate::bindings::convert::Null<crate::bindings::network::ResponseJs>> {
+  ) -> rquickjs::Result<crate::bindings::convert::Null<crate::bindings::identity::ResponseObject>> {
     call_site
       .scope(async move {
         let opts = parse_goto_options(&ctx, options)?;
         let resp = self.inner.goto(&url).maybe_options(opts).await.into_js_with(&ctx)?;
-        Ok(resp.map(|r| crate::bindings::network::ResponseJs::new_with_page(r, self.inner.clone())))
+        Ok(resp.map(|response| self.response_object(response)))
       })
       .await
       .map(crate::bindings::convert::Null)
@@ -166,12 +173,12 @@ crate::bindings::macros::qjs_impl! {
     call_site: crate::bindings::CallSite,
     ctx: rquickjs::Ctx<'js>,
     options: Opt<rquickjs::Value<'js>>,
-  ) -> rquickjs::Result<crate::bindings::convert::Null<crate::bindings::network::ResponseJs>> {
+  ) -> rquickjs::Result<crate::bindings::convert::Null<crate::bindings::identity::ResponseObject>> {
     call_site
       .scope(async move {
         let opts = parse_goto_options(&ctx, options)?;
         let resp = self.inner.reload().maybe_options(opts.map(Into::into)).await.into_js_with(&ctx)?;
-        Ok(resp.map(|r| crate::bindings::network::ResponseJs::new_with_page(r, self.inner.clone())))
+        Ok(resp.map(|response| self.response_object(response)))
       })
       .await
       .map(crate::bindings::convert::Null)
@@ -189,12 +196,12 @@ crate::bindings::macros::qjs_impl! {
     call_site: crate::bindings::CallSite,
     ctx: rquickjs::Ctx<'js>,
     options: Opt<rquickjs::Value<'js>>,
-  ) -> rquickjs::Result<crate::bindings::convert::Null<crate::bindings::network::ResponseJs>> {
+  ) -> rquickjs::Result<crate::bindings::convert::Null<crate::bindings::identity::ResponseObject>> {
     call_site
       .scope(async move {
         let opts = parse_goto_options(&ctx, options)?;
         let resp = self.inner.go_back().maybe_options(opts.map(Into::into)).await.into_js_with(&ctx)?;
-        Ok(resp.map(|r| crate::bindings::network::ResponseJs::new_with_page(r, self.inner.clone())))
+        Ok(resp.map(|response| self.response_object(response)))
       })
       .await
       .map(crate::bindings::convert::Null)
@@ -212,12 +219,12 @@ crate::bindings::macros::qjs_impl! {
     call_site: crate::bindings::CallSite,
     ctx: rquickjs::Ctx<'js>,
     options: Opt<rquickjs::Value<'js>>,
-  ) -> rquickjs::Result<crate::bindings::convert::Null<crate::bindings::network::ResponseJs>> {
+  ) -> rquickjs::Result<crate::bindings::convert::Null<crate::bindings::identity::ResponseObject>> {
     call_site
       .scope(async move {
         let opts = parse_goto_options(&ctx, options)?;
         let resp = self.inner.go_forward().maybe_options(opts.map(Into::into)).await.into_js_with(&ctx)?;
-        Ok(resp.map(|r| crate::bindings::network::ResponseJs::new_with_page(r, self.inner.clone())))
+        Ok(resp.map(|response| self.response_object(response)))
       })
       .await
       .map(crate::bindings::convert::Null)
@@ -474,16 +481,14 @@ crate::bindings::macros::qjs_impl! {
   pub fn requests<'js>(
     &self,
     ctx: rquickjs::Ctx<'js>,
-  ) -> rquickjs::Result<Vec<rquickjs::class::Class<'js, crate::bindings::network::RequestJs>>> {
+  ) -> rquickjs::Result<Vec<rquickjs::Value<'js>>> {
     self
       .inner
       .requests()
       .into_iter()
       .map(|request| {
-        rquickjs::class::Class::instance(
-          ctx.clone(),
-          crate::bindings::network::RequestJs::new_with_page(request, self.inner.clone()),
-        )
+        let page = Some(self.inner.clone());
+        rquickjs::IntoJs::into_js(crate::bindings::identity::RequestObject { request, page }, &ctx)
       })
       .collect()
   }
@@ -555,7 +560,7 @@ crate::bindings::macros::qjs_impl! {
     options: Opt<rquickjs::Value<'js>>,
   ) -> rquickjs::promise::Promised<
     impl std::future::Future<
-      Output = rquickjs::Result<crate::bindings::convert::Null<crate::bindings::network::ResponseJs>>,
+      Output = rquickjs::Result<crate::bindings::convert::Null<crate::bindings::identity::ResponseObject>>,
     > + 'js,
   > {
     self.wait_for_navigation_impl(call_site, ctx, &options)
@@ -1696,7 +1701,7 @@ crate::bindings::macros::qjs_impl! {
     url: rquickjs::Value<'js>,
     options: Opt<rquickjs::Value<'js>>,
   ) -> rquickjs::promise::Promised<
-    impl std::future::Future<Output = rquickjs::Result<crate::bindings::network::RequestJs>> + 'js,
+    impl std::future::Future<Output = rquickjs::Result<crate::bindings::identity::RequestObject>> + 'js,
   > {
     self.wait_for_request_impl(call_site, ctx, &url, options)
   }
@@ -1712,7 +1717,7 @@ crate::bindings::macros::qjs_impl! {
     url: rquickjs::Value<'js>,
     options: Opt<rquickjs::Value<'js>>,
   ) -> rquickjs::promise::Promised<
-    impl std::future::Future<Output = rquickjs::Result<crate::bindings::network::ResponseJs>> + 'js,
+    impl std::future::Future<Output = rquickjs::Result<crate::bindings::identity::ResponseObject>> + 'js,
   > {
     self.wait_for_response_impl(call_site, ctx, &url, options)
   }

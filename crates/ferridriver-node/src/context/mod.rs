@@ -654,9 +654,9 @@ impl BrowserContext {
   /// `packages/playwright-core/src/client/browserContext.ts`.
   /// Returns the parent browser, or `null` for a context not created
   /// from a `Browser`.
-  #[napi]
-  pub fn browser(&self) -> Option<crate::browser::Browser> {
-    self.inner.browser().cloned().map(crate::browser::Browser::wrap)
+  #[napi(ts_return_type = "Browser | null")]
+  pub fn browser(&self) -> Option<crate::identity::BrowserObject> {
+    self.inner.browser().cloned().map(crate::identity::BrowserObject)
   }
 
   /// Playwright: `browserContext.isClosed(): boolean` —

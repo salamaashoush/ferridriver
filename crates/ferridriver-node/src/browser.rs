@@ -86,7 +86,9 @@ impl napi::bindgen_prelude::ToNapiValue for BrowserEventArg {
         crate::identity::ContextObject::to_napi_value(env, crate::identity::ContextObject(context))
       },
       // SAFETY: `env` is the live environment napi-rs handed this conversion.
-      BrowserEventArg::Browser(browser) => unsafe { Browser::to_napi_value(env, Browser::wrap(browser)) },
+      BrowserEventArg::Browser(browser) => unsafe {
+        crate::identity::BrowserObject::to_napi_value(env, crate::identity::BrowserObject(browser))
+      },
     }
   }
 }

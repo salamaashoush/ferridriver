@@ -795,7 +795,7 @@ fn browser_event_to_js<'js>(ctx: &Ctx<'js>, event: ferridriver::events::BrowserE
       rquickjs::IntoJs::into_js(crate::bindings::identity::context_object(ctx, context)?, ctx)
     },
     ferridriver::events::BrowserEvent::Disconnected(browser) => {
-      rquickjs::IntoJs::into_js(Class::instance(ctx.clone(), BrowserJs::new(Arc::new(browser)))?, ctx)
+      rquickjs::IntoJs::into_js(crate::bindings::identity::browser_object(ctx, browser)?, ctx)
     },
   }
 }

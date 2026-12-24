@@ -159,6 +159,16 @@ pub struct Browser {
   context_owner: Option<u64>,
 }
 
+/// Two handles are equal when they are of one browser, whatever options each
+/// gives the contexts made with it.
+impl PartialEq for Browser {
+  fn eq(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.inner.state, &other.inner.state)
+  }
+}
+
+impl Eq for Browser {}
+
 /// One entry in [`Browser::context_names`].
 ///
 /// `listed` is false only between [`Browser::new_context_unlisted`] and

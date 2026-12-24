@@ -74,10 +74,10 @@ impl Frame {
     &self,
     url: String,
     options: Option<crate::types::GotoOptions>,
-  ) -> Result<Option<crate::network::Response>> {
+  ) -> Result<Option<crate::identity::ResponseObject>> {
     let resp = self.inner.goto(&url).bag(options)?.await.into_napi()?;
     let page = self.inner.page().clone();
-    Ok(resp.map(|r| crate::network::Response::from_core_with_page(r, page)))
+    Ok(resp.map(|r| crate::identity::ResponseObject::of_page(r, page)))
   }
 
   /// Playwright: `frame.waitForNavigation(options?: { timeout?, url?,
@@ -90,14 +90,14 @@ impl Frame {
     &self,
     env: napi::Env,
     options: Option<crate::types::WaitForNavigationOptions>,
-  ) -> Result<napi::bindgen_prelude::AsyncBlock<Option<crate::network::Response>>> {
+  ) -> Result<napi::bindgen_prelude::AsyncBlock<Option<crate::identity::ResponseObject>>> {
     // Listening from the call: the navigation is usually started before
     // the promise is awaited.
     let navigation = self.inner.wait_for_navigation().bag(options);
     let page = self.inner.page().clone();
     napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
       let resp = navigation?.await.into_napi()?;
-      Ok(resp.map(|r| crate::network::Response::from_core_with_page(r, page)))
+      Ok(resp.map(|r| crate::identity::ResponseObject::of_page(r, page)))
     })
     .build(&env)
   }

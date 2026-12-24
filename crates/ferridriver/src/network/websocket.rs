@@ -72,6 +72,15 @@ pub struct WebSocket {
   inner: Arc<WebSocketState>,
 }
 
+/// Two handles are equal when they are the one socket.
+impl PartialEq for WebSocket {
+  fn eq(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.inner, &other.inner)
+  }
+}
+
+impl Eq for WebSocket {}
+
 impl std::fmt::Debug for WebSocket {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     f.debug_struct("WebSocket")

@@ -22,6 +22,15 @@ pub struct Response {
   pub(super) inner: Arc<ResponseState>,
 }
 
+/// Two handles are equal when they are the one response.
+impl PartialEq for Response {
+  fn eq(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.inner, &other.inner)
+  }
+}
+
+impl Eq for Response {}
+
 impl std::fmt::Debug for Response {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     f.debug_struct("Response")

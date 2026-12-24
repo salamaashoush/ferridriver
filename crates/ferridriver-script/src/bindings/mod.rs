@@ -268,7 +268,7 @@ pub fn install_browser_on<'js>(
   target: &rquickjs::Object<'js>,
   browser: Arc<ferridriver::Browser>,
 ) -> rquickjs::Result<()> {
-  let js_browser = Class::instance(ctx.clone(), BrowserJs::new(browser))?;
+  let js_browser = crate::bindings::identity::replace_browser(ctx, Arc::unwrap_or_clone(browser))?;
   target.set("browser", js_browser)?;
   Ok(())
 }

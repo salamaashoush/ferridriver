@@ -18,9 +18,9 @@ use super::Page;
 /// else its lifecycle class. Shared by `page.on` / `page.once`
 /// (threadsafe-function dispatch) and `page.waitForEvent`.
 pub(crate) type PageWaitForEventResult = napi::bindgen_prelude::Either11<
-  crate::network::Request,
-  crate::network::Response,
-  crate::network::WebSocket,
+  crate::identity::RequestObject,
+  crate::identity::ResponseObject,
+  crate::identity::SocketObject,
   crate::identity::DialogObject,
   crate::file_chooser::FileChooser,
   crate::download::Download,
@@ -38,10 +38,10 @@ fn live_event_arg(page: &ferridriver::Page, ev: ferridriver::events::PageEvent) 
   use napi::bindgen_prelude::Either11;
   match ev {
     PageEvent::Request(r) | PageEvent::RequestFinished(r) | PageEvent::RequestFailed(r) => {
-      Either11::A(crate::network::Request::from_core_with_page(r, page.clone()))
+      Either11::A(crate::identity::RequestObject::of_page(r, page.clone()))
     },
-    PageEvent::Response(r) => Either11::B(crate::network::Response::from_core_with_page(r, page.clone())),
-    PageEvent::WebSocket(ws) => Either11::C(crate::network::WebSocket::from_core(ws)),
+    PageEvent::Response(r) => Either11::B(crate::identity::ResponseObject::of_page(r, page.clone())),
+    PageEvent::WebSocket(ws) => Either11::C(crate::identity::SocketObject(ws)),
     PageEvent::Dialog(d) | PageEvent::DialogClosed(d) => Either11::D(crate::identity::DialogObject(d)),
     PageEvent::FileChooser(fc) => Either11::E(crate::file_chooser::FileChooser::from_core(fc)),
     PageEvent::Download(d) => Either11::F(crate::download::Download::from_core(d)),
@@ -398,10 +398,10 @@ impl Page {
     url: napi::bindgen_prelude::Either3<
       String,
       crate::types::JsRegExpLike,
-      napi::bindgen_prelude::Function<'_, crate::network::Response, PredReturn>,
+      napi::bindgen_prelude::Function<'_, crate::identity::ResponseObject, PredReturn>,
     >,
     timeout_ms: Option<f64>,
-  ) -> Result<napi::bindgen_prelude::AsyncBlock<crate::network::Response>> {
+  ) -> Result<napi::bindgen_prelude::AsyncBlock<crate::identity::ResponseObject>> {
     wait_for_exchange(
       &self.inner,
       env,
@@ -413,7 +413,7 @@ impl Page {
         _ => None,
       },
       ferridriver::network::Response::url,
-      crate::network::Response::from_core_with_page,
+      crate::identity::ResponseObject::of_page,
     )
   }
 }

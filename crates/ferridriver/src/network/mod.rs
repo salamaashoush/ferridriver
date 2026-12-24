@@ -197,6 +197,16 @@ pub struct Request {
   hop: usize,
 }
 
+/// Two handles are equal when they are the one request: a redirect's next hop
+/// is another under the same protocol id.
+impl PartialEq for Request {
+  fn eq(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.inner, &other.inner)
+  }
+}
+
+impl Eq for Request {}
+
 impl std::fmt::Debug for Request {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     f.debug_struct("Request")
@@ -323,12 +333,6 @@ impl Request {
   pub fn is_navigation_request(&self) -> bool {
     self.inner.is_navigation_request
   }
-  /// Whether both handles are the one request: a redirect's next hop is
-  /// another request under the same protocol id.
-  pub(crate) fn same_request(&self, other: &Request) -> bool {
-    Arc::ptr_eq(&self.inner, &other.inner)
-  }
-
   #[must_use]
   pub fn frame_id(&self) -> Option<&str> {
     self.inner.frame_id.as_deref()

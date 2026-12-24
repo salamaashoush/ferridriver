@@ -14,6 +14,7 @@ use std::sync::Mutex as StdMutex;
 
 use crate::bindings::convert::{FerriResultCtxExt, Null, serde_from_js, serde_to_js};
 use crate::bindings::convert::{throw_named, type_error};
+use crate::bindings::identity::{RequestObject, ResponseObject};
 
 // ── RequestJs ────────────────────────────────────────────────────────────────
 
@@ -30,16 +31,24 @@ pub struct RequestJs {
 }
 
 impl RequestJs {
+  /// Script gets one through [`RequestObject`], which keeps it the only one
+  /// for its request.
   #[must_use]
-  pub fn new(inner: CoreRequest) -> Self {
-    Self { inner, page: None }
+  pub(crate) fn new(inner: CoreRequest, page: Option<ferridriver::Page>) -> Self {
+    Self { inner, page }
   }
 
-  #[must_use]
-  pub fn new_with_page(inner: CoreRequest, page: ferridriver::Page) -> Self {
-    Self {
-      inner,
-      page: Some(page),
+  fn hand_request(&self, request: CoreRequest) -> RequestObject {
+    RequestObject {
+      request,
+      page: self.page.clone(),
+    }
+  }
+
+  fn hand_response(&self, response: CoreResponse) -> ResponseObject {
+    ResponseObject {
+      response,
+      page: self.page.clone(),
     }
   }
 
@@ -202,42 +211,31 @@ impl RequestJs {
 
   #[qjs(rename = "redirectedFrom")]
   #[must_use]
-  pub fn redirected_from(&self) -> Null<RequestJs> {
-    Null(self.inner.redirected_from().map(|r| match self.page.as_ref() {
-      Some(page) => RequestJs::new_with_page(r, page.clone()),
-      None => RequestJs::new(r),
-    }))
+  pub fn redirected_from(&self) -> Null<RequestObject> {
+    Null(self.inner.redirected_from().map(|request| self.hand_request(request)))
   }
 
   #[qjs(rename = "redirectedTo")]
   #[must_use]
-  pub fn redirected_to(&self) -> Null<RequestJs> {
-    Null(self.inner.redirected_to().map(|r| match self.page.as_ref() {
-      Some(page) => RequestJs::new_with_page(r, page.clone()),
-      None => RequestJs::new(r),
-    }))
+  pub fn redirected_to(&self) -> Null<RequestObject> {
+    Null(self.inner.redirected_to().map(|request| self.hand_request(request)))
   }
 
   /// # Errors
   ///
   /// Rejects with the core error when waiting for the response fails.
   #[qjs(rename = "response")]
-  pub async fn response(&self, ctx: rquickjs::Ctx<'_>) -> rquickjs::Result<Null<ResponseJs>> {
-    let resp = self.inner.response().await.into_js_with(&ctx)?;
-    Ok(Null(resp.map(|r| match self.page.as_ref() {
-      Some(page) => ResponseJs::new_with_page(r, page.clone()),
-      None => ResponseJs::new(r),
-    })))
+  pub async fn response(&self, ctx: rquickjs::Ctx<'_>) -> rquickjs::Result<Null<ResponseObject>> {
+    let response = self.inner.response().await.into_js_with(&ctx)?;
+    Ok(Null(response.map(|response| self.hand_response(response))))
   }
 
   /// Mirrors Playwright `request.existingResponse(): Response | null` —
   /// the already-received response without waiting.
   #[qjs(rename = "existingResponse")]
-  pub async fn existing_response(&self) -> Null<ResponseJs> {
-    Null(self.inner.existing_response().await.map(|r| match self.page.as_ref() {
-      Some(page) => ResponseJs::new_with_page(r, page.clone()),
-      None => ResponseJs::new(r),
-    }))
+  pub async fn existing_response(&self) -> Null<ResponseObject> {
+    let response = self.inner.existing_response().await;
+    Null(response.map(|response| self.hand_response(response)))
   }
 
   /// Mirrors Playwright `request.frame(): Frame`. Resolves the
@@ -296,17 +294,11 @@ pub struct ResponseJs {
 }
 
 impl ResponseJs {
+  /// Script gets one through [`ResponseObject`], which keeps it the only one
+  /// for its response.
   #[must_use]
-  pub fn new(inner: CoreResponse) -> Self {
-    Self { inner, page: None }
-  }
-
-  #[must_use]
-  pub fn new_with_page(inner: CoreResponse, page: ferridriver::Page) -> Self {
-    Self {
-      inner,
-      page: Some(page),
-    }
+  pub(crate) fn new(inner: CoreResponse, page: Option<ferridriver::Page>) -> Self {
+    Self { inner, page }
   }
 }
 
@@ -475,10 +467,10 @@ impl ResponseJs {
 
   #[qjs(rename = "request")]
   #[must_use]
-  pub fn request(&self) -> RequestJs {
-    match self.page.as_ref() {
-      Some(page) => RequestJs::new_with_page(self.inner.request(), page.clone()),
-      None => RequestJs::new(self.inner.request()),
+  pub fn request(&self) -> RequestObject {
+    RequestObject {
+      request: self.inner.request(),
+      page: self.page.clone(),
     }
   }
 
@@ -493,7 +485,7 @@ impl ResponseJs {
     &self,
     ctx: rquickjs::Ctx<'js>,
   ) -> rquickjs::Result<Null<rquickjs::Class<'js, crate::bindings::frame::FrameJs>>> {
-    self.request().frame(ctx)
+    RequestJs::new(self.inner.request(), self.page.clone()).frame(ctx)
   }
 }
 
@@ -551,7 +543,7 @@ fn socket_event_to_js<'js>(
       Ok(frame.into_value())
     },
     WebSocketEvent::Error(message) => message.into_js(ctx),
-    WebSocketEvent::Close => rquickjs::class::Class::instance(ctx.clone(), WebSocketJs::new(socket))?.into_js(ctx),
+    WebSocketEvent::Close => crate::bindings::identity::socket_object(ctx, socket)?.into_js(ctx),
   }
 }
 

@@ -1,7 +1,8 @@
-//! One JS object per context, page, frame and dialog, as Playwright's channel
-//! owners give: `page.mainFrame() === page.frames()[0]`, and the `Page` a
-//! frame reports is the one whose listeners and mouse state the caller
-//! set up. Bindings return [`PageObject`] / [`FrameObject`] /
+//! One JS object per browser, context, page, frame, dialog, request and
+//! response, as Playwright's channel owners give:
+//! `page.mainFrame() === page.frames()[0]`, the `Page` a frame reports is the
+//! one whose listeners and mouse state the caller set up, and the request of a
+//! `requestfinished` is the one its `request` event brought. Bindings return [`PageObject`] / [`FrameObject`] /
 //! [`DialogObject`]; the lookup runs when the value crosses into JS,
 //! which is also where an async method's result lands.
 //!
@@ -18,15 +19,22 @@ use napi::bindgen_prelude::{JavaScriptClassExt, Reference, ToNapiValue, TypeName
 use napi::{Env, sys};
 
 use crate::android::{AndroidDevice, AndroidWebView};
+use crate::browser::Browser;
 use crate::context::BrowserContext;
 use crate::dialog::Dialog;
 use crate::frame::Frame;
+use crate::network::{Request, Response, WebSocket};
 use crate::page::Page;
 use crate::worker::Worker;
 
 /// Closed dialogs kept so a late `dialogclosed` hands over the same
 /// object the `dialog` event did.
 const MAX_CLOSED_DIALOGS: usize = 16;
+
+/// Requests, and responses, kept past the event that brought them. Nothing
+/// says when script is done with one, so the oldest go, as Playwright's
+/// server disposes of its oldest dispatchers.
+const MAX_EXCHANGES: usize = 1000;
 
 /// Entries are released only through [`Cache::retain`], on the JS thread.
 /// `ManuallyDrop` keeps thread teardown from releasing them after the
@@ -59,6 +67,12 @@ impl<K, T: 'static> Cache<K, T> {
     }
   }
 
+  fn keep_newest(&mut self, count: usize) {
+    while self.entries.len() > count {
+      drop(ManuallyDrop::into_inner(self.entries.remove(0).1));
+    }
+  }
+
   fn insert(&mut self, env: Env, key: K, reference: &Reference<T>) -> napi::Result<()> {
     self.entries.push((key, ManuallyDrop::new(reference.clone(env)?)));
     Ok(())
@@ -66,6 +80,10 @@ impl<K, T: 'static> Cache<K, T> {
 }
 
 thread_local! {
+  static BROWSERS: RefCell<Cache<ferridriver::Browser, Browser>> = const { RefCell::new(Cache::new()) };
+  static REQUESTS: RefCell<Cache<ferridriver::network::Request, Request>> = const { RefCell::new(Cache::new()) };
+  static RESPONSES: RefCell<Cache<ferridriver::network::Response, Response>> = const { RefCell::new(Cache::new()) };
+  static SOCKETS: RefCell<Cache<ferridriver::network::WebSocket, WebSocket>> = const { RefCell::new(Cache::new()) };
   static CONTEXTS: RefCell<Cache<ferridriver::BrowserContext, BrowserContext>> = const { RefCell::new(Cache::new()) };
   static PAGES: RefCell<Cache<ferridriver::Page, Page>> = const { RefCell::new(Cache::new()) };
   static FRAMES: RefCell<Cache<ferridriver::Frame, Frame>> = const { RefCell::new(Cache::new()) };
@@ -340,3 +358,121 @@ impl TypeName for WorkerObject {
     ValueType::Object
   }
 }
+
+type Known<K, T> = std::thread::LocalKey<RefCell<Cache<K, T>>>;
+
+/// The object that stands for `key`, made by `wrap` on first sight, when
+/// `release` also gets to let go of others.
+fn known_object<K: Clone + PartialEq, T: JavaScriptClassExt>(
+  env: sys::napi_env,
+  known: &'static Known<K, T>,
+  key: &K,
+  wrap: impl FnOnce() -> T,
+  release: impl FnOnce(&mut Cache<K, T>),
+) -> napi::Result<Reference<T>> {
+  let env = Env::from_raw(env);
+  if let Some(reference) = known.with(|known| known.borrow().find(env, |candidate| candidate == key))? {
+    return Ok(reference);
+  }
+  let reference = wrap().into_reference(env)?;
+  known.with(|known| {
+    let mut known = known.borrow_mut();
+    release(&mut known);
+    known.insert(env, key.clone(), &reference)
+  })?;
+  Ok(reference)
+}
+
+macro_rules! object_type {
+  ($object:ty, $name:literal, |$value:ident, $env:ident| $reference:expr) => {
+    #[expect(unsafe_code, reason = "napi-rs declares ToNapiValue::to_napi_value unsafe")]
+    impl ToNapiValue for $object {
+      unsafe fn to_napi_value($env: sys::napi_env, $value: Self) -> napi::Result<sys::napi_value> {
+        let reference = $reference?;
+        // SAFETY: `env` is the live environment napi-rs handed this
+        // conversion, and `reference` was cloned or created against it on
+        // this thread.
+        unsafe { Reference::to_napi_value($env, reference) }
+      }
+    }
+
+    impl TypeName for $object {
+      fn type_name() -> &'static str {
+        $name
+      }
+
+      fn value_type() -> ValueType {
+        ValueType::Object
+      }
+    }
+  };
+}
+
+/// A browser on its way to JS, as the object that already stands for it.
+pub struct BrowserObject(pub ferridriver::Browser);
+
+object_type!(BrowserObject, "Browser", |val, env| known_object(
+  env,
+  &BROWSERS,
+  &val.0,
+  || Browser::wrap(val.0.clone()),
+  |known| known.retain(ferridriver::Browser::is_connected),
+));
+
+/// A request on its way to JS, as the object that already stands for it.
+pub struct RequestObject {
+  pub request: ferridriver::network::Request,
+  pub page: Option<ferridriver::Page>,
+}
+
+impl RequestObject {
+  pub(crate) fn of_page(request: ferridriver::network::Request, page: ferridriver::Page) -> Self {
+    Self {
+      request,
+      page: Some(page),
+    }
+  }
+}
+
+object_type!(RequestObject, "Request", |val, env| known_object(
+  env,
+  &REQUESTS,
+  &val.request,
+  || Request::from_core(val.request.clone(), val.page),
+  |known| known.keep_newest(MAX_EXCHANGES - 1),
+));
+
+/// A response on its way to JS, as the object that already stands for it.
+pub struct ResponseObject {
+  pub response: ferridriver::network::Response,
+  pub page: Option<ferridriver::Page>,
+}
+
+impl ResponseObject {
+  pub(crate) fn of_page(response: ferridriver::network::Response, page: ferridriver::Page) -> Self {
+    Self {
+      response,
+      page: Some(page),
+    }
+  }
+}
+
+object_type!(ResponseObject, "Response", |val, env| known_object(
+  env,
+  &RESPONSES,
+  &val.response,
+  || Response::from_core(val.response.clone(), val.page),
+  |known| known.keep_newest(MAX_EXCHANGES - 1),
+));
+
+/// A socket on its way to JS: the same object for its `websocket` event and
+/// its `close`.
+pub struct SocketObject(pub ferridriver::network::WebSocket);
+
+object_type!(SocketObject, "WebSocket", |val, env| known_object(
+  env,
+  &SOCKETS,
+  &val.0,
+  || WebSocket::from_core(val.0.clone()),
+  |known| known.retain(|socket| !socket.is_closed()),
+));

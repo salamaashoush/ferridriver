@@ -140,15 +140,10 @@ pub struct Request {
 }
 
 impl Request {
-  pub(crate) fn from_core(inner: CoreRequest) -> Self {
-    Self { inner, page: None }
-  }
-
-  pub(crate) fn from_core_with_page(inner: CoreRequest, page: ferridriver::Page) -> Self {
-    Self {
-      inner,
-      page: Some(page),
-    }
+  /// JS gets one through [`crate::identity::RequestObject`], which keeps it
+  /// the only one for its request.
+  pub(crate) fn from_core(inner: CoreRequest, page: Option<ferridriver::Page>) -> Self {
+    Self { inner, page }
   }
 }
 
@@ -263,33 +258,35 @@ impl Request {
   /// Propagates the page reference so `.frame()` keeps working through
   /// the redirect chain.
   #[napi(ts_return_type = "Request | null")]
-  pub fn redirected_from(&self) -> Option<Request> {
-    self.inner.redirected_from().map(|r| match self.page.as_ref() {
-      Some(page) => Request::from_core_with_page(r, page.clone()),
-      None => Request::from_core(r),
+  pub fn redirected_from(&self) -> Option<crate::identity::RequestObject> {
+    let request = self.inner.redirected_from()?;
+    Some(crate::identity::RequestObject {
+      request,
+      page: self.page.clone(),
     })
   }
 
   /// Mirrors Playwright `request.redirectedTo(): Request | null` (sync).
   #[napi(ts_return_type = "Request | null")]
-  pub fn redirected_to(&self) -> Option<Request> {
-    self.inner.redirected_to().map(|r| match self.page.as_ref() {
-      Some(page) => Request::from_core_with_page(r, page.clone()),
-      None => Request::from_core(r),
+  pub fn redirected_to(&self) -> Option<crate::identity::RequestObject> {
+    let request = self.inner.redirected_to()?;
+    Some(crate::identity::RequestObject {
+      request,
+      page: self.page.clone(),
     })
   }
 
   /// Mirrors Playwright `request.response(): Promise<Response | null>`.
   #[napi(ts_return_type = "Promise<Response | null>")]
-  pub async fn response(&self) -> Result<Option<Response>> {
+  pub async fn response(&self) -> Result<Option<crate::identity::ResponseObject>> {
     self
       .inner
       .response()
       .await
-      .map(|opt| {
-        opt.map(|r| match self.page.as_ref() {
-          Some(page) => Response::from_core_with_page(r, page.clone()),
-          None => Response::from_core(r),
+      .map(|response| {
+        response.map(|response| crate::identity::ResponseObject {
+          response,
+          page: self.page.clone(),
         })
       })
       .map_err(|e| napi::Error::from_reason(e.to_string()))
@@ -298,10 +295,11 @@ impl Request {
   /// Mirrors Playwright `request.existingResponse(): Response | null` —
   /// the already-received response, without waiting for one.
   #[napi(ts_return_type = "Promise<Response | null>")]
-  pub async fn existing_response(&self) -> Option<Response> {
-    self.inner.existing_response().await.map(|r| match self.page.as_ref() {
-      Some(page) => Response::from_core_with_page(r, page.clone()),
-      None => Response::from_core(r),
+  pub async fn existing_response(&self) -> Option<crate::identity::ResponseObject> {
+    let response = self.inner.existing_response().await?;
+    Some(crate::identity::ResponseObject {
+      response,
+      page: self.page.clone(),
     })
   }
 
@@ -340,15 +338,10 @@ pub struct Response {
 }
 
 impl Response {
-  pub(crate) fn from_core(inner: CoreResponse) -> Self {
-    Self { inner, page: None }
-  }
-
-  pub(crate) fn from_core_with_page(inner: CoreResponse, page: ferridriver::Page) -> Self {
-    Self {
-      inner,
-      page: Some(page),
-    }
+  /// JS gets one through [`crate::identity::ResponseObject`], which keeps it
+  /// the only one for its response.
+  pub(crate) fn from_core(inner: CoreResponse, page: Option<ferridriver::Page>) -> Self {
+    Self { inner, page }
   }
 }
 
@@ -490,11 +483,11 @@ impl Response {
   }
 
   /// Mirrors Playwright `response.request(): Request`.
-  #[napi]
-  pub fn request(&self) -> Request {
-    match self.page.as_ref() {
-      Some(page) => Request::from_core_with_page(self.inner.request(), page.clone()),
-      None => Request::from_core(self.inner.request()),
+  #[napi(ts_return_type = "Request")]
+  pub fn request(&self) -> crate::identity::RequestObject {
+    crate::identity::RequestObject {
+      request: self.inner.request(),
+      page: self.page.clone(),
     }
   }
 
@@ -502,7 +495,7 @@ impl Response {
   /// `response.request().frame()`.
   #[napi(ts_return_type = "Frame | null")]
   pub fn frame(&self) -> Option<crate::identity::FrameObject> {
-    self.request().frame()
+    Request::from_core(self.inner.request(), self.page.clone()).frame()
   }
 }
 
@@ -574,7 +567,9 @@ impl ToNapiValue for WebSocketEventArg {
       // SAFETY: `env` is the live environment napi-rs handed this conversion.
       WebSocketEventArg::Error(message) => unsafe { String::to_napi_value(env, message) },
       // SAFETY: `env` is the live environment napi-rs handed this conversion.
-      WebSocketEventArg::Close(socket) => unsafe { WebSocket::to_napi_value(env, WebSocket::from_core(socket)) },
+      WebSocketEventArg::Close(socket) => unsafe {
+        crate::identity::SocketObject::to_napi_value(env, crate::identity::SocketObject(socket))
+      },
     }
   }
 }

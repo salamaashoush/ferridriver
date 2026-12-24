@@ -199,48 +199,52 @@ impl Page {
   /// for same-document navigations (no new main-document request was
   /// issued). Mirrors Playwright's `Promise<Response | null>`.
   #[napi(ts_return_type = "Promise<Response | null>")]
-  pub async fn goto(&self, url: String, options: Option<GotoOptions>) -> Result<Option<crate::network::Response>> {
+  pub async fn goto(
+    &self,
+    url: String,
+    options: Option<GotoOptions>,
+  ) -> Result<Option<crate::identity::ResponseObject>> {
     let resp = self
       .inner
       .goto(&url)
       .bag(options)?
       .await
       .map_err(crate::error::to_napi)?;
-    Ok(resp.map(|r| crate::network::Response::from_core_with_page(r, self.inner.clone())))
+    Ok(resp.map(|r| crate::identity::ResponseObject::of_page(r, self.inner.clone())))
   }
 
   /// Navigate back in history. Returns the main-document `Response`
   /// on the same basis as `goto` (or `null`).
   #[napi(ts_return_type = "Promise<Response | null>")]
-  pub async fn go_back(&self, options: Option<GotoOptions>) -> Result<Option<crate::network::Response>> {
+  pub async fn go_back(&self, options: Option<GotoOptions>) -> Result<Option<crate::identity::ResponseObject>> {
     let resp = self
       .inner
       .go_back()
       .bag(options)?
       .await
       .map_err(crate::error::to_napi)?;
-    Ok(resp.map(|r| crate::network::Response::from_core_with_page(r, self.inner.clone())))
+    Ok(resp.map(|r| crate::identity::ResponseObject::of_page(r, self.inner.clone())))
   }
 
   /// Navigate forward in history. Returns the main-document
   /// `Response` on the same basis as `goto` (or `null`).
   #[napi(ts_return_type = "Promise<Response | null>")]
-  pub async fn go_forward(&self, options: Option<GotoOptions>) -> Result<Option<crate::network::Response>> {
+  pub async fn go_forward(&self, options: Option<GotoOptions>) -> Result<Option<crate::identity::ResponseObject>> {
     let resp = self
       .inner
       .go_forward()
       .bag(options)?
       .await
       .map_err(crate::error::to_napi)?;
-    Ok(resp.map(|r| crate::network::Response::from_core_with_page(r, self.inner.clone())))
+    Ok(resp.map(|r| crate::identity::ResponseObject::of_page(r, self.inner.clone())))
   }
 
   /// Reload the current page. Returns the main-document `Response`
   /// on the same basis as `goto` (or `null`).
   #[napi(ts_return_type = "Promise<Response | null>")]
-  pub async fn reload(&self, options: Option<GotoOptions>) -> Result<Option<crate::network::Response>> {
+  pub async fn reload(&self, options: Option<GotoOptions>) -> Result<Option<crate::identity::ResponseObject>> {
     let resp = self.inner.reload().bag(options)?.await.map_err(crate::error::to_napi)?;
-    Ok(resp.map(|r| crate::network::Response::from_core_with_page(r, self.inner.clone())))
+    Ok(resp.map(|r| crate::identity::ResponseObject::of_page(r, self.inner.clone())))
   }
 
   /// Playwright: `page.url(): string` — synchronous.
@@ -352,14 +356,14 @@ impl Page {
     &self,
     env: napi::Env,
     options: Option<crate::types::WaitForNavigationOptions>,
-  ) -> Result<napi::bindgen_prelude::AsyncBlock<Option<crate::network::Response>>> {
+  ) -> Result<napi::bindgen_prelude::AsyncBlock<Option<crate::identity::ResponseObject>>> {
     // Listening from the call: the navigation is usually started before
     // the promise is awaited.
     let navigation = self.inner.wait_for_navigation().bag(options);
     let page = self.inner.clone();
     napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
       let resp = navigation?.await.map_err(crate::error::to_napi)?;
-      Ok(resp.map(|r| crate::network::Response::from_core_with_page(r, page)))
+      Ok(resp.map(|r| crate::identity::ResponseObject::of_page(r, page)))
     })
     .build(&env)
   }
@@ -702,13 +706,13 @@ impl Page {
   }
 
   /// Playwright: `page.requests(): Promise<Request[]>`.
-  #[napi]
-  pub async fn requests(&self) -> Vec<crate::network::Request> {
+  #[napi(ts_return_type = "Promise<Request[]>")]
+  pub async fn requests(&self) -> Vec<crate::identity::RequestObject> {
     self
       .inner
       .requests()
       .into_iter()
-      .map(|request| crate::network::Request::from_core_with_page(request, self.inner.clone()))
+      .map(|request| crate::identity::RequestObject::of_page(request, self.inner.clone()))
       .collect()
   }
 
@@ -1117,10 +1121,10 @@ impl Page {
     url: napi::bindgen_prelude::Either3<
       String,
       crate::types::JsRegExpLike,
-      napi::bindgen_prelude::Function<'_, crate::network::Request, PredReturn>,
+      napi::bindgen_prelude::Function<'_, crate::identity::RequestObject, PredReturn>,
     >,
     timeout_ms: Option<f64>,
-  ) -> Result<napi::bindgen_prelude::AsyncBlock<crate::network::Request>> {
+  ) -> Result<napi::bindgen_prelude::AsyncBlock<crate::identity::RequestObject>> {
     events::wait_for_exchange(
       &self.inner,
       env,
@@ -1132,7 +1136,7 @@ impl Page {
         _ => None,
       },
       ferridriver::network::Request::url,
-      crate::network::Request::from_core_with_page,
+      crate::identity::RequestObject::of_page,
     )
   }
 
