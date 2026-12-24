@@ -117,6 +117,13 @@ jobs:
             cargo check --locked -p ferridriver --no-default-features --features "$browsers" \
               --config 'build.warnings="deny"'
           done
+      # The crates over it name no browser of their own, so built without the
+      # CLI they get none. The gate's `only-dependents`.
+      - run: |
+          cargo check --locked --config 'build.warnings="deny"' \
+            -p ferridriver-session -p ferridriver-annotate -p ferridriver-audits \
+            -p ferridriver-codegen -p ferridriver-viewer -p ferridriver-script \
+            -p ferridriver-test -p ferridriver-bdd -p ferridriver-mcp
 
   # Windows-only code paths (job objects, named pipes, the C runtime
   # descriptor hand-over) are invisible to the Linux lint.
@@ -161,7 +168,8 @@ jobs:
   basics:
     name: Basics gate
     runs-on: ubuntu-latest
-    needs: [fmt, typos, typecheck, clippy, clippy-windows, doc]
+    # `conclusion` requires the Windows lint; the tests do not wait for it.
+    needs: [fmt, typos, typecheck, clippy, doc]
     if: always()
     steps:
       - name: Verify all checks passed
@@ -170,7 +178,6 @@ jobs:
                 "${{ needs.typos.result }}" != "success" ||
                 "${{ needs.typecheck.result }}" != "success" ||
                 "${{ needs.clippy.result }}" != "success" ||
-                "${{ needs.clippy-windows.result }}" != "success" ||
                 "${{ needs.doc.result }}" != "success" ]]; then
             echo "One or more basic checks failed"
             exit 1
@@ -332,6 +339,7 @@ jobs:
     if: always()
     needs:
       - test
+      - clippy-windows
       - security
       - lockfile
     runs-on: ubuntu-latest

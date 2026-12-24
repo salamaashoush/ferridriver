@@ -97,7 +97,8 @@ landed and what is still missing.
 - `just lint` runs clippy with `-D warnings` over the workspace. `just test`
   runs `test-rust` (Rust, CLI integration, e2e on four backends, BDD) then
   `test-node` (NAPI build, `bun test`, e2e typecheck). `just ready` is format,
-  lint and test: what CI runs.
+  lint, docs and test. CI runs the same checks, the suites on each OS, and
+  clippy on Windows.
 - Every commit leaves the tree green. A red test met along the way is fixed in
   the same commit, whoever caused it.
 - CLI integration tests run serially (`--test-threads=1`). Concurrent browsers
