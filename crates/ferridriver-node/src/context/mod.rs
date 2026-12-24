@@ -366,6 +366,7 @@ impl BrowserContext {
       .route_from_har(std::path::Path::new(&har))
       .options(opts)
       .await
+      .map(drop)
       .map_err(crate::error::to_napi)
   }
 
@@ -445,6 +446,7 @@ impl BrowserContext {
       inner
         .add_web_socket_route(matcher, rust_handler)
         .await
+        .map(drop)
         .map_err(crate::error::to_napi)
     })
     .build(&env)

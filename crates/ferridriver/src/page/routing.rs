@@ -96,7 +96,7 @@ impl Page {
   /// present, and optional [`crate::canaries::CanaryOverlay`]).
   ///
   /// Returns a [`crate::disposable::Disposable`] that unregisters the mock
-  /// route (and deactivates any mounted WebSocket mock handler) when disposed.
+  /// route, that for sockets included, when disposed.
   ///
   /// # Errors
   ///
@@ -107,73 +107,63 @@ impl Page {
       .url_filter()
       .cloned()
       .unwrap_or_else(crate::url_matcher::UrlMatcher::any);
-    let http_disp = self
-      .add_route(matcher.clone(), Arc::clone(&router).into_route_handler(), None)
-      .await?;
+    let handler = Arc::clone(&router).into_route_handler();
+    let http = self.add_route(matcher.clone(), handler, None).await?;
     if !router.has_ws_mocks() {
-      return Ok(http_disp);
+      return Ok(http);
     }
-    let ws_active = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    if let Err(err) = self
-      .add_web_socket_route(matcher, router.into_ws_handler(Arc::clone(&ws_active)))
-      .await
-    {
-      let _ = http_disp.dispose().await;
-      return Err(err);
+    match self.add_web_socket_route(matcher, router.into_ws_handler()).await {
+      Ok(sockets) => Ok(crate::disposable::Disposable::new(move || async move {
+        sockets.dispose().await?;
+        http.dispose().await
+      })),
+      Err(error) => {
+        let _ = http.dispose().await;
+        Err(error)
+      },
     }
-    Ok(crate::disposable::Disposable::new(move || async move {
-      ws_active.store(false, std::sync::atomic::Ordering::Release);
-      http_disp.dispose().await
-    }))
   }
 
-  /// Playwright: `page.routeFromHAR(har, options?)`. Replay recorded
-  /// responses from a HAR file (plain `.har` or `.zip` archive) for
-  /// matching requests, or with `update: true` record this page's
-  /// traffic into the file instead (written when the owning context
-  /// closes, like Playwright's `HarTracer` page-filtered recorder).
+  /// Playwright: `page.routeFromHAR(har, options?)`. Answers the page's
+  /// requests from a HAR file, plain or in a `.zip`, until the returned
+  /// [`crate::disposable::Disposable`] is disposed of. With `update(true)` it
+  /// records them into the file instead, which is written then or when the
+  /// context closes.
   ///
   /// # Errors
   ///
-  /// Returns an error if the HAR file cannot be read/parsed, the route
-  /// cannot be installed, or (`update: true`) the page is not bound to
-  /// a context whose close can flush the recording.
+  /// Returns an error if the HAR file cannot be read, the route cannot be
+  /// installed, or a page to be recorded has no context.
   #[track_caller]
   pub fn route_from_har(
     &self,
     path: &std::path::Path,
-  ) -> crate::action::Action<'_, crate::har::RouteFromHarOptions, ()> {
-    let page = self;
+  ) -> crate::action::Action<'_, crate::har::RouteFromHarOptions, crate::disposable::Disposable> {
     let path = path.to_path_buf();
-    crate::action::Action::new(move |opts| Box::pin(async move { page.route_from_har_impl(&path, opts).await }))
-  }
-
-  /// Implementation of [`Self::route_from_har`].
-  pub(crate) async fn route_from_har_impl(
-    &self,
-    path: &std::path::Path,
-    options: crate::har::RouteFromHarOptions,
-  ) -> Result<()> {
-    if options.update {
-      // Same registry + flush point as the context-scoped recorder
-      // (context close), narrowed to this page's traffic via the
-      // capture-time `page_guid` stamped on every logged request.
-      let Some(ctx) = self.context() else {
-        return Err(crate::error::FerriError::unsupported(
-          "page.routeFromHAR({ update: true }) requires a page opened through a context",
-        ));
-      };
-      return ctx
-        .register_har_update_recorder(path, &options, Some(self.shared.inner.page_guid()))
-        .await;
-    }
-    let handler = crate::har::route_handler_from_file(path, options.not_found)?;
-    let matcher = options.url.unwrap_or_else(crate::url_matcher::UrlMatcher::any);
-    self
-      .shared
-      .inner
-      .route(crate::route::RegisteredRoute::new(matcher, handler, None))
-      .await
+    crate::action::Action::new(move |options: crate::har::RouteFromHarOptions| {
+      Box::pin(async move {
+        if options.update {
+          // The context's registry and flush, narrowed to this page's
+          // traffic by the guid every logged request is stamped with.
+          let Some(context) = self.context() else {
+            return Err(crate::error::FerriError::unsupported(
+              "page.routeFromHAR({ update: true }) requires a page opened through a context",
+            ));
+          };
+          let page = Some(self.shared.inner.page_guid());
+          return Ok(context.register_har_update_recorder(&path, &options, page).await);
+        }
+        let handler = crate::har::route_handler_from_file(&path, options.not_found)?;
+        let matcher = options.url.unwrap_or_else(crate::url_matcher::UrlMatcher::any);
+        let registration = crate::route::RegisteredRoute::new(matcher.clone(), handler, None);
+        let handler_id = registration.handler_id();
+        self.shared.inner.route(registration).await?;
+        let page = self.clone();
+        Ok(crate::disposable::Disposable::new(move || async move {
+          page.remove_route(&matcher, Some(handler_id)).await
+        }))
+      })
+    })
   }
 
   /// Remove every route set for `matcher`. To remove one of several,
@@ -251,7 +241,7 @@ impl Page {
     &self,
     matcher: impl Into<crate::url_matcher::UrlMatcher>,
     handler: impl Fn(crate::web_socket_route::WebSocketRoute) -> Fut + Send + Sync + 'static,
-  ) -> Result<()> {
+  ) -> Result<crate::disposable::Disposable> {
     let handler = crate::web_socket_route::ws_handler(handler);
     self.add_web_socket_route(matcher, handler).await
   }
@@ -266,10 +256,16 @@ impl Page {
     &self,
     matcher: impl Into<crate::url_matcher::UrlMatcher>,
     handler: crate::web_socket_route::WsHandler,
-  ) -> Result<()> {
+  ) -> Result<crate::disposable::Disposable> {
+    use crate::web_socket_route::{WsRouteScope, remove_page_route};
+    let page = self.backend_page_id();
     self
-      .route_web_socket_scoped(matcher.into(), handler, crate::web_socket_route::WsRouteScope::Page)
-      .await
+      .route_web_socket_scoped(matcher.into(), Arc::clone(&handler), WsRouteScope::Page)
+      .await?;
+    Ok(crate::disposable::Disposable::new(move || async move {
+      remove_page_route(page, &handler, WsRouteScope::Page);
+      Ok(())
+    }))
   }
 
   /// `safeNonStallingEvaluateInAllFrames`: run `expression` in every
@@ -453,7 +449,8 @@ impl Page {
 
   /// Playwright: `page.exposeFunction(name, callback)`. The page calls
   /// `window[name]` with the arguments `function` takes, as a tuple, and
-  /// gets a promise of what it answers.
+  /// gets a promise of what it answers, until the returned
+  /// [`crate::disposable::Disposable`] is disposed of.
   ///
   /// ```ignore
   /// page
@@ -469,7 +466,7 @@ impl Page {
     &self,
     name: &str,
     function: impl Fn(A) -> Fut + Send + Sync + 'static,
-  ) -> Result<()>
+  ) -> Result<crate::disposable::Disposable>
   where
     A: serde::de::DeserializeOwned,
     R: serde::Serialize,
@@ -485,8 +482,13 @@ impl Page {
   /// # Errors
   ///
   /// Returns an error if the function cannot be exposed to the page.
-  pub async fn expose_callback(&self, name: &str, func: crate::events::ExposedFn) -> Result<()> {
-    self.shared.inner.expose_function(name, func).await
+  pub async fn expose_callback(
+    &self,
+    name: &str,
+    func: crate::events::ExposedFn,
+  ) -> Result<crate::disposable::Disposable> {
+    self.shared.inner.expose_function(name, func).await?;
+    Ok(self.exposed(name))
   }
 
   /// Playwright: `page.exposeBinding(name, callback)`.
@@ -510,7 +512,7 @@ impl Page {
     &self,
     name: &str,
     binding: impl Fn(crate::events::BindingSource, A) -> Fut + Send + Sync + 'static,
-  ) -> Result<()>
+  ) -> Result<crate::disposable::Disposable>
   where
     A: serde::de::DeserializeOwned,
     R: serde::Serialize,
@@ -527,8 +529,18 @@ impl Page {
   /// # Errors
   ///
   /// Returns an error if the binding cannot be installed on the page.
-  pub async fn add_binding(&self, name: &str, binding: crate::events::ExposedBinding) -> Result<()> {
-    self.shared.inner.expose_binding(name, binding).await
+  pub async fn add_binding(
+    &self,
+    name: &str,
+    binding: crate::events::ExposedBinding,
+  ) -> Result<crate::disposable::Disposable> {
+    self.shared.inner.expose_binding(name, binding).await?;
+    Ok(self.exposed(name))
+  }
+
+  fn exposed(&self, name: &str) -> crate::disposable::Disposable {
+    let (page, name) = (self.clone(), name.to_owned());
+    crate::disposable::Disposable::new(move || async move { page.remove_exposed_function(&name).await })
   }
 
   /// Remove a previously exposed function.

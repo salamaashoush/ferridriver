@@ -194,6 +194,12 @@ describe('binding surface', () => {
       // After dispose the page-side proxy is gone.
       await disp.dispose();
       expect(await p.evaluate('typeof window.__ctx_bind')).toBe('undefined');
+      // So it is in the documents that load later, and in pages opened later.
+      await p.goto(url);
+      expect(await p.evaluate('typeof window.__ctx_bind')).toBe('undefined');
+      const later = await ctx.newPage();
+      await later.goto(url);
+      expect(await later.evaluate('typeof window.__ctx_bind')).toBe('undefined');
     } finally {
       await ctx.close();
     }

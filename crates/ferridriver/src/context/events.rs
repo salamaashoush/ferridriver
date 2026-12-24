@@ -702,7 +702,7 @@ impl BrowserContext {
   /// [`crate::canaries::CanaryOverlay`]).
   ///
   /// Returns a [`crate::disposable::Disposable`] that unregisters the mock
-  /// route (and deactivates any mounted WebSocket mock handler) when disposed.
+  /// route, that for sockets included, when disposed.
   ///
   /// # Errors
   ///
@@ -713,24 +713,21 @@ impl BrowserContext {
       .url_filter()
       .cloned()
       .unwrap_or_else(crate::url_matcher::UrlMatcher::any);
-    let http_disp = self
-      .add_route(matcher.clone(), Arc::clone(&router).into_route_handler(), None)
-      .await?;
+    let handler = Arc::clone(&router).into_route_handler();
+    let http = self.add_route(matcher.clone(), handler, None).await?;
     if !router.has_ws_mocks() {
-      return Ok(http_disp);
+      return Ok(http);
     }
-    let ws_active = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    if let Err(err) = self
-      .add_web_socket_route(matcher, router.into_ws_handler(Arc::clone(&ws_active)))
-      .await
-    {
-      let _ = http_disp.dispose().await;
-      return Err(err);
+    match self.add_web_socket_route(matcher, router.into_ws_handler()).await {
+      Ok(sockets) => Ok(crate::disposable::Disposable::new(move || async move {
+        sockets.dispose().await?;
+        http.dispose().await
+      })),
+      Err(error) => {
+        let _ = http.dispose().await;
+        Err(error)
+      },
     }
-    Ok(crate::disposable::Disposable::new(move || async move {
-      ws_active.store(false, std::sync::atomic::Ordering::Release);
-      http_disp.dispose().await
-    }))
   }
 
   /// Register a context-scoped route: push into the per-context registry
@@ -805,7 +802,7 @@ impl BrowserContext {
     &self,
     matcher: impl Into<crate::url_matcher::UrlMatcher>,
     handler: impl Fn(crate::web_socket_route::WebSocketRoute) -> Fut + Send + Sync + 'static,
-  ) -> Result<()> {
+  ) -> Result<crate::disposable::Disposable> {
     let handler = crate::web_socket_route::ws_handler(handler);
     self.add_web_socket_route(matcher, handler).await
   }
@@ -821,7 +818,7 @@ impl BrowserContext {
     &self,
     matcher: impl Into<crate::url_matcher::UrlMatcher>,
     handler: crate::web_socket_route::WsHandler,
-  ) -> Result<()> {
+  ) -> Result<crate::disposable::Disposable> {
     let matcher = matcher.into();
     {
       let registry = self.state.read().await.context_ws_routes_handle();
@@ -849,42 +846,60 @@ impl BrowserContext {
         )
         .await?;
     }
-    Ok(())
+    let context = self.clone();
+    Ok(crate::disposable::Disposable::new(move || async move {
+      let routes = context.state.read().await.context_ws_routes_handle();
+      let key = context.key.to_composite();
+      if let Some(routes) = routes.write().await.get_mut(&key) {
+        routes.retain(|(_, routed)| !Arc::ptr_eq(routed, &handler));
+      }
+      for page in context.page_registry().map_or_default(|pages| pages.open(&key)) {
+        crate::web_socket_route::remove_page_route(
+          page.identity(),
+          &handler,
+          crate::web_socket_route::WsRouteScope::Context,
+        );
+      }
+      Ok(())
+    }))
   }
 
-  /// Playwright: `browserContext.routeFromHAR(har, options?)`. Replays a HAR
-  /// file across every page in this context — current and future.
-  /// Replay-only; recording (`update: true`) is unsupported.
+  /// Playwright: `browserContext.routeFromHAR(har, options?)`. Answers the
+  /// requests of the context's pages, open now or later, from a HAR file until
+  /// the returned [`crate::disposable::Disposable`] is disposed of. With
+  /// `update(true)` it records them into the file instead, which is written
+  /// then or when the context closes.
   ///
   /// # Errors
   ///
-  /// Returns an error if the HAR file cannot be read/parsed or routes fail
-  /// to install.
+  /// Returns an error if the HAR file cannot be read or routes fail to
+  /// install.
   #[track_caller]
   pub fn route_from_har(
     &self,
     path: &std::path::Path,
-  ) -> crate::action::Action<'static, crate::har::RouteFromHarOptions, ()> {
-    let ctx = self.clone();
+  ) -> crate::action::Action<'static, crate::har::RouteFromHarOptions, crate::disposable::Disposable> {
+    let context = self.clone();
     let path = path.to_path_buf();
-    crate::action::Action::new(move |opts| Box::pin(async move { ctx.route_from_har_impl(&path, opts).await }))
-  }
-
-  pub(crate) async fn route_from_har_impl(
-    &self,
-    path: &std::path::Path,
-    options: crate::har::RouteFromHarOptions,
-  ) -> Result<()> {
-    if options.update {
-      return self.register_har_update_recorder(path, &options, None).await;
-    }
-    let handler = crate::har::route_handler_from_file(path, options.not_found)?;
-    let matcher = options.url.unwrap_or_else(crate::url_matcher::UrlMatcher::any);
-    Box::pin(self.install_context_route(crate::route::RegisteredRoute::context_scoped(matcher, handler, None))).await
+    crate::action::Action::new(move |options: crate::har::RouteFromHarOptions| {
+      Box::pin(async move {
+        if options.update {
+          return Ok(context.register_har_update_recorder(&path, &options, None).await);
+        }
+        let handler = crate::har::route_handler_from_file(&path, options.not_found)?;
+        let matcher = options.url.unwrap_or_else(crate::url_matcher::UrlMatcher::any);
+        let registration = crate::route::RegisteredRoute::context_scoped(matcher.clone(), handler, None);
+        let handler_id = registration.handler_id();
+        context.install_context_route(registration).await?;
+        Ok(crate::disposable::Disposable::new(move || async move {
+          context.remove_route(&matcher, Some(handler_id)).await
+        }))
+      })
+    })
   }
 
   /// Register a `routeFromHAR({ update: true })` recorder, flushed when
-  /// this context closes. Playwright defaults
+  /// this context closes or it is disposed of. Playwright defaults
   /// (`client/tracing.ts:131-135`): content `attach`, mode `minimal`.
   /// `page_filter` narrows the recording to one page's traffic (the
   /// page-scoped `page.routeFromHAR` form).
@@ -893,12 +908,12 @@ impl BrowserContext {
     path: &std::path::Path,
     options: &crate::har::RouteFromHarOptions,
     page_filter: Option<String>,
-  ) -> Result<()> {
+  ) -> crate::disposable::Disposable {
     let start_len = match self.network_log_handle().await {
       Some(log) => log.read().await.len(),
       None => 0,
     };
-    let recorder = crate::tracing::HarRecorder {
+    let recorder = Arc::new(crate::tracing::HarRecorder {
       path: path.to_path_buf(),
       content: options
         .update_content
@@ -908,15 +923,30 @@ impl BrowserContext {
       resources_dir: None,
       start_len,
       page_filter,
-    };
+    });
     let registry = Arc::clone(&self.state.read().await.context_har_updates);
     registry
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
       .entry(self.key.to_composite())
       .or_default()
-      .push(recorder);
-    Ok(())
+      .push(Arc::clone(&recorder));
+    let context = self.clone();
+    crate::disposable::Disposable::new(move || async move {
+      let recording = {
+        let mut registry = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let recorders = registry.get_mut(&context.key.to_composite());
+        recorders.is_some_and(|recorders| {
+          let before = recorders.len();
+          recorders.retain(|other| !Arc::ptr_eq(other, &recorder));
+          recorders.len() < before
+        })
+      };
+      if recording {
+        context.write_recordings(&[recorder]).await?;
+      }
+      Ok(())
+    })
   }
 
   /// Remove every route set for `matcher`. To remove one of several,

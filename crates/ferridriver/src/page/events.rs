@@ -381,7 +381,7 @@ impl Page {
   /// page's persisted event listeners when it closes).
   #[must_use]
   pub fn backend_page_id(&self) -> usize {
-    std::sync::Arc::as_ptr(self.shared.inner.frame_cache()).cast::<()>() as usize
+    self.shared.inner.identity()
   }
 
   /// Wait for the next `event`, for the page's default timeout unless told

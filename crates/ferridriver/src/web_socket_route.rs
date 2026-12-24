@@ -625,6 +625,19 @@ impl PageWsRouter {
     !self.installed.swap(true, Ordering::SeqCst)
   }
 
+  /// Forget the routes of `scope` that go to `handler`. Sockets it was given
+  /// stay with it.
+  pub(crate) fn remove_route(&self, handler: &WsHandler, scope: WsRouteScope) {
+    let list = match scope {
+      WsRouteScope::Page => &self.page_routes,
+      WsRouteScope::Context => &self.context_routes,
+    };
+    list
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .retain(|(_, routed)| !Arc::ptr_eq(routed, handler));
+  }
+
   /// Handle one `__pwWebSocketBinding` payload from the page.
   /// `source_frame` is the calling frame from the binding's
   /// `BindingSource` — an iframe-created socket dispatches back into
@@ -787,6 +800,17 @@ pub fn router_for_page(page_id: usize, page: AnyPage) -> Arc<PageWsRouter> {
   let router = PageWsRouter::new(page);
   guard.insert(page_id, Arc::downgrade(&router));
   router
+}
+
+/// [`PageWsRouter::remove_route`] of the router of `page_id`, if it has one.
+pub(crate) fn remove_page_route(page_id: usize, handler: &WsHandler, scope: WsRouteScope) {
+  let router = WS_ROUTERS.get().and_then(|routers| {
+    let routers = routers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    routers.get(&page_id).and_then(Weak::upgrade)
+  });
+  if let Some(router) = router {
+    router.remove_route(handler, scope);
+  }
 }
 
 fn close_code(payload: &Value) -> Option<u32> {

@@ -70,6 +70,7 @@ impl Page {
       inner
         .add_web_socket_route(matcher, rust_handler)
         .await
+        .map(drop)
         .map_err(crate::error::to_napi)
     })
     .build(&env)
@@ -141,6 +142,7 @@ impl Page {
       .route_from_har(std::path::Path::new(&har))
       .options(opts)
       .await
+      .map(drop)
       .map_err(crate::error::to_napi)
   }
 
@@ -209,6 +211,7 @@ impl Page {
     self
       .inner
       .register_locator_handler(locator.core(), cb, options)
+      .map(drop)
       .map_err(crate::error::to_napi)
   }
 

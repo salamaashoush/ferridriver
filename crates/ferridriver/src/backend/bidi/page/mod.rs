@@ -196,7 +196,7 @@ pub struct BidiPageInner {
   pub(crate) user_context: Arc<str>,
   routes: Arc<RwLock<Vec<crate::route::RegisteredRoute>>>,
   intercept_ids: Arc<RwLock<Vec<String>>>,
-  preload_scripts: Arc<RwLock<FxHashMap<String, String>>>,
+  preload_scripts: Arc<RwLock<rustc_hash::FxHashSet<String>>>,
   exposed_fns: Arc<RwLock<FxHashMap<String, crate::backend::PageBinding>>>,
   /// Whether `__playwright__binding__controller__` is installed, the way
   /// functions passed as arguments call back.
@@ -402,7 +402,7 @@ impl BidiPage {
       user_context: Arc::from(user_context.unwrap_or(DEFAULT_USER_CONTEXT)),
       routes: Arc::new(RwLock::new(Vec::new())),
       intercept_ids: Arc::new(RwLock::new(Vec::new())),
-      preload_scripts: Arc::new(RwLock::new(FxHashMap::default())),
+      preload_scripts: Arc::default(),
       exposed_fns: Arc::new(RwLock::new(FxHashMap::default())),
       binding_controller: Arc::new(tokio::sync::Mutex::new(false)),
       injected_script: Arc::new(InjectedScriptManager::new()),

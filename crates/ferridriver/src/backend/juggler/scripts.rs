@@ -109,7 +109,10 @@ impl JugglerPage {
   pub async fn expose_binding(&self, name: &str, binding: PageBinding) -> Result<()> {
     self.expose_callback(name, binding).await?;
     let register = register(name);
-    self.add_init_script(&register).await?;
+    let script = self.add_init_script(&register).await?;
+    if let Some(earlier) = self.exposed_by_script(name, script) {
+      self.remove_init_script(&earlier).await?;
+    }
     self.run_in_frames(&register).await;
     Ok(())
   }
@@ -163,6 +166,9 @@ impl JugglerPage {
   /// When the context is gone.
   pub async fn remove_exposed_function(&self, name: &str) -> Result<()> {
     self.remove_callback(name).await;
+    if let Some(script) = self.take_exposed_script(name) {
+      self.remove_init_script(&script).await?;
+    }
     self
       .context
       .remove_script(&ScriptKey::Exposed(name.to_string()))

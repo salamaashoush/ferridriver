@@ -651,21 +651,13 @@ impl MockRouter {
   /// Convert this router into a [`crate::web_socket_route::WsHandler`] for
   /// declarative `ferrimock` WebSocket mocks (`ws:` rules in YAML/JSON).
   ///
-  /// When `active` is flipped to `false` (on `Disposable::dispose()`), or when
-  /// no `ferrimock` WebSocket mock matches the socket URL, the connection
-  /// transparently passes through to the real upstream server.
+  /// When no `ferrimock` WebSocket mock matches the socket URL, the connection
+  /// passes through to the real upstream server.
   #[must_use]
-  pub fn into_ws_handler(self: Arc<Self>, active: Arc<AtomicBool>) -> crate::web_socket_route::WsHandler {
+  pub fn into_ws_handler(self: Arc<Self>) -> crate::web_socket_route::WsHandler {
     Arc::new(move |ws: crate::web_socket_route::WebSocketRoute| {
       let router = Arc::clone(&self);
-      let active = Arc::clone(&active);
-      Box::pin(async move {
-        if !active.load(Ordering::Acquire) {
-          let _ = ws.connect_to_server();
-          return;
-        }
-        router.handle_ws_route(&ws);
-      })
+      Box::pin(async move { router.handle_ws_route(&ws) })
     })
   }
 

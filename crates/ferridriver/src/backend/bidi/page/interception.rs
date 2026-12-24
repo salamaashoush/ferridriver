@@ -385,11 +385,8 @@ impl BidiPage {
       })
       .await?;
 
-    // Generate our own stable identifier
-    let our_id = format!("init-{}", self.preload_scripts.read().await.len());
-    self.preload_scripts.write().await.insert(our_id.clone(), added.script);
-
-    Ok(our_id)
+    self.preload_scripts.write().await.insert(added.script.clone());
+    Ok(added.script)
   }
 
   /// Install an init script its whole context has, once for the user
@@ -427,14 +424,13 @@ impl BidiPage {
       }
       return Ok(());
     }
-    let bidi_id = self
-      .preload_scripts
-      .write()
-      .await
-      .remove(identifier)
-      .ok_or_else(|| FerriError::invalid_argument("identifier", format!("init script '{identifier}' not found")))?;
-
-    self.send(&RemovePreloadScript { script: &bidi_id }).await?;
+    if !self.preload_scripts.write().await.remove(identifier) {
+      return Err(FerriError::invalid_argument(
+        "identifier",
+        format!("init script '{identifier}' not found"),
+      ));
+    }
+    self.send(&RemovePreloadScript { script: identifier }).await?;
     Ok(())
   }
 
@@ -537,18 +533,27 @@ impl BidiPage {
     let (page, context): ([&str; 1], [&str; 1]) = ([&self.context_id], [&self.user_context]);
     if !context_wide {
       command.contexts = Some(&page);
-      return self.send(&command).await.map(|_| ());
+      let script = self.send(&command).await?.script;
+      if let Some(earlier) = self.exposed_by_script(name, script) {
+        self.send(&RemovePreloadScript { script: &earlier }).await?;
+      }
+      return Ok(());
     }
     let scopes = &self.session.scopes;
     if !scopes.claim_preload(&self.user_context, name) {
       return Ok(());
     }
     command.user_contexts = Some(&context);
-    let installed = self.send(&command).await;
-    if installed.is_err() {
-      scopes.release_preload(&self.user_context, name);
+    match self.send(&command).await {
+      Ok(added) => {
+        scopes.installed_preload(&self.user_context, name, added.script);
+        Ok(())
+      },
+      Err(error) => {
+        scopes.take_preload(&self.user_context, name);
+        Err(error)
+      },
     }
-    installed.map(|_| ())
   }
 
   pub async fn remove_callback(&self, name: &str) {
@@ -592,10 +597,15 @@ impl BidiPage {
 
   /// # Errors
   ///
-  /// Never fails; the `Result` matches the other backends' signature. Removing the global from each
-  /// frame is best effort.
+  /// Returns an error when `script.removePreloadScript` fails. Removing the global from each frame
+  /// is best effort.
   pub async fn remove_exposed_function(&self, name: &str) -> Result<()> {
     self.exposed_fns.write().await.remove(name);
+    let preload = format!("binding:{name}");
+    let on_context = self.session.scopes.take_preload(&self.user_context, &preload);
+    for script in [self.take_exposed_script(&preload), on_context].into_iter().flatten() {
+      self.send(&RemovePreloadScript { script: &script }).await?;
+    }
     let js = format!("() => {{ delete window['{name}'] }}");
     self.call_in_frames(&js, &[]).await;
     Ok(())

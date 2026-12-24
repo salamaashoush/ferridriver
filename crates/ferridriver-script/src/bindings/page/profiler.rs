@@ -166,6 +166,7 @@ impl PageJs {
     self
       .inner
       .register_locator_handler(&core_locator, rust_handler, opts)
+      .map(drop)
       .into_js_with(ctx)?;
     self
       .locator_handler_ids

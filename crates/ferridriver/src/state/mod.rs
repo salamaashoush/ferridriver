@@ -641,7 +641,7 @@ pub struct BrowserState {
   /// `har_recorders` (one explicit `startHar` per context), a context
   /// can accumulate several update recordings; all are flushed by
   /// `BrowserContext::close`.
-  pub context_har_updates: Arc<std::sync::Mutex<HashMap<String, Vec<crate::tracing::HarRecorder>>>>,
+  pub context_har_updates: Arc<std::sync::Mutex<HashMap<String, Vec<Arc<crate::tracing::HarRecorder>>>>>,
   /// Per-context binding registry — `exposeBinding` / `exposeFunction`
   /// callbacks registered on a [`crate::BrowserContext`]. Keyed by composite
   /// session key, then by binding name so a context-level binding

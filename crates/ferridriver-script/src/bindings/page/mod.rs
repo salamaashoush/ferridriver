@@ -1341,7 +1341,8 @@ crate::bindings::macros::qjs_impl! {
     let (matcher, rust_handler) = routing::prepare_ws_route(&ctx, vm, self.route_owner(), &url, handler)?;
     let inner = self.inner.clone();
     Ok(rquickjs::promise::Promised::from(async move {
-      inner.add_web_socket_route(matcher, rust_handler).await.into_js_with(&ctx)
+      let routed = inner.add_web_socket_route(matcher, rust_handler).await;
+      routed.map(drop).into_js_with(&ctx)
     }))
   }
 
@@ -1369,6 +1370,7 @@ crate::bindings::macros::qjs_impl! {
           .route_from_har(std::path::Path::new(&har))
           .options(opts)
           .await
+          .map(drop)
           .into_js_with(&ctx)
       })
       .await
@@ -1948,7 +1950,7 @@ crate::bindings::macros::qjs_impl! {
     )?;
     let inner = self.inner.clone();
     Ok(rquickjs::promise::Promised::from(async move {
-      inner.expose_callback(&name, cb).await.into_js_with(&ctx)
+      inner.expose_callback(&name, cb).await.map(drop).into_js_with(&ctx)
     }))
   }
 
@@ -1987,7 +1989,7 @@ crate::bindings::macros::qjs_impl! {
     )?;
     let inner = self.inner.clone();
     Ok(rquickjs::promise::Promised::from(async move {
-      inner.add_binding(&name, cb).await.into_js_with(&ctx)
+      inner.add_binding(&name, cb).await.map(drop).into_js_with(&ctx)
     }))
   }
 

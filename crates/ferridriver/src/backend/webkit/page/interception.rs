@@ -116,7 +116,10 @@ impl WebKitPage {
     self.ensure_binding_channel().await?;
     self.exposed_fns.write().await.insert(name.to_string(), binding);
     let register_js = format!("globalThis.__fd_bc.add('{}')", crate::backend::js_escape(name));
-    self.add_init_script(&register_js).await?;
+    let script = self.add_init_script(&register_js).await?;
+    if let Some(earlier) = self.exposed_by_script(name, script) {
+      self.remove_init_script(&earlier).await?;
+    }
     self.runtime_evaluate(&register_js, true).await?;
     self.evaluate_in_frame_contexts(&register_js).await;
     Ok(())
@@ -150,7 +153,10 @@ impl WebKitPage {
     }
     self.exposed_fns.write().await.insert(name.to_string(), binding);
     let register_js = format!("globalThis.__fd_bc.add('{}')", crate::backend::js_escape(name));
-    self.add_init_script(&register_js).await?;
+    let script = self.add_init_script(&register_js).await?;
+    if let Some(earlier) = self.exposed_by_script(name, script) {
+      self.remove_init_script(&earlier).await?;
+    }
     // Best-effort live-document install, spawned so the paused target
     // cannot stall the pump — completes right after `Target.resume`
     // (the controller init script guards double-install).
@@ -164,10 +170,13 @@ impl WebKitPage {
 
   /// # Errors
   ///
-  /// Never fails; the page-side removal is best effort and the `Result` matches the other backends'
-  /// signature.
+  /// Returns an error when the `Page.setBootstrapScript` command fails. Removing the function from
+  /// the documents there are is best effort.
   pub async fn remove_exposed_function(&self, name: &str) -> Result<()> {
     self.exposed_fns.write().await.remove(name);
+    if let Some(script) = self.take_exposed_script(name) {
+      self.remove_init_script(&script).await?;
+    }
     let js = format!(
       "if(globalThis.__fd_bc)globalThis.__fd_bc.del('{}')",
       crate::backend::js_escape(name)

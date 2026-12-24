@@ -1337,7 +1337,7 @@ impl BrowserContext {
     if !should_install {
       return;
     }
-    let recorder = crate::tracing::recorder_for_record_har(har);
+    let recorder = Arc::new(crate::tracing::recorder_for_record_har(har));
     let registry = Arc::clone(&self.state.read().await.context_har_updates);
     registry
       .lock()
@@ -1356,6 +1356,11 @@ impl BrowserContext {
       let mut guard = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
       guard.remove(&self.key.to_composite()).unwrap_or_default()
     };
+    self.write_recordings(&recorders).await
+  }
+
+  /// Write what `recorders` recorded so far.
+  async fn write_recordings(&self, recorders: &[Arc<crate::tracing::HarRecorder>]) -> Result<()> {
     if recorders.is_empty() {
       return Ok(());
     }
@@ -1378,9 +1383,9 @@ impl BrowserContext {
             .filter(|r| r.page_guid() == Some(page_guid))
             .cloned()
             .collect();
-          crate::tracing::flush_recorder(&recorder, &filtered, &titles, scoped_secrets.as_deref()).await?;
+          crate::tracing::flush_recorder(recorder, &filtered, &titles, scoped_secrets.as_deref()).await?;
         },
-        None => crate::tracing::flush_recorder(&recorder, slice, &titles, scoped_secrets.as_deref()).await?,
+        None => crate::tracing::flush_recorder(recorder, slice, &titles, scoped_secrets.as_deref()).await?,
       }
     }
     Ok(())

@@ -9,7 +9,7 @@
 
 use ferridriver_bidi_proto::network::{AddIntercept, InterceptPhase, RemoveIntercept};
 use ferridriver_bidi_proto::script::AddPreloadScript;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use super::session::BidiSession;
 use crate::error::Result;
@@ -33,8 +33,9 @@ struct Inner {
 struct Scope {
   /// Context init scripts by registry key; `None` while one installs.
   scripts: FxHashMap<u64, Option<String>>,
-  /// Preload scripts installed once for the user context, by name.
-  preloads: FxHashSet<String>,
+  /// Preload scripts installed once for the user context, by name; `None`
+  /// while one installs.
+  preloads: FxHashMap<String, Option<String>>,
   routes: Vec<RegisteredRoute>,
 }
 
@@ -96,19 +97,27 @@ impl ContextScopes {
   /// Whether `name` still has to be preloaded for `user_context`; the
   /// caller that is told so installs it.
   pub(crate) fn claim_preload(&self, user_context: &str, name: &str) -> bool {
-    self
-      .lock()
-      .contexts
-      .entry(user_context.to_string())
-      .or_default()
-      .preloads
-      .insert(name.to_string())
+    let mut inner = self.lock();
+    let preloads = &mut inner.contexts.entry(user_context.to_string()).or_default().preloads;
+    let unclaimed = !preloads.contains_key(name);
+    if unclaimed {
+      preloads.insert(name.to_string(), None);
+    }
+    unclaimed
   }
 
-  pub(crate) fn release_preload(&self, user_context: &str, name: &str) {
+  /// The preload that installed `name` for `user_context`.
+  pub(crate) fn installed_preload(&self, user_context: &str, name: &str, script: String) {
     if let Some(scope) = self.lock().contexts.get_mut(user_context) {
-      scope.preloads.remove(name);
+      scope.preloads.insert(name.to_string(), Some(script));
     }
+  }
+
+  /// Forget that `name` is preloaded for `user_context`, handing back the
+  /// preload to remove.
+  pub(crate) fn take_preload(&self, user_context: &str, name: &str) -> Option<String> {
+    let mut inner = self.lock();
+    inner.contexts.get_mut(user_context)?.preloads.remove(name).flatten()
   }
 
   /// The routes a page the browser opens in `user_context` starts with.
@@ -198,7 +207,8 @@ mod tests {
     assert!(scopes.claim_preload("a", "controller"));
     assert!(!scopes.claim_preload("a", "controller"));
     assert!(scopes.claim_preload("b", "controller"));
-    scopes.release_preload("a", "controller");
+    scopes.installed_preload("a", "controller", "script".into());
+    assert_eq!(scopes.take_preload("a", "controller").as_deref(), Some("script"));
     assert!(scopes.claim_preload("a", "controller"));
   }
 

@@ -191,7 +191,10 @@ impl CdpPage {
     self.ensure_binding_channel().await?;
     self.exposed_fns.write().await.insert(name.to_string(), binding);
     let register_js = format!("globalThis.__fd_bc.add('{}')", crate::backend::js_escape(name));
-    self.add_init_script(&register_js).await?;
+    let script = self.add_init_script(&register_js).await?;
+    if let Some(earlier) = self.exposed_by_script(name, script) {
+      self.remove_init_script(&earlier).await?;
+    }
     self.evaluate_in_renderer_frames(&register_js).await?;
     Ok(())
   }
@@ -218,7 +221,10 @@ impl CdpPage {
     }
     self.exposed_fns.write().await.insert(name.to_string(), binding);
     let register_js = format!("globalThis.__fd_bc.add('{}')", crate::backend::js_escape(name));
-    self.add_init_script(&register_js).await?;
+    let script = self.add_init_script(&register_js).await?;
+    if let Some(earlier) = self.exposed_by_script(name, script) {
+      self.remove_init_script(&earlier).await?;
+    }
     // Best-effort live-document install, spawned so a still-paused
     // target cannot stall the pump: on the pause-held path the eval
     // completes right after resume; on the watchdog-resumed path it
@@ -266,9 +272,12 @@ impl CdpPage {
 
   /// # Errors
   ///
-  /// Returns an error if removing the binding from the current frames fails.
+  /// Returns an error if removing the binding from the current frames, or from the documents to come, fails.
   pub async fn remove_exposed_function(&self, name: &str) -> Result<()> {
     self.exposed_fns.write().await.remove(name);
+    if let Some(script) = self.take_exposed_script(name) {
+      self.remove_init_script(&script).await?;
+    }
     let js = format!(
       "if(globalThis.__fd_bc)globalThis.__fd_bc.del('{}')",
       crate::backend::js_escape(name)

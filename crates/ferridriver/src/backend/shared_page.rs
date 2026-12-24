@@ -112,6 +112,9 @@ pub struct SharedPageState {
   pub(crate) pointer: Arc<Pointer>,
   /// The default timeouts, one set for every wrapper of the page.
   pub(crate) timeouts: Arc<crate::timeout_settings::TimeoutSettings>,
+  /// The init script that gives each document an exposed function, by the
+  /// function's name.
+  exposed_scripts: Arc<std::sync::Mutex<rustc_hash::FxHashMap<String, String>>>,
   /// Whether this page has been closed.
   pub(crate) closed: Arc<AtomicBool>,
   /// What [`Self::announce_close`] stops.
@@ -151,6 +154,7 @@ impl SharedPageState {
       keyboard: Arc::default(),
       pointer: Arc::default(),
       timeouts: Arc::default(),
+      exposed_scripts: Arc::default(),
       closed: Arc::new(AtomicBool::new(false)),
       tasks: Arc::default(),
       scoped_secrets: Arc::new(arc_swap::ArcSwapOption::empty()),
@@ -169,6 +173,25 @@ impl SharedPageState {
   #[must_use]
   pub fn extensions(&self) -> &crate::extension::PageExtensions {
     &self.extensions
+  }
+
+  /// Remember that init script `id` exposes `name`, and answer with the one
+  /// that did before.
+  pub(crate) fn exposed_by_script(&self, name: &str, id: String) -> Option<String> {
+    let mut scripts = self
+      .exposed_scripts
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    scripts.insert(name.to_owned(), id)
+  }
+
+  /// Forget the init script that exposes `name`, handing it back to remove.
+  pub(crate) fn take_exposed_script(&self, name: &str) -> Option<String> {
+    let mut scripts = self
+      .exposed_scripts
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    scripts.remove(name)
   }
 
   /// Turns `true` when the page closes.

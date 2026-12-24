@@ -48,7 +48,7 @@ impl crate::page::Page {
     &self,
     locator: &Locator,
     handler: impl Fn(Locator) -> Fut + Send + Sync + 'static,
-  ) -> crate::action::Action<'_, AddLocatorHandlerOptions, ()> {
+  ) -> crate::action::Action<'_, AddLocatorHandlerOptions, crate::disposable::Disposable> {
     let locator = locator.clone();
     crate::action::Action::new(move |options| {
       let handler: LocatorHandlerFn = Arc::new(move |overlay| Box::pin(handler(overlay)));
@@ -68,7 +68,7 @@ impl crate::page::Page {
     locator: &Locator,
     handler: LocatorHandlerFn,
     options: AddLocatorHandlerOptions,
-  ) -> Result<()> {
+  ) -> Result<crate::disposable::Disposable> {
     if !locator.frame.is_main_frame() {
       return Err(crate::error::FerriError::protocol(
         "addLocatorHandler",
@@ -76,8 +76,14 @@ impl crate::page::Page {
       ));
     }
     let selector = locator.query_selector()?.into_owned();
-    self.locator_handlers().register(selector, handler, options);
-    Ok(())
+    let registered = self.locator_handlers().register(selector, handler, options);
+    let page = self.clone();
+    Ok(crate::disposable::Disposable::new(move || async move {
+      if let Some(uid) = registered {
+        page.locator_handlers().remove(uid);
+      }
+      Ok(())
+    }))
   }
 
   /// Playwright: `page.removeLocatorHandler(locator)`: every handler added
@@ -151,6 +157,11 @@ impl LocatorHandlerRegistry {
   pub(crate) fn remove_by_selector(&self, selector: &str) {
     let mut state = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     state.handlers.retain(|h| h.selector != selector);
+  }
+
+  fn remove(&self, uid: u64) {
+    let mut state = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.handlers.retain(|handler| handler.uid != uid);
   }
 
   fn is_empty(&self) -> bool {

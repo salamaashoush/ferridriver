@@ -168,6 +168,72 @@ async fn handlers(context: &BrowserContext) -> anyhow::Result<()> {
   Ok(())
 }
 
+/// What a registration answers with undoes that one, and no other.
+async fn registrations(context: &BrowserContext) -> anyhow::Result<()> {
+  let page = context.new_page().await?;
+  let on_context = context
+    .route_web_socket("**/live", |socket| async move { socket.send("context").await })
+    .await?;
+  let on_page = page
+    .route_web_socket("**/live", |socket| async move { socket.send("page").await })
+    .await?;
+  let echo = page
+    .expose_function("echo", |(text,): (String,)| async move { Ok::<_, FerriError>(text) })
+    .await?;
+  page.goto(&format!("{ORIGIN}/")).await?;
+  let first = "() => new Promise(done => {
+    const socket = new WebSocket('ws://rust-api.test/live');
+    socket.onmessage = message => done(message.data);
+    socket.onerror = () => done('nobody');
+  })";
+  ensure!(page.evaluate::<String>(first).await? == "page");
+  on_page.dispose().await?;
+  ensure!(page.evaluate::<String>(first).await? == "context");
+  on_context.dispose().await?;
+  ensure!(page.evaluate::<String>(first).await? == "nobody");
+  let later = context.new_page().await?;
+  later.goto(&format!("{ORIGIN}/")).await?;
+  ensure!(later.evaluate::<String>(first).await? == "nobody");
+  later.close().await?;
+
+  ensure!(page.evaluate::<String>("() => window.echo('hi')").await? == "hi");
+  echo.dispose().await?;
+  page.goto(&format!("{ORIGIN}/")).await?;
+  ensure!(page.evaluate::<String>("() => typeof window.echo").await? == "undefined");
+
+  page
+    .set_content(
+      "<style>#ad { position: fixed; inset: 0 }</style><button>Go</button><div id=ad onclick='this.remove()'>ad</div>",
+    )
+    .await?;
+  let overlay = page
+    .add_locator_handler(&page.locator("#ad"), |ad| async move { ad.click().await })
+    .await?;
+  overlay.dispose().await?;
+  ensure!(page.click("button").timeout(500).await.is_err());
+
+  let dir = tempfile::tempdir()?;
+  let archive = dir.path().join("recorded.har");
+  let recording = page
+    .route_from_har(&archive)
+    .with(|options| options.update = true)
+    .await?;
+  ensure!(answered(&page, "/recorded").await? == "page");
+  recording.dispose().await?;
+  let recorded = std::fs::read_to_string(&archive)?;
+  ensure!(recorded.contains("/recorded"), "{recorded}");
+  let elsewhere = recorded.replace("rust-api.test/recorded", "rust-api.test/replayed");
+  std::fs::write(&archive, elsewhere)?;
+  let replay = context.route_from_har(&archive).await?;
+  ensure!(answered(&page, "/replayed").await? == "page");
+  // Requests the archive does not have fail while it answers.
+  ensure!(answered(&page, "/other").await? == "nothing");
+  replay.dispose().await?;
+  ensure!(answered(&page, "/other").await? == "page");
+  page.close().await?;
+  Ok(())
+}
+
 /// What brings an event about and the event, from a page, its context and the
 /// browser. A dialog waited for is left to the caller, and only that one.
 async fn expectations(browser: &Browser, context: &BrowserContext) -> anyhow::Result<()> {
@@ -497,6 +563,7 @@ async fn drives(browser: BrowserType) -> anyhow::Result<()> {
   page_functions(&page).await.context("page functions")?;
   waits(&page).await.context("waits")?;
   handlers(&context).await.context("handlers")?;
+  registrations(&context).await.context("registrations")?;
   expectations(&browser, &context).await.context("expectations")?;
   browser.close().await?;
   Ok(())

@@ -419,6 +419,10 @@ page.expose_function("add", |(a, b): (f64, f64)| async move { Ok::<_, FerriError
     .await?;
 ```
 
+Everything registered this way (routes, exposed functions, init scripts, overlay
+handlers, a HAR to answer from) hands back a `Disposable`, whose `dispose().await?`
+takes that registration back.
+
 `expose_binding` is the same with the page and frame the call came from. A
 `WebSocket` is answered in the test the same way, and an overlay that gets in
 the way of an action is dealt with when it does:

@@ -95,6 +95,11 @@ pub(super) fn chromium_only(what: &str) -> FerriError {
 }
 
 impl AnyPage {
+  /// The same for every handle to one page, and another for another page.
+  pub(crate) fn identity(&self) -> usize {
+    std::sync::Arc::as_ptr(self.frame_cache()).cast::<()>() as usize
+  }
+
   /// Backend-agnostic per-page state embedded in every backend page handle.
   #[must_use]
   pub fn shared(&self) -> &SharedPageState {
