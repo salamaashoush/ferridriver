@@ -126,8 +126,8 @@ timeout = "30s"          # per-test timeout — duration string ("500ms", "30s",
 tag = "smoke"            # tag for --tag filtering (repeatable)
 lock = "db"              # named mutex across tests; `serial` is shorthand for lock = "serial"
 skip                     # unconditional skip
-skip = "firefox"         # conditional skip; condition is browser name, platform name,
-                         # env var, "ci", or a "!" negation
+skip = "firefox"         # conditional skip: a browser, platform, "ci", "env:NAME", ...;
+                         # "!" negates, "+" joins, anything unknown does not compile
 skip = "firefox | flaky" # condition | reason
 slow                     # 3x default timeout
 slow = "ci"              # conditional slow

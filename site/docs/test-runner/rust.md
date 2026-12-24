@@ -255,8 +255,7 @@ tag     = "smoke"       # tag for --tag filtering (repeatable)
 lock    = "db"          # named mutex across tests (`serial` = lock = "serial")
 
 skip                    # unconditional skip
-skip    = "firefox"     # conditional — browser name, platform name,
-                        #   env var name, "ci", or "!" prefix
+skip    = "firefox"     # conditional, see below
 skip    = "firefox | flaky on Firefox"  # condition | reason
 slow                    # 3x default timeout
 slow    = "ci"          # conditional slow
@@ -267,6 +266,8 @@ fail    = "linux"       # conditional expected failure
 only                    # isolate one test (--forbid-only catches strays in CI)
 info    = "JIRA-123"    # arbitrary metadata
 ```
+
+A condition is a browser (`chromium`, `firefox`, `webkit`, `safari`, `ladybird`, `lightpanda`), a channel (`msedge`, `chrome-beta`, `chrome-canary`), a platform (`linux`, `macos`, `windows`), `headed` or `headless`, a context option (`mobile`, `touch`, `dark`, `light`, `offline`, `bypass-csp`), `ci`, `debug`, or `env:NAME` for a variable that is set. `!` negates and `+` joins: `skip = "webkit+!macos"`. Any other text does not compile, so a reason alone (`skip = "flaky on CI"`) is an error; write `skip = "ci | flaky on CI"`, or `#[ignore = "flaky on CI"]` to skip always.
 
 Context overrides use structured keys (Playwright's `test.use`):
 

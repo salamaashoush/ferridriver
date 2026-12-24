@@ -675,10 +675,14 @@ pub(super) async fn capture_screenshot(
 ///
 /// ## Supported conditions
 ///
+/// `#[ferritest]` refuses any other at compile time, from a list of its own
+/// (`CONDITIONS` in `ferridriver-test-macros`).
+///
 /// **Browser name** (Playwright's `browserName` fixture):
 /// - `"chromium"`, `"chrome"` — matches browser name "chromium"
 /// - `"firefox"` — matches browser name "firefox"
 /// - `"webkit"` — matches browser name "webkit"
+/// - `"safari"`, `"ladybird"`, `"lightpanda"` — likewise
 ///
 /// **Browser channel** (Playwright's `channel` fixture):
 /// - `"msedge"`, `"chrome-beta"`, `"chrome-canary"`
@@ -727,7 +731,7 @@ pub(super) fn evaluate_condition(condition: &str, browser: &crate::config::Brows
     // Browser name (Playwright's browserName fixture).
     "chromium" | "chrome" => browser.browser == "chromium",
     "webkit" => browser.browser == "webkit",
-    "firefox" => browser.browser == "firefox",
+    "firefox" | "safari" | "ladybird" | "lightpanda" => browser.browser == condition,
 
     // Browser channel (Playwright's channel fixture).
     "msedge" => browser.channel.as_deref() == Some("msedge"),

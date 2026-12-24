@@ -35,7 +35,78 @@ use syn::{Expr, FnArg, ItemFn, ItemMod, Lit, Meta, Pat, Token, Type, parse_macro
 /// that condition.
 enum Condition {
   Always,
-  When(String),
+  When { condition: String, reason: Option<String> },
+}
+
+/// Every condition the runner evaluates (`evaluate_condition` in
+/// `ferridriver-test`), besides `env:NAME`. One it does not know never
+/// holds, so the annotation would silently do nothing.
+const CONDITIONS: &[&str] = &[
+  "chromium",
+  "chrome",
+  "firefox",
+  "webkit",
+  "safari",
+  "ladybird",
+  "lightpanda",
+  "msedge",
+  "chrome-beta",
+  "chrome-canary",
+  "linux",
+  "macos",
+  "darwin",
+  "windows",
+  "win32",
+  "headed",
+  "headless",
+  "mobile",
+  "touch",
+  "dark",
+  "light",
+  "offline",
+  "bypass-csp",
+  "ci",
+  "debug",
+];
+
+impl Condition {
+  /// `attribute = "condition"` or `attribute = "condition | reason"`.
+  fn parse(nv: &syn::MetaNameValue, attribute: &str) -> syn::Result<Self> {
+    let (text, span) = lit_str_spanned(nv)?;
+    let (condition, reason) = match text.split_once('|') {
+      Some((condition, reason)) => (condition.trim(), Some(reason.trim().to_string())),
+      None => (text.trim(), None),
+    };
+    let unknown = condition
+      .split('+')
+      .map(|part| part.trim().trim_start_matches('!').trim_start())
+      .find(|part| {
+        let variable = part.strip_prefix("env:").is_some_and(|name| !name.is_empty());
+        !variable && !CONDITIONS.contains(part)
+      });
+    let Some(unknown) = unknown else {
+      return Ok(Self::When {
+        condition: condition.to_string(),
+        reason,
+      });
+    };
+    let reason = reason.as_deref().unwrap_or(condition);
+    let always = if attribute == "skip" {
+      format!("`#[ignore = \"{reason}\"]`")
+    } else {
+      format!("a bare `{attribute}`")
+    };
+    Err(syn::Error::new(
+      span,
+      format!(
+        "unknown condition `{unknown}`: this `{attribute}` would never apply\n\
+         help: put the condition first and the reason after it, `{attribute} = \"ci | {reason}\"`, \
+         or use {always} to apply it always\n\
+         conditions: {}, env:NAME; `!` negates and `+` joins",
+        CONDITIONS.join(", "),
+      ),
+    ))
+  }
 }
 
 /// Attribute arguments shared by `#[ferritest]` and `#[ferritest_each]`:
@@ -159,10 +230,10 @@ impl FerritestArgs {
       },
       "tag" => self.tags.push(lit_str(nv)?),
       "lock" => self.locks.push(lit_str(nv)?),
-      "skip" => self.skip = Some(Condition::When(lit_str(nv)?)),
-      "slow" => self.slow = Some(Condition::When(lit_str(nv)?)),
-      "fixme" => self.fixme = Some(Condition::When(lit_str(nv)?)),
-      "fail" => self.fail = Some(Condition::When(lit_str(nv)?)),
+      "skip" => self.skip = Some(Condition::parse(nv, "skip")?),
+      "slow" => self.slow = Some(Condition::parse(nv, "slow")?),
+      "fixme" => self.fixme = Some(Condition::parse(nv, "fixme")?),
+      "fail" => self.fail = Some(Condition::parse(nv, "fail")?),
       "info" => {
         let val = lit_str(nv)?;
         if let Some((type_name, desc)) = val.split_once(':') {
@@ -262,7 +333,6 @@ impl FerritestArgs {
   }
 
   fn annotations(&self) -> Vec<proc_macro2::TokenStream> {
-    // Helper: parse "condition" or "condition | reason" into (condition, reason) tokens.
     fn annotation_tokens(variant: &str, arg: Option<&Condition>, annotations: &mut Vec<proc_macro2::TokenStream>) {
       let variant_ident = format_ident!("{}", variant);
       match arg {
@@ -274,25 +344,18 @@ impl FerritestArgs {
             }
           });
         },
-        Some(Condition::When(val)) => {
-          // Support "condition | reason" format.
-          if let Some((cond, reason)) = val.split_once('|') {
-            let cond = cond.trim();
-            let reason = reason.trim();
-            annotations.push(quote! {
-              ::ferridriver_test::model::TestAnnotation::#variant_ident {
-                reason: ::std::option::Option::Some(::std::string::String::from(#reason)),
-                condition: ::std::option::Option::Some(::std::string::String::from(#cond)),
-              }
-            });
-          } else {
-            annotations.push(quote! {
-              ::ferridriver_test::model::TestAnnotation::#variant_ident {
-                reason: ::std::option::Option::None,
-                condition: ::std::option::Option::Some(::std::string::String::from(#val)),
-              }
-            });
-          }
+        Some(Condition::When { condition, reason }) => {
+          let reason = option_tokens(
+            reason
+              .as_ref()
+              .map(|reason| quote! { ::std::string::String::from(#reason) }),
+          );
+          annotations.push(quote! {
+            ::ferridriver_test::model::TestAnnotation::#variant_ident {
+              reason: #reason,
+              condition: ::std::option::Option::Some(::std::string::String::from(#condition)),
+            }
+          });
         },
         None => {},
       }
@@ -1729,6 +1792,41 @@ mod tests {
 
     let mins: FerritestArgs = parse_str(r#"timeout = "5m""#).unwrap();
     assert_eq!(mins.timeout_ms, Some(300_000));
+  }
+
+  #[test]
+  fn an_annotation_that_would_never_apply_is_refused() {
+    let refusal = |attribute: &str| {
+      parse_str::<FerritestArgs>(attribute)
+        .err()
+        .map_or_default(|error| error.to_string())
+    };
+    let skip = refusal(r#"skip = "flaky on CI""#);
+    assert!(skip.contains("unknown condition `flaky on CI`"), "{skip}");
+    assert!(skip.contains(r#"`skip = "ci | flaky on CI"`"#), "{skip}");
+    assert!(skip.contains(r#"`#[ignore = "flaky on CI"]`"#), "{skip}");
+    assert!(refusal(r#"fixme = "firefox+slow box | JIRA-1""#).contains("`slow box`"));
+    assert!(refusal(r#"slow = "env:""#).contains("a bare `slow`"));
+    assert!(refusal(r#"fail = """#).contains("this `fail` would never apply"));
+  }
+
+  #[test]
+  fn an_annotation_splits_its_condition_from_the_reason() {
+    for (text, expected, why) in [
+      ("webkit", "webkit", None),
+      (
+        "!chromium + ci | flaky compositor",
+        "!chromium + ci",
+        Some("flaky compositor"),
+      ),
+      ("env:NO_GPU", "env:NO_GPU", None),
+    ] {
+      let args: FerritestArgs = parse_str(&format!("skip = {text:?}")).unwrap();
+      let Some(Condition::When { condition, reason }) = args.skip else {
+        panic!("{text} is conditional");
+      };
+      assert_eq!((condition.as_str(), reason.as_deref()), (expected, why));
+    }
   }
 
   #[test]
