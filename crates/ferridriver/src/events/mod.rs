@@ -584,47 +584,50 @@ impl<E: EmitterEvent> Emitter<E> {
 
   /// Call `listener` with what each `event` brings. It runs on the
   /// dispatcher task, in registration order relative to other listeners,
-  /// and must not block. [`Self::off`] takes the returned id.
-  pub fn on<K: EventKey<E>>(&self, event: K, listener: impl Fn(K::Payload) + Send + Sync + 'static) -> ListenerId {
-    self.register_at(&event.into_name(), Self::callback::<K>(listener), false, false)
+  /// and must not block; what an async one waits for is a task of its own. [`Self::off`] takes the returned id.
+  pub fn on<K: EventKey<E>, R: crate::handler::Reply<M>, M>(
+    &self,
+    event: K,
+    listener: impl Fn(K::Payload) -> R + Send + Sync + 'static,
+  ) -> ListenerId {
+    self.register_at(&event.into_name(), Self::callback::<K, R, M>(listener), false, false)
   }
 
   /// [`Self::on`], for the next `event` alone.
-  pub fn once<K: EventKey<E>>(&self, event: K, listener: impl Fn(K::Payload) + Send + Sync + 'static) -> ListenerId {
-    self.register_at(&event.into_name(), Self::callback::<K>(listener), true, false)
-  }
-
-  /// [`Self::on`] with an async `listener`, each call a task of its own.
-  pub fn on_async<K: EventKey<E>, Fut: Future<Output = ()> + Send + 'static>(
+  pub fn once<K: EventKey<E>, R: crate::handler::Reply<M>, M>(
     &self,
     event: K,
-    listener: impl Fn(K::Payload) -> Fut + Send + Sync + 'static,
+    listener: impl Fn(K::Payload) -> R + Send + Sync + 'static,
   ) -> ListenerId {
-    self.on(event, move |payload| {
-      tokio::spawn(listener(payload));
-    })
+    self.register_at(&event.into_name(), Self::callback::<K, R, M>(listener), true, false)
   }
 
   /// Node's `prependListener`: [`Self::on`], ahead of every listener
   /// already attached to the same event.
-  pub fn prepend<K: EventKey<E>>(&self, event: K, listener: impl Fn(K::Payload) + Send + Sync + 'static) -> ListenerId {
-    self.register_at(&event.into_name(), Self::callback::<K>(listener), false, true)
+  pub fn prepend<K: EventKey<E>, R: crate::handler::Reply<M>, M>(
+    &self,
+    event: K,
+    listener: impl Fn(K::Payload) -> R + Send + Sync + 'static,
+  ) -> ListenerId {
+    self.register_at(&event.into_name(), Self::callback::<K, R, M>(listener), false, true)
   }
 
   /// Node's `prependOnceListener`.
-  pub fn prepend_once<K: EventKey<E>>(
+  pub fn prepend_once<K: EventKey<E>, R: crate::handler::Reply<M>, M>(
     &self,
     event: K,
-    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+    listener: impl Fn(K::Payload) -> R + Send + Sync + 'static,
   ) -> ListenerId {
-    self.register_at(&event.into_name(), Self::callback::<K>(listener), true, true)
+    self.register_at(&event.into_name(), Self::callback::<K, R, M>(listener), true, true)
   }
 
-  fn callback<K: EventKey<E>>(listener: impl Fn(K::Payload) + Send + Sync + 'static) -> Arc<dyn Fn(E) + Send + Sync> {
+  fn callback<K: EventKey<E>, R: crate::handler::Reply<M>, M>(
+    listener: impl Fn(K::Payload) -> R + Send + Sync + 'static,
+  ) -> Arc<dyn Fn(E) + Send + Sync> {
     let payload: fn(E) -> Option<K::Payload> = K::payload;
     Arc::new(move |event| {
       if let Some(payload) = payload(event) {
-        listener(payload);
+        listener(payload).finish("listener");
       }
     })
   }

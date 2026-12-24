@@ -902,31 +902,19 @@ impl Browser {
   /// # Ok(())
   /// # }
   /// ```
-  pub fn on<K: crate::event::EventKey<crate::events::BrowserEvent>>(
+  pub fn on<K: crate::event::EventKey<crate::events::BrowserEvent>, R: crate::handler::Reply<M>, M>(
     &self,
     event: K,
-    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+    listener: impl Fn(K::Payload) -> R + Send + Sync + 'static,
   ) -> crate::events::ListenerId {
     self.events.on(event, listener)
   }
 
-  /// [`Self::on`] with an async `listener`, each call a task of its own.
-  pub fn on_async<
-    K: crate::event::EventKey<crate::events::BrowserEvent>,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
-  >(
-    &self,
-    event: K,
-    listener: impl Fn(K::Payload) -> Fut + Send + Sync + 'static,
-  ) -> crate::events::ListenerId {
-    self.events.on_async(event, listener)
-  }
-
   /// [`Self::on`], for the next `event` alone.
-  pub fn once<K: crate::event::EventKey<crate::events::BrowserEvent>>(
+  pub fn once<K: crate::event::EventKey<crate::events::BrowserEvent>, R: crate::handler::Reply<M>, M>(
     &self,
     event: K,
-    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+    listener: impl Fn(K::Payload) -> R + Send + Sync + 'static,
   ) -> crate::events::ListenerId {
     self.events.once(event, listener)
   }
@@ -938,19 +926,23 @@ impl Browser {
 
   /// Node's `prependListener`: [`Self::on`], ahead of every listener already
   /// attached to the same event.
-  pub fn prepend_listener<K: crate::event::EventKey<crate::events::BrowserEvent>>(
+  pub fn prepend_listener<K: crate::event::EventKey<crate::events::BrowserEvent>, R: crate::handler::Reply<M>, M>(
     &self,
     event: K,
-    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+    listener: impl Fn(K::Payload) -> R + Send + Sync + 'static,
   ) -> crate::events::ListenerId {
     self.events.prepend(event, listener)
   }
 
   /// Node's `prependOnceListener`.
-  pub fn prepend_once_listener<K: crate::event::EventKey<crate::events::BrowserEvent>>(
+  pub fn prepend_once_listener<
+    K: crate::event::EventKey<crate::events::BrowserEvent>,
+    R: crate::handler::Reply<M>,
+    M,
+  >(
     &self,
     event: K,
-    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+    listener: impl Fn(K::Payload) -> R + Send + Sync + 'static,
   ) -> crate::events::ListenerId {
     self.events.prepend_once(event, listener)
   }

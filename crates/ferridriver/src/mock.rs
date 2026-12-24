@@ -669,7 +669,7 @@ impl MockRouter {
           });
         },
         Err(_) => {
-          route.fallback();
+          route.answer(crate::route::RouteAction::pass());
         },
       }
     })
@@ -845,10 +845,10 @@ impl MockRouter {
   }
 
   async fn handle_route(&self, route: Route) {
-    let req = route.request().clone();
+    let req = route.intercepted().clone();
     if self.should_fast_skip_host(&req.url) {
       self.misses.fetch_add(1, Ordering::Relaxed);
-      route.fallback();
+      route.answer(crate::route::RouteAction::pass());
       return;
     }
 
@@ -857,14 +857,14 @@ impl MockRouter {
       match self.not_found_action() {
         Some(RouteAction::Fulfill(mut resp)) => {
           self.canaries.apply(&req.url, &mut resp);
-          route.fulfill(resp);
+          route.answer(resp);
         },
         Some(RouteAction::Abort(reason)) => route.answer(RouteAction::Abort(reason)),
         _ => {
           if self.canaries.matches_url(&req.url) {
             self.execute_passthrough_canary(route, &req).await;
           } else {
-            route.fallback();
+            route.answer(crate::route::RouteAction::pass());
           }
         },
       }
@@ -876,12 +876,12 @@ impl MockRouter {
       MockAction::FullMock(http_resp) => {
         let mut fulfill = http_response_to_fulfill(http_resp);
         self.canaries.apply(&req.url, &mut fulfill);
-        route.fulfill(fulfill);
+        route.answer(fulfill);
       },
       MockAction::Streaming { mock, captures } => match self.resolve_streaming_action(&req, &mock, captures).await {
         Some(RouteAction::Fulfill(mut fulfill)) => {
           self.canaries.apply(&req.url, &mut fulfill);
-          route.fulfill(fulfill);
+          route.answer(fulfill);
         },
         Some(RouteAction::Abort(reason)) => {
           self.network_errors.fetch_add(1, Ordering::Relaxed);
@@ -889,7 +889,7 @@ impl MockRouter {
         },
         _ => {
           self.network_errors.fetch_add(1, Ordering::Relaxed);
-          route.abort();
+          route.answer(crate::route::AbortReason::Failed);
         },
       },
       MockAction::PatchUpstream {
@@ -922,7 +922,7 @@ impl MockRouter {
       // Includes `MockAction::NetworkError` and any future non-exhaustive variants.
       _ => {
         self.network_errors.fetch_add(1, Ordering::Relaxed);
-        route.abort();
+        route.answer(crate::route::AbortReason::Failed);
       },
     }
   }
@@ -930,7 +930,7 @@ impl MockRouter {
   async fn execute_passthrough_canary(&self, route: Route, req: &InterceptedRequest) {
     let Ok(client) = route.fetch_client() else {
       tracing::warn!(url = %req.url, "canary passthrough requires a context-bound route client; falling back");
-      route.fallback();
+      route.answer(crate::route::RouteAction::pass());
       return;
     };
     let net_guard = self.effective_net_guard(route.net_guard());
@@ -939,7 +939,7 @@ impl MockRouter {
       Ok(resp) => resp,
       Err(err) => {
         tracing::warn!(url = %req.url, error = %err, "canary passthrough route.fetch failed");
-        route.abort();
+        route.answer(crate::route::AbortReason::Failed);
         return;
       },
     };
@@ -947,13 +947,13 @@ impl MockRouter {
       Ok(resp) => resp,
       Err(err) => {
         tracing::warn!(url = %req.url, error = %err, "canary passthrough response conversion failed");
-        route.abort();
+        route.answer(crate::route::AbortReason::Failed);
         return;
       },
     };
     let mut fulfill = http_response_to_fulfill(upstream_http);
     self.canaries.apply(&req.url, &mut fulfill);
-    route.fulfill(fulfill);
+    route.answer(fulfill);
   }
 
   async fn resolve_streaming_action(
@@ -1007,7 +1007,7 @@ impl MockRouter {
       Ok(pair) => pair,
       Err(err) => {
         tracing::warn!(mock_id = %plan.mock_id, error = %err, "ferrimock PatchUpstream prepare_request failed");
-        route.abort();
+        route.answer(crate::route::AbortReason::Failed);
         return;
       },
     };
@@ -1040,7 +1040,7 @@ impl MockRouter {
       Ok(resp) => resp,
       Err(err) => {
         tracing::warn!(mock_id = %plan.mock_id, error = %err, "ferrimock PatchUpstream route.fetch failed");
-        route.abort();
+        route.answer(crate::route::AbortReason::Failed);
         return;
       },
     };
@@ -1049,7 +1049,7 @@ impl MockRouter {
       Ok(resp) => resp,
       Err(err) => {
         tracing::warn!(mock_id = %plan.mock_id, error = %err, "ferrimock PatchUpstream response conversion failed");
-        route.abort();
+        route.answer(crate::route::AbortReason::Failed);
         return;
       },
     };
@@ -1061,7 +1061,7 @@ impl MockRouter {
       Ok(resp) => resp,
       Err(err) => {
         tracing::warn!(mock_id = %plan.mock_id, error = %err, "ferrimock PatchUpstream apply_response failed");
-        route.abort();
+        route.answer(crate::route::AbortReason::Failed);
         return;
       },
     };
@@ -1072,7 +1072,7 @@ impl MockRouter {
 
     let mut fulfill = http_response_to_fulfill(patched_http);
     self.canaries.apply(&req.url, &mut fulfill);
-    route.fulfill(fulfill);
+    route.answer(fulfill);
   }
 
   /// Evaluate an intercepted request directly without a live browser [`Route`]
@@ -1910,7 +1910,7 @@ mocks:
         .with_not_found(MockNotFound::Continue),
     );
     let fallback_user: RouteHandler = Arc::new(|route: Route| {
-      route.fulfill(FulfillResponse::text("user-fallback"));
+      route.answer(FulfillResponse::text("user-fallback"));
     });
 
     let route_chain = tokio::sync::RwLock::new(vec![
@@ -1939,7 +1939,7 @@ mocks:
     let ctx = crate::context::BrowserContext::new_async(Arc::clone(&state), "default".to_owned()).await;
     let _user_disp = ctx
       .route(UrlMatcher::any(), |route| {
-        route.fulfill(FulfillResponse::text("still-here"));
+        route.answer(FulfillResponse::text("still-here"));
       })
       .await
       .expect("register user route");

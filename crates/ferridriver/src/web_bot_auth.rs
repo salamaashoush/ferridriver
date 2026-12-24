@@ -663,7 +663,7 @@ fn is_web_bot_auth_header(name: &str) -> bool {
 #[must_use]
 pub fn build_web_bot_auth_route(signer: std::sync::Arc<WebBotAuthSigner>) -> crate::route::RegisteredRoute {
   let handler: crate::route::RouteHandler = std::sync::Arc::new(move |route: crate::route::Route| {
-    let req = route.request();
+    let req = route.intercepted();
     if let Some(signed) = signer.sign_request(&req.url, &req.method) {
       let mut headers: Vec<(String, String)> = req
         .headers
@@ -674,10 +674,10 @@ pub fn build_web_bot_auth_route(signer: std::sync::Arc<WebBotAuthSigner>) -> cra
       for (name, value) in signed.as_pairs() {
         headers.push((name.to_owned(), value.to_owned()));
       }
-      route.fallback_with(crate::route::ContinueOverrides {
+      route.answer(crate::route::RouteAction::Fallback(crate::route::ContinueOverrides {
         headers: Some(headers),
         ..Default::default()
-      });
+      }));
     } else if req.headers.keys().any(|k| is_web_bot_auth_header(k)) {
       let stripped: Vec<(String, String)> = req
         .headers
@@ -685,12 +685,12 @@ pub fn build_web_bot_auth_route(signer: std::sync::Arc<WebBotAuthSigner>) -> cra
         .filter(|(k, _)| !is_web_bot_auth_header(k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-      route.fallback_with(crate::route::ContinueOverrides {
+      route.answer(crate::route::RouteAction::Fallback(crate::route::ContinueOverrides {
         headers: Some(stripped),
         ..Default::default()
-      });
+      }));
     } else {
-      route.fallback();
+      route.answer(crate::route::RouteAction::pass());
     }
   });
   crate::route::RegisteredRoute::internal_egress(crate::url_matcher::UrlMatcher::any(), handler)

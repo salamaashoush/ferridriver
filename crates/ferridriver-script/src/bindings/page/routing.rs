@@ -106,14 +106,14 @@ pub(crate) fn prepare_route<'js>(
     let page = handler_page.clone();
     tokio::spawn(async move {
       let _: Result<(), crate::error::ScriptError> = crate::vm_with!(vm => |ctx| {
-        let request = route.network_request();
+        let request = route.request();
         let route: SharedRoute = Arc::new(std::sync::Mutex::new(Some(route)));
         if let Err(error) = run_handler(&ctx, id, has_predicate, &route, request, page).await {
           // Playwright leaves the request pending and the error unhandled, or
           // aborts the request where an 'error' listener takes the error. It
           // is never let through.
           if let Some(route) = take_route(&route) {
-            route.abort();
+            route.answer(ferridriver::route::AbortReason::Failed);
           }
           ferrijs_std::uncaught::report_error(&ctx, &error);
         }

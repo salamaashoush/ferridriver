@@ -289,6 +289,59 @@ action_options!(crate::route::RouteFetchOptions {
   ms timeout: u64,
 });
 
+action_options!(crate::route::ContinueOverrides {
+  opt url: String,
+  opt method: String,
+  pairs headers: String,
+  opt post_data: Vec<u8>,
+});
+
+action_options!(crate::route::AbortOptions {
+  raw reason: crate::route::AbortReason,
+});
+
+action_options!(crate::route::FulfillOptions {
+  opt body: Vec<u8>,
+  opt content_type: String,
+  opt path: std::path::PathBuf,
+});
+
+impl<T> Action<'_, crate::route::FulfillOptions, T> {
+  /// Playwright's `status` option.
+  pub fn status(self, status: u16) -> Self {
+    self.with(|options| options.status = Some(status.into()))
+  }
+
+  /// One more header of the response.
+  pub fn header(self, name: impl Into<String>, value: impl Into<String>) -> Self {
+    self.headers([(name, value)])
+  }
+
+  /// Playwright's `headers` option. They add to those set before.
+  pub fn headers(self, headers: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>) -> Self {
+    let headers = headers.into_iter().map(|(name, value)| (name.into(), value.into()));
+    self.with(|options| options.headers.get_or_insert_default().extend(headers))
+  }
+
+  /// Playwright's `json` option: `value` as the body, and the content type
+  /// that goes with it.
+  pub fn json(self, value: &(impl serde::Serialize + ?Sized)) -> Self {
+    self.with(|options| match serde_json::to_value(value) {
+      Ok(value) => options.json = Some(value),
+      Err(error) => options.refused = Some(error.into()),
+    })
+  }
+
+  /// Playwright's `response` option: what `route.fetch()` or a request of
+  /// one's own was answered with, for all that is not set here.
+  pub fn response(self, response: &crate::http_client::HttpResponse) -> Self {
+    self.with(|options| {
+      options.response = Some(response.clone());
+      options.layered = true;
+    })
+  }
+}
+
 action_options!(crate::options::GrantPermissionsOptions {
   opt origin: String,
 });

@@ -110,7 +110,7 @@ impl RouteRegistry {
       let tsfn = Arc::clone(&tsfn);
       let page = page.clone();
       tokio::spawn(async move {
-        let request = route.network_request();
+        let request = route.request();
         let shared = Arc::new(Mutex::new(Some(route)));
         let args = FnArgs::from((
           Route::new(Arc::clone(&shared), request.clone(), page.clone()),

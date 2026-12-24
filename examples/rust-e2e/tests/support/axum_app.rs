@@ -283,16 +283,14 @@ async fn seeds_via_api_navigates_and_intercepts_json_route(
   expect(page.get_by_role("heading")).to_have_text(&seeded.title).await?;
   expect(page.locator("#status")).to_have_text("open").await?;
 
-  // Intercept a browser fetch with `Route::fulfill_json` using the shared Rust type.
+  // Intercept a browser fetch with `Route::fulfill` using the shared Rust type.
   let mocked_payload = vec![Todo {
     id: 99,
     title: "Mocked from Rust".to_owned(),
     done: true,
   }];
   let _route = page
-    .route("**/api/todos", move |route| {
-      let _ = route.fulfill_json(&mocked_payload);
-    })
+    .route("**/api/todos", move |route| route.fulfill().json(&mocked_payload))
     .await?;
 
   let mocked_title: String = page

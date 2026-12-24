@@ -11,12 +11,11 @@
 //! ```no_run
 //! # use ferridriver::prelude::*;
 //! # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame, route: Route) -> Result<()> {
-//! page.route("**/api/*", |route| {
-//!     if route.request().url.contains("block-me") {
-//!         route.abort_with(AbortReason::BlockedByClient);
-//!     } else {
-//!         route.fulfill(FulfillResponse::text("mocked").with_header("x-from", "route"));
+//! page.route("**/api/*", |route| async move {
+//!     if route.request().url().contains("block-me") {
+//!         return route.abort().reason(AbortReason::BlockedByClient).await;
 //!     }
+//!     route.fulfill().body("mocked").header("x-from", "route").await
 //! }).await?;
 //! # Ok(())
 //! # }
@@ -47,7 +46,33 @@ pub enum RouteAction {
   PredicateRejected,
 }
 
-/// What a page is told of a request [`Route::abort_with`] ends. Playwright:
+impl RouteAction {
+  /// Send the request on as it is.
+  #[must_use]
+  pub fn go() -> Self {
+    Self::Continue(ContinueOverrides::default())
+  }
+
+  /// Leave the request as it is to the next handler that matches.
+  #[must_use]
+  pub fn pass() -> Self {
+    Self::Fallback(ContinueOverrides::default())
+  }
+}
+
+impl From<FulfillResponse> for RouteAction {
+  fn from(response: FulfillResponse) -> Self {
+    Self::Fulfill(response)
+  }
+}
+
+impl From<AbortReason> for RouteAction {
+  fn from(reason: AbortReason) -> Self {
+    Self::Abort(reason.as_str().to_owned())
+  }
+}
+
+/// What a page is told of a request [`Route::abort`] ends. Playwright:
 /// the `errorCode` of `route.abort(errorCode?)`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AbortReason {
@@ -121,34 +146,6 @@ pub struct ContinueOverrides {
   pub headers: Option<Vec<(String, String)>>,
   /// Override the request body (raw bytes, will be base64-encoded for CDP).
   pub post_data: Option<Vec<u8>>,
-}
-
-impl ContinueOverrides {
-  /// Send the request here, over the same protocol.
-  #[must_use]
-  pub fn with_url(mut self, url: impl Into<String>) -> Self {
-    self.url = Some(url.into());
-    self
-  }
-
-  #[must_use]
-  pub fn with_method(mut self, method: impl Into<String>) -> Self {
-    self.method = Some(method.into());
-    self
-  }
-
-  /// Send these headers in place of the request's own.
-  #[must_use]
-  pub fn with_headers<K: Into<String>, V: Into<String>>(mut self, headers: impl IntoIterator<Item = (K, V)>) -> Self {
-    self.headers = Some(owned_pairs(headers));
-    self
-  }
-
-  #[must_use]
-  pub fn with_post_data(mut self, body: impl Into<Vec<u8>>) -> Self {
-    self.post_data = Some(body.into());
-    self
-  }
 }
 
 /// A mocked response for fulfilling an intercepted request.
@@ -255,26 +252,6 @@ impl FulfillResponse {
     self
   }
 
-  /// What [`Route::fetch`] or a request of one's own was answered with, to
-  /// pass on or change. Playwright: `route.fulfill({ response })`.
-  ///
-  /// # Errors
-  ///
-  /// Returns an error if the response has been disposed of.
-  pub fn from_response(response: &crate::http_client::HttpResponse) -> crate::error::Result<Self> {
-    // The body is served as it was read: decoded, and of its own length.
-    let headers = response.headers_object().into_iter().filter(|(name, _)| {
-      !["content-encoding", "content-length", "transfer-encoding"]
-        .iter()
-        .any(|dropped| name.eq_ignore_ascii_case(dropped))
-    });
-    Ok(Self::from_parts(
-      response.status(),
-      headers.collect(),
-      response.body_shared()?.to_vec(),
-    ))
-  }
-
   /// Construct a response from explicit status, headers, and body bytes.
   /// Useful for HTTP mock adapters (such as `ferrimock`).
   #[must_use]
@@ -305,7 +282,8 @@ impl FulfillResponse {
   }
 }
 
-#[derive(Default)]
+/// Playwright: the options of `route.fulfill(options?)`.
+#[derive(Debug, Default)]
 pub struct FulfillOptions {
   pub status: Option<i32>,
   pub headers: Option<Vec<(String, String)>>,
@@ -314,6 +292,17 @@ pub struct FulfillOptions {
   pub content_type: Option<String>,
   pub path: Option<std::path::PathBuf>,
   pub response: Option<crate::http_client::HttpResponse>,
+  /// Whether `headers` add to those of `response`, by name, rather than
+  /// replace them all as they do for a script.
+  pub(crate) layered: bool,
+  /// Why the value given as `json` has no JSON form.
+  pub(crate) refused: Option<crate::error::FerriError>,
+}
+
+/// Playwright: the `errorCode` of `route.abort(errorCode?)`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AbortOptions {
+  pub reason: AbortReason,
 }
 
 impl FulfillOptions {
@@ -321,6 +310,9 @@ impl FulfillOptions {
   /// Rejects conflicting bodies, unreadable files, and disposed responses.
   pub async fn resolve(self) -> crate::error::Result<FulfillResponse> {
     use crate::error::FerriError;
+    if let Some(refused) = self.refused {
+      return Err(refused);
+    }
     if self.body.is_some() && self.json.is_some() {
       return Err(FerriError::invalid_argument(
         "fulfill",
@@ -341,7 +333,11 @@ impl FulfillOptions {
     let mut headers = self.headers;
     if let Some(response) = self.response {
       status = status.or_else(|| Some(i32::from(response.status())));
-      headers = headers.or_else(|| Some(response.headers_object()));
+      headers = if self.layered {
+        Some(layered_headers(&response, headers.unwrap_or_default()))
+      } else {
+        headers.or_else(|| Some(response.headers_object()))
+      };
       if body.is_none() && self.path.is_none() {
         body = Some(response.body_shared()?.to_vec());
       }
@@ -385,6 +381,18 @@ impl FulfillOptions {
       content_type,
     })
   }
+}
+
+/// The headers of `response` under `own`. Its body is served as it was read,
+/// decoded and of its own length, so what says otherwise is left out.
+fn layered_headers(response: &crate::http_client::HttpResponse, own: Vec<(String, String)>) -> Vec<(String, String)> {
+  let dropped = ["content-encoding", "content-length", "transfer-encoding"];
+  let under = response.headers_object().into_iter().filter(|(name, _)| {
+    !dropped.iter().any(|dropped| name.eq_ignore_ascii_case(dropped))
+      && !own.iter().any(|(set, _)| name.eq_ignore_ascii_case(set))
+  });
+  let under: Vec<_> = under.collect();
+  under.into_iter().chain(own).collect()
 }
 
 /// An intercepted request with metadata.
@@ -571,10 +579,9 @@ impl Route {
   /// # use ferridriver::prelude::*;
   /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame, route: Route) -> Result<()> {
   /// page
-  ///   .route_async("**/api/user", |route| async move {
-  ///     let Ok(answer) = route.fetch().timeout(5_000).await else { return route.abort() };
-  ///     let Ok(answer) = FulfillResponse::from_response(&answer) else { return route.abort() };
-  ///     route.fulfill(answer.with_header("x-seen", "yes"));
+  ///   .route("**/api/user", |route| async move {
+  ///     let answer = route.fetch().timeout(5_000).await?;
+  ///     route.fulfill().response(&answer).header("x-seen", "yes").await
   ///   })
   ///   .await?;
   /// # Ok(())
@@ -610,22 +617,10 @@ impl Route {
     })
   }
 
-  /// The intercepted request.
+  /// Playwright: `route.request(): Request`. The request as it was
+  /// intercepted. It has no response, timing or redirects yet.
   #[must_use]
-  pub fn request(&self) -> &InterceptedRequest {
-    &self.request
-  }
-
-  /// Build a [`crate::network::Request`] view over the intercepted
-  /// request. Mirrors Playwright's `route.request(): Request`
-  /// (`client/network.ts`), where the returned object is the full
-  /// `Request` API rather than the raw interception record. The
-  /// resulting `Request` carries the intercepted URL, method, headers,
-  /// post body, and resource type; it has no live response / timing /
-  /// redirect chain because an intercepted-but-not-yet-continued
-  /// request has not produced any of those yet.
-  #[must_use]
-  pub fn network_request(&self) -> crate::network::Request {
+  pub fn request(&self) -> crate::network::Request {
     crate::network::Request::new(crate::network::RequestInit {
       id: self.request.request_id.clone(),
       url: self.request.url.clone(),
@@ -642,67 +637,94 @@ impl Route {
     })
   }
 
-  /// Resolve the request with `action`, as a binding layer has it.
-  pub fn answer(mut self, action: RouteAction) {
+  /// The record [`Self::request`] is made from.
+  #[doc(hidden)]
+  #[must_use]
+  pub fn intercepted(&self) -> &InterceptedRequest {
+    &self.request
+  }
+
+  /// Resolve the request at once, as a binding layer does.
+  #[doc(hidden)]
+  pub fn answer(mut self, action: impl Into<RouteAction>) {
     if let Some(tx) = self.action_tx.take() {
-      let _ = tx.send(action);
+      let _ = tx.send(action.into());
     }
   }
 
-  /// Fulfill with a custom response (mock).
-  pub fn fulfill(self, response: FulfillResponse) {
-    self.answer(RouteAction::Fulfill(response));
+  fn verb<O: Default + Send + 'static>(
+    self,
+    run: impl FnOnce(O) -> futures::future::BoxFuture<'static, crate::error::Result<RouteAction>> + Send + 'static,
+  ) -> crate::action::Action<'static, O, ()> {
+    crate::action::Action::new(move |options| {
+      let action = run(options);
+      Box::pin(async move {
+        self.answer(action.await?);
+        Ok(())
+      })
+    })
   }
 
-  /// Fulfill with a JSON-serialized `200 OK` response (`content-type: application/json`).
-  ///
-  /// # Errors
-  ///
-  /// Returns [`crate::error::FerriError`] if `value` fails to serialize.
-  pub fn fulfill_json<T: serde::Serialize>(self, value: &T) -> crate::error::Result<()> {
-    let response = FulfillResponse::json(value)?;
-    self.fulfill(response);
-    Ok(())
-  }
-
-  /// Playwright: `route.continue()`. Send the request on as it is.
-  pub fn continue_route(self) {
-    self.continue_with(ContinueOverrides::default());
-  }
-
-  /// Playwright: `route.continue(options)`. Send the request on, changed.
+  /// Playwright: `route.fulfill(options?)`. Answer the request here.
   ///
   /// ```no_run
   /// # use ferridriver::prelude::*;
-  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame, route: Route) -> Result<()> {
-  /// route.continue_with(ContinueOverrides::default().with_method("POST").with_post_data("{}"));
+  /// # async fn example(page: Page) -> Result<()> {
+  /// page
+  ///   .route("**/api/user", |route| {
+  ///     route.fulfill().status(201).json(&serde_json::json!({ "name": "Ada" }))
+  ///   })
+  ///   .await?;
   /// # Ok(())
   /// # }
   /// ```
-  pub fn continue_with(self, overrides: ContinueOverrides) {
-    self.answer(RouteAction::Continue(overrides));
+  ///
+  /// # Errors
+  ///
+  /// Returns an error for both a body and JSON, a file that cannot be read,
+  /// a value without a JSON form, and a response disposed of. The request
+  /// then goes on as it is.
+  pub fn fulfill(self) -> crate::action::Action<'static, FulfillOptions, ()> {
+    self.verb(|options: FulfillOptions| Box::pin(async move { options.resolve().await.map(RouteAction::Fulfill) }))
   }
 
-  /// Playwright: `route.fallback()`. Leave the request to the next matching
-  /// handler, or to the network when there is none.
-  pub fn fallback(self) {
-    self.fallback_with(ContinueOverrides::default());
+  /// Playwright: `route.continue(options?)`. Send the request on, changed
+  /// where an option says so.
+  ///
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(page: Page) -> Result<()> {
+  /// page
+  ///   .route("**/api/*", |route| route.continue_route().method("POST").post_data("{}"))
+  ///   .await?;
+  /// # Ok(())
+  /// # }
+  /// ```
+  pub fn continue_route(self) -> crate::action::Action<'static, ContinueOverrides, ()> {
+    self.verb(|overrides| Box::pin(std::future::ready(Ok(RouteAction::Continue(overrides)))))
   }
 
-  /// Playwright: `route.fallback(options)` (`client/network.ts`):
-  /// [`Self::fallback`] with the request changed for whoever is next.
-  pub fn fallback_with(self, overrides: ContinueOverrides) {
-    self.answer(RouteAction::Fallback(overrides));
+  /// Playwright: `route.fallback(options?)`. Leave the request, changed
+  /// where an option says so, to the next handler that matches, or to the
+  /// network when there is none.
+  pub fn fallback(self) -> crate::action::Action<'static, ContinueOverrides, ()> {
+    self.verb(|overrides| Box::pin(std::future::ready(Ok(RouteAction::Fallback(overrides)))))
   }
 
-  /// Playwright: `route.abort()`. The page is told that the request failed.
-  pub fn abort(self) {
-    self.abort_with(AbortReason::Failed);
-  }
-
-  /// Playwright: `route.abort(errorCode)`.
-  pub fn abort_with(self, reason: AbortReason) {
-    self.answer(RouteAction::Abort(reason.as_str().to_owned()));
+  /// Playwright: `route.abort(errorCode?)`. The page is told that the
+  /// request failed, for `reason` where one is set.
+  ///
+  /// ```no_run
+  /// # use ferridriver::prelude::*;
+  /// # async fn example(page: Page) -> Result<()> {
+  /// page
+  ///   .route("**/*.png", |route| route.abort().reason(AbortReason::BlockedByClient))
+  ///   .await?;
+  /// # Ok(())
+  /// # }
+  /// ```
+  pub fn abort(self) -> crate::action::Action<'static, AbortOptions, ()> {
+    self.verb(|options: AbortOptions| Box::pin(std::future::ready(Ok(options.reason.into()))))
   }
 
   /// Report that this handler's JS URL predicate did not match the
@@ -711,6 +733,7 @@ impl Route {
   /// matcher); the chain refunds the handler's `times` unit and
   /// continues to the next handler, mirroring Playwright where a
   /// predicate is evaluated during matching, before `willExpire`.
+  #[doc(hidden)]
   pub fn reject_as_unmatched(self) {
     self.answer(RouteAction::PredicateRejected);
   }
@@ -753,12 +776,12 @@ pub fn route_handler_from_adapter(adapter: std::sync::Arc<dyn AsyncRouteAdapter>
     match tokio::runtime::Handle::try_current() {
       Ok(handle) => {
         handle.spawn(async move {
-          let req = route.request().clone();
+          let req = route.intercepted().clone();
           let action = adapter.handle(&req).await;
           route.answer(action.unwrap_or_else(|| RouteAction::Fallback(ContinueOverrides::default())));
         });
       },
-      Err(_) => route.fallback(),
+      Err(_) => route.answer(RouteAction::pass()),
     }
   })
 }
@@ -1378,10 +1401,10 @@ mod tests {
   async fn fallback_sends_fallback_action_with_overrides() {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let route = Route::new(sample_request(), tx);
-    route.fallback_with(ContinueOverrides {
+    route.answer(RouteAction::Fallback(ContinueOverrides {
       method: Some("PUT".to_string()),
       ..Default::default()
-    });
+    }));
     match rx.await.expect("route action") {
       RouteAction::Fallback(o) => assert_eq!(o.method.as_deref(), Some("PUT")),
       other => panic!("expected Fallback, got {other:?}"),
@@ -1394,7 +1417,7 @@ mod tests {
 
   fn fulfill_with_body(body: &'static str) -> RouteHandler {
     std::sync::Arc::new(move |route: Route| {
-      route.fulfill(FulfillResponse {
+      route.answer(FulfillResponse {
         body: body.as_bytes().to_vec(),
         ..Default::default()
       });
@@ -1433,14 +1456,14 @@ mod tests {
     let seen_method = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let seen = std::sync::Arc::clone(&seen_method);
     let older: RouteHandler = std::sync::Arc::new(move |route: Route| {
-      *seen.lock().expect("lock") = route.request().method.clone();
-      route.fulfill(FulfillResponse::default());
+      *seen.lock().expect("lock") = route.intercepted().method.clone();
+      route.answer(FulfillResponse::default());
     });
     let newer: RouteHandler = std::sync::Arc::new(|route: Route| {
-      route.fallback_with(ContinueOverrides {
+      route.answer(RouteAction::Fallback(ContinueOverrides {
         method: Some("PATCH".to_string()),
         ..Default::default()
-      });
+      }));
     });
     let routes = tokio::sync::RwLock::new(vec![
       RegisteredRoute::new(any_matcher(), older, None),
@@ -1454,10 +1477,10 @@ mod tests {
   #[tokio::test]
   async fn unclaimed_chain_continues_with_accumulated_overrides() {
     let only: RouteHandler = std::sync::Arc::new(|route: Route| {
-      route.fallback_with(ContinueOverrides {
+      route.answer(RouteAction::Fallback(ContinueOverrides {
         method: Some("PUT".to_string()),
         ..Default::default()
-      });
+      }));
     });
     let routes = tokio::sync::RwLock::new(vec![RegisteredRoute::new(any_matcher(), only, None)]);
     let action = run_route_chain(&routes, sample_request()).await;
@@ -1470,16 +1493,16 @@ mod tests {
   #[tokio::test]
   async fn terminal_continue_merges_over_accumulated_fallback_overrides() {
     let older: RouteHandler = std::sync::Arc::new(|route: Route| {
-      route.continue_with(ContinueOverrides {
+      route.answer(RouteAction::Continue(ContinueOverrides {
         headers: Some(vec![("x-late".to_string(), "1".to_string())]),
         ..Default::default()
-      });
+      }));
     });
     let newer: RouteHandler = std::sync::Arc::new(|route: Route| {
-      route.fallback_with(ContinueOverrides {
+      route.answer(RouteAction::Fallback(ContinueOverrides {
         method: Some("PUT".to_string()),
         ..Default::default()
-      });
+      }));
     });
     let routes = tokio::sync::RwLock::new(vec![
       RegisteredRoute::new(any_matcher(), older, None),
@@ -1504,7 +1527,7 @@ mod tests {
     let calls2 = std::sync::Arc::clone(&calls);
     let limited: RouteHandler = std::sync::Arc::new(move |route: Route| {
       calls2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-      route.fallback();
+      route.answer(RouteAction::pass());
     });
     let routes = tokio::sync::RwLock::new(vec![RegisteredRoute::new(any_matcher(), limited, Some(1))]);
     let first = run_route_chain(&routes, sample_request()).await;
@@ -1521,7 +1544,7 @@ mod tests {
     let calls2 = std::sync::Arc::clone(&calls);
     let handler: RouteHandler = std::sync::Arc::new(move |route: Route| {
       calls2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-      route.fulfill(FulfillResponse::default());
+      route.answer(FulfillResponse::default());
     });
     let shared = RegisteredRoute::context_scoped(any_matcher(), handler, Some(1));
     let page_a = tokio::sync::RwLock::new(vec![shared.clone()]);
@@ -1550,7 +1573,7 @@ mod tests {
         route.reject_as_unmatched();
       } else {
         fulfilled2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        route.fulfill(FulfillResponse::default());
+        route.answer(FulfillResponse::default());
       }
     });
     let routes = tokio::sync::RwLock::new(vec![RegisteredRoute::new(any_matcher(), handler, Some(1))]);
@@ -1577,7 +1600,7 @@ mod tests {
   fn network_request_carries_interception_fields() {
     let (tx, _rx) = tokio::sync::oneshot::channel();
     let route = Route::new(sample_request(), tx);
-    let req = route.network_request();
+    let req = route.request();
     assert_eq!(req.url(), "https://example.com/api");
     assert_eq!(req.method(), "POST");
     assert_eq!(req.resource_type(), "fetch");
@@ -1621,7 +1644,9 @@ mod tests {
 
     let (tx, rx) = tokio::sync::oneshot::channel();
     Route::new(sample_request(), tx)
-      .fulfill_json(&Payload { ok: true, count: 7 })
+      .fulfill()
+      .json(&Payload { ok: true, count: 7 })
+      .await
       .unwrap();
     match rx.await.unwrap() {
       RouteAction::Fulfill(resp) => {
@@ -1636,11 +1661,11 @@ mod tests {
     }
 
     let (tx, rx) = tokio::sync::oneshot::channel();
-    Route::new(sample_request(), tx).continue_route();
+    Route::new(sample_request(), tx).continue_route().await.unwrap();
     assert!(matches!(rx.await.unwrap(), RouteAction::Continue(_)));
 
     let (tx, rx) = tokio::sync::oneshot::channel();
-    Route::new(sample_request(), tx).abort();
+    Route::new(sample_request(), tx).abort().await.unwrap();
     match rx.await.unwrap() {
       RouteAction::Abort(reason) => assert_eq!(reason, "failed"),
       other => panic!("expected Abort, got {other:?}"),
@@ -1654,23 +1679,23 @@ mod tests {
 
     let egress: RouteHandler = std::sync::Arc::new(|route: Route| {
       let mut hdrs: Vec<(String, String)> = route
-        .request()
+        .intercepted()
         .headers
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
       hdrs.push(("authorization".to_owned(), "Bearer blind-secret".to_owned()));
-      route.fallback_with(ContinueOverrides {
+      route.answer(RouteAction::Fallback(ContinueOverrides {
         headers: Some(hdrs),
         ..Default::default()
-      });
+      }));
     });
 
     let user: RouteHandler = std::sync::Arc::new(move |route: Route| {
-      if route.request().header("authorization").is_some() {
+      if route.intercepted().header("authorization").is_some() {
         user_saw_secret_clone.store(true, std::sync::atomic::Ordering::SeqCst);
       }
-      route.continue_route();
+      route.answer(RouteAction::go());
     });
 
     let routes = tokio::sync::RwLock::new(vec![
@@ -1697,7 +1722,7 @@ mod tests {
 
     // InternalGuard abort takes precedence over user fulfill.
     let guard_abort: RouteHandler = std::sync::Arc::new(|route: Route| {
-      route.abort_with(AbortReason::BlockedByClient);
+      route.answer(AbortReason::BlockedByClient);
     });
     let blocked_routes = tokio::sync::RwLock::new(vec![
       RegisteredRoute::new(any_matcher(), fulfill_with_body("bypassed"), None),

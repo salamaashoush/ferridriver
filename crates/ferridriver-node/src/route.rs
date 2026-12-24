@@ -173,7 +173,7 @@ impl Route {
         .resolve()
         .await
         .map_err(|error| napi::Error::from_reason(error.to_string()))?;
-      take(&shared).ok_or_else(already_handled)?.fulfill(response);
+      take(&shared).ok_or_else(already_handled)?.answer(response);
       Ok(())
     })
   }
@@ -195,7 +195,7 @@ impl Route {
       let route = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
       let route = route.as_ref().ok_or_else(already_handled)?;
       (
-        route.request().clone(),
+        route.intercepted().clone(),
         route.fetch_client().map_err(crate::error::to_napi)?,
       )
     };
@@ -210,7 +210,12 @@ impl Route {
   #[napi(js_name = "continue", ts_return_type = "Promise<void>")]
   pub fn continue_route<'env>(&self, env: &'env Env, options: Option<ContinueOptions>) -> Result<PromiseRaw<'env, ()>> {
     let overrides = options.map_or_default(ContinueOptions::into_core);
-    settled(env, self.answer().map(|route| route.continue_with(overrides)))
+    settled(
+      env,
+      self
+        .answer()
+        .map(|route| route.answer(ferridriver::route::RouteAction::Continue(overrides))),
+    )
   }
 
   /// Playwright: `route.fallback(options?): Promise<void>`: hand the request to
@@ -218,7 +223,12 @@ impl Route {
   #[napi(ts_return_type = "Promise<void>")]
   pub fn fallback<'env>(&self, env: &'env Env, options: Option<ContinueOptions>) -> Result<PromiseRaw<'env, ()>> {
     let overrides = options.map_or_default(ContinueOptions::into_core);
-    settled(env, self.answer().map(|route| route.fallback_with(overrides)))
+    settled(
+      env,
+      self
+        .answer()
+        .map(|route| route.answer(ferridriver::route::RouteAction::Fallback(overrides))),
+    )
   }
 
   /// Playwright: `route.abort(errorCode?): Promise<void>`.

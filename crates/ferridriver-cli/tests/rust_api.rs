@@ -25,21 +25,15 @@ async fn answered(page: &Page, path: &str) -> Result<String> {
 }
 
 async fn routes(page: &Page) -> anyhow::Result<()> {
-  let api = page
-    .route("**/api/*", |route| {
-      let _ = route.fulfill_json(&serde_json::json!("every"));
-    })
-    .await?;
+  let api = page.route("**/api/*", |route| route.fulfill().json("every")).await?;
   page
-    .route("**/api/*", |route| {
-      let _ = route.fulfill_json(&serde_json::json!("once"));
-    })
+    .route("**/api/*", |route| route.fulfill().json("once"))
     .times(1)
     .await?;
   page
-    .route_async("**/api/slow", |route| async move {
+    .route("**/api/slow", |route| async move {
       tokio::time::sleep(Duration::from_millis(20)).await;
-      let _ = route.fulfill_json(&serde_json::json!("slow"));
+      route.fulfill().json("slow").await
     })
     .await?;
   ensure!(answered(page, "/api/a").await? == "\"once\"", "the route of one time");
@@ -71,9 +65,7 @@ async fn events(page: &Page) -> anyhow::Result<()> {
   ensure!(heard.await? == [Some("first".into()), Some("second".into())]);
   page.off(listener);
 
-  page.on_async(event::Dialog, |dialog| async move {
-    let _ = dialog.accept_with("Ada").await;
-  });
+  page.on(event::Dialog, |dialog| async move { dialog.accept_with("Ada").await });
   let named: String = page.evaluate("() => prompt('Who?')").await?;
   ensure!(named == "Ada", "the prompt was answered {named:?}");
   Ok(())
@@ -244,19 +236,14 @@ async fn options(browser: &Browser) -> anyhow::Result<()> {
     .await?;
   context
     .route("https://options.test/**", |route| {
-      let from = route.request().headers.get("x-from").cloned().unwrap_or_default();
+      let from = route.request().headers().get("x-from").cloned().unwrap_or_default();
       let body = format!("<!doctype html><title>{from}</title><a href=/next data-qa=next>next</a>");
-      route.fulfill(FulfillResponse {
-        status: 200,
-        body: body.into(),
-        content_type: Some("text/html".into()),
-        ..Default::default()
-      });
+      route.fulfill().body(body).content_type("text/html")
     })
     .await?;
   let page = context.new_page().await?;
   page
-    .route_async("**/slow", |route| async move {
+    .route("**/slow", |route| async move {
       std::future::pending::<()>().await;
       drop(route);
     })
@@ -380,9 +367,7 @@ async fn builders(context: &BrowserContext) -> anyhow::Result<()> {
     .timeout(WAIT)
     .await?;
 
-  page
-    .route("**/taken", |route| route.fulfill(FulfillResponse::text("taken")))
-    .await?;
+  page.route("**/taken", |route| route.fulfill().body("taken")).await?;
   ensure!(answered(&page, "/taken").await? == "taken");
   page.unroute_all().await?;
   ensure!(answered(&page, "/taken").await? == "page");
@@ -431,8 +416,7 @@ async fn verbs(context: &BrowserContext) -> anyhow::Result<()> {
   page.goto(format!("{origin}/")).await?;
   page
     .route("**/changed", |route| {
-      let change = ContinueOverrides::default();
-      route.continue_with(change.with_method("PUT").with_headers([("x-tag", "changed")]));
+      route.continue_route().method("PUT").headers([("x-tag", "changed")])
     })
     .await?;
   let changed = answered(&page, "/changed").await?;
@@ -443,36 +427,37 @@ async fn verbs(context: &BrowserContext) -> anyhow::Result<()> {
 
   page.route("**/passed", Route::continue_route).await?;
   page
-    .route("**/passed", |route| {
-      route.fallback_with(ContinueOverrides::default().with_headers([("x-tag", "passed")]));
-    })
+    .route("**/passed", |route| route.fallback().headers([("x-tag", "passed")]))
     .await?;
   page.route("**/passed", Route::fallback).await?;
   let passed = answered(&page, "/passed").await?;
   ensure!(passed.ends_with("x-tag: passed"), "{passed}");
 
   page
-    .route_async("**/fetched", |route| async move {
-      let fetched = route.fetch().headers([("x-tag", "fetched")]).timeout(WAIT).await;
-      let answer = fetched.and_then(|fetched| FulfillResponse::from_response(&fetched));
-      match answer {
-        Ok(answer) => route.fulfill(answer.with_status(203).with_header("x-seen", "yes")),
-        Err(_) => route.abort(),
-      }
+    .route("**/fetched", |route| async move {
+      let fetched = route.fetch().headers([("x-tag", "fetched")]).timeout(WAIT).await?;
+      let answer = route
+        .fulfill()
+        .header("x-seen", "yes")
+        .header("Content-Type", "text/seen");
+      answer.response(&fetched).status(203).await
     })
     .await?;
-  let (status, seen, body): (u16, String, String) = page
+  let (status, seen, kind, body): (u16, String, String, String) = page
     .evaluate(
       "() => fetch('/fetched').then(async answer =>
-        [answer.status, answer.headers.get('x-seen'), await answer.text()])",
+        [answer.status, answer.headers.get('x-seen'), answer.headers.get('content-type'), await answer.text()])",
     )
     .await?;
-  ensure!((status, seen.as_str()) == (203, "yes"));
+  ensure!(
+    (status, seen.as_str(), kind.as_str()) == (203, "yes", "text/seen"),
+    "{status} {seen} {kind}"
+  );
   ensure!(body.ends_with("x-tag: fetched"), "{body}");
 
   page.route("**/failed", Route::abort).await?;
   page
-    .route("**/blocked", |route| route.abort_with(AbortReason::BlockedByClient))
+    .route("**/blocked", |route| route.abort().reason(AbortReason::BlockedByClient))
     .await?;
   for path in ["/failed", "/blocked"] {
     ensure!(answered(&page, path).await? == "nothing", "{path}");
@@ -492,12 +477,12 @@ async fn types(browser: &Browser) -> anyhow::Result<()> {
   let context = browser.new_context().await?;
   context
     .route(format!("{ORIGIN}/**"), |route| {
-      let answer = if route.request().url.ends_with("/user") {
-        FulfillResponse::text(r#"{ "name": "Ada" }"#).with_status(201)
+      if route.request().url().ends_with("/user") {
+        route.fulfill().status(201).body(r#"{ "name": "Ada" }"#)
       } else {
-        FulfillResponse::html("<iframe srcdoc='<p>first</p>'></iframe><iframe srcdoc='<p>second</p>'></iframe>")
-      };
-      route.fulfill(answer);
+        let frames = "<iframe srcdoc='<p>first</p>'></iframe><iframe srcdoc='<p>second</p>'></iframe>";
+        route.fulfill().content_type("text/html").body(frames)
+      }
     })
     .await?;
   let page = context.new_page().await?;
@@ -543,7 +528,9 @@ async fn types(browser: &Browser) -> anyhow::Result<()> {
 
   let other = browser.new_context().storage_state(&own).await?;
   other
-    .route(format!("{ORIGIN}/**"), |route| route.fulfill(FulfillResponse::html("")))
+    .route(format!("{ORIGIN}/**"), |route| {
+      route.fulfill().content_type("text/html")
+    })
     .await?;
   let copy = other.new_page().await?;
   copy.goto(format!("{ORIGIN}/")).await?;
@@ -797,7 +784,12 @@ async fn page_functions(page: &Page) -> anyhow::Result<()> {
 
   let worker = page.wait_for_event(event::Worker).timeout(WAIT);
   page
-    .evaluate::<()>("() => { window.worker = new Worker('data:text/javascript,self.base = 40'); }")
+    .evaluate::<()>(
+      "() => new Promise(done => {
+        window.worker = new Worker('data:text/javascript,self.base = 40; postMessage(0)');
+        window.worker.onmessage = () => done();
+      })",
+    )
     .await?;
   // The worker is there before its script has run.
   let sum: i32 = worker
@@ -867,18 +859,13 @@ async fn drives(browser: BrowserType) -> anyhow::Result<()> {
   let context = browser.new_context().await?;
   context
     .route(format!("{ORIGIN}/**"), |route| {
-      let page = route.request().url.ends_with(".test/");
-      route.fulfill(FulfillResponse {
-        status: 200,
-        body: if page {
-          "<!doctype html><title>Rust</title>"
-        } else {
-          "page"
-        }
-        .into(),
-        content_type: Some("text/html".into()),
-        ..Default::default()
-      });
+      let page = route.request().url().ends_with(".test/");
+      let body = if page {
+        "<!doctype html><title>Rust</title>"
+      } else {
+        "page"
+      };
+      route.fulfill().content_type("text/html").body(body)
     })
     .await?;
   let (opened, page) = tokio::join!(
@@ -905,6 +892,7 @@ async fn drives(browser: BrowserType) -> anyhow::Result<()> {
     .await
     .map_err(|error| anyhow::anyhow!(error))?;
   Box::pin(ergonomics::strings(&context)).await.context("strings")?;
+  Box::pin(ergonomics::answers(&context)).await.context("answers")?;
   browser.close().await?;
   Ok(())
 }
@@ -930,7 +918,7 @@ async fn a_permission_goes_to_the_origin_named() -> anyhow::Result<()> {
   let browser = chromium().launch().await?;
   let context = browser.new_context().await?;
   context
-    .route("https://*.test/", |route| route.fulfill(FulfillResponse::text("page")))
+    .route("https://*.test/", |route| route.fulfill().body("page"))
     .await?;
   context
     .grant_permissions(["geolocation"])

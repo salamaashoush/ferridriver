@@ -43,50 +43,31 @@ impl Page {
     self.shared.inner.events()
   }
 
-  /// Call `listener` with what each `event` brings. Returns an id for
-  /// [`Self::off`].
+  /// Call `listener` with what each `event` brings. It must not block; an
+  /// async one runs as a task of its own. Returns an id for [`Self::off`].
   ///
   /// ```no_run
   /// # use ferridriver::prelude::*;
   /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// page.on(event::Response, |response| println!("{} {}", response.status(), response.url()));
+  /// page.on(event::Dialog, |dialog| async move { dialog.accept().await });
   /// # Ok(())
   /// # }
   /// ```
-  pub fn on<K: EventKey<PageEvent>>(
+  pub fn on<K: EventKey<PageEvent>, R: crate::handler::Reply<M>, M>(
     &self,
     event: K,
-    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+    listener: impl Fn(K::Payload) -> R + Send + Sync + 'static,
   ) -> crate::events::ListenerId {
     self.lazy_enable_for_event(event.name());
     self.shared.inner.events().on(event, listener)
   }
 
-  /// [`Self::on`] with an async `listener`, each call a task of its own.
-  ///
-  /// ```no_run
-  /// # use ferridriver::prelude::*;
-  /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
-  /// page.on_async(event::Dialog, |dialog| async move {
-  ///   let _ = dialog.accept().await;
-  /// });
-  /// # Ok(())
-  /// # }
-  /// ```
-  pub fn on_async<K: EventKey<PageEvent>, Fut: std::future::Future<Output = ()> + Send + 'static>(
-    &self,
-    event: K,
-    listener: impl Fn(K::Payload) -> Fut + Send + Sync + 'static,
-  ) -> crate::events::ListenerId {
-    self.lazy_enable_for_event(event.name());
-    self.shared.inner.events().on_async(event, listener)
-  }
-
   /// [`Self::on`], for the next `event` alone.
-  pub fn once<K: EventKey<PageEvent>>(
+  pub fn once<K: EventKey<PageEvent>, R: crate::handler::Reply<M>, M>(
     &self,
     event: K,
-    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+    listener: impl Fn(K::Payload) -> R + Send + Sync + 'static,
   ) -> crate::events::ListenerId {
     self.lazy_enable_for_event(event.name());
     self.shared.inner.events().once(event, listener)
@@ -356,20 +337,20 @@ impl Page {
 
   /// Node's `prependListener`: run before every listener already
   /// attached to `event_name`.
-  pub fn prepend_listener<K: EventKey<PageEvent>>(
+  pub fn prepend_listener<K: EventKey<PageEvent>, R: crate::handler::Reply<M>, M>(
     &self,
     event: K,
-    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+    listener: impl Fn(K::Payload) -> R + Send + Sync + 'static,
   ) -> crate::events::ListenerId {
     self.lazy_enable_for_event(event.name());
     self.shared.inner.events().prepend(event, listener)
   }
 
   /// Node's `prependOnceListener`.
-  pub fn prepend_once_listener<K: EventKey<PageEvent>>(
+  pub fn prepend_once_listener<K: EventKey<PageEvent>, R: crate::handler::Reply<M>, M>(
     &self,
     event: K,
-    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+    listener: impl Fn(K::Payload) -> R + Send + Sync + 'static,
   ) -> crate::events::ListenerId {
     self.lazy_enable_for_event(event.name());
     self.shared.inner.events().prepend_once(event, listener)

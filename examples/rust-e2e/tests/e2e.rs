@@ -216,12 +216,21 @@ async fn errors_polling_and_attachments(page: &Page, test_info: &TestInfo) -> fe
   Ok(())
 }
 
-/// Script tags, function waits, and ergonomic `FulfillResponse::json`.
+/// Script tags, function waits, and a route answered with JSON.
 #[ferritest]
 async fn script_tags_function_waits_and_json_fulfill(page: &Page) -> ferridriver_test::Result<()> {
-  let sample = FulfillResponse::json(&json!({ "status": "ok" }))?;
-  assert_eq!(sample.status, 200);
-  assert_eq!(sample.content_type.as_deref(), Some("application/json"));
+  page
+    .route("http://status.test/", |route| {
+      route.fulfill().json(&json!({ "status": "ok" }))
+    })
+    .await?;
+  let answer = page.goto("http://status.test/").await?.context("no response")?;
+  assert_eq!(answer.status(), 200);
+  assert_eq!(
+    answer.header_value("content-type").await?.as_deref(),
+    Some("application/json")
+  );
+  assert_eq!(answer.text().await?, json!({ "status": "ok" }).to_string());
 
   page.goto("data:text/html,<p>ready?</p>").await?;
   page

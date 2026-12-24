@@ -1124,12 +1124,7 @@ mod tests {
         let matcher = ferridriver::url_matcher::UrlMatcher::glob("http://127.0.0.1:47839/").map_err(McpServer::err)?;
         page
           .route(matcher, |route| {
-            route.fulfill(ferridriver::route::FulfillResponse {
-              status: 200,
-              headers: vec![("content-type".to_owned(), "text/html".to_owned())],
-              body: TOOLS.as_bytes().to_vec(),
-              ..Default::default()
-            });
+            route.fulfill().header("content-type", "text/html").body(TOOLS)
           })
           .await
           .map_err(McpServer::err)?;

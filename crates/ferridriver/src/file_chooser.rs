@@ -12,8 +12,8 @@
 //! ```no_run
 //! # use ferridriver::prelude::*;
 //! # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
-//! page.on_async(event::FileChooser, |chooser| async move {
-//!     let _ = chooser.set_files("/tmp/a.txt").await;
+//! page.on(event::FileChooser, |chooser| async move {
+//!     chooser.set_files("/tmp/a.txt").await
 //! });
 //!
 //! let chooser = page.wait_for_event(event::FileChooser).await?;

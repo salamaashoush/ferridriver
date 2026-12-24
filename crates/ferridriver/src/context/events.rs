@@ -56,33 +56,20 @@ impl BrowserContext {
   /// # Ok(())
   /// # }
   /// ```
-  pub fn on<K: crate::event::EventKey<crate::events::ContextEvent>>(
+  pub fn on<K: crate::event::EventKey<crate::events::ContextEvent>, R: crate::handler::Reply<M>, M>(
     &self,
     event: K,
-    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+    listener: impl Fn(K::Payload) -> R + Send + Sync + 'static,
   ) -> crate::events::ListenerId {
     self.lazy_enable_for_event(event.name());
     self.events.on(event, listener)
   }
 
-  /// [`Self::on`] with an async `listener`, each call a task of its own.
-  pub fn on_async<
-    K: crate::event::EventKey<crate::events::ContextEvent>,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
-  >(
-    &self,
-    event: K,
-    listener: impl Fn(K::Payload) -> Fut + Send + Sync + 'static,
-  ) -> crate::events::ListenerId {
-    self.lazy_enable_for_event(event.name());
-    self.events.on_async(event, listener)
-  }
-
   /// [`Self::on`], for the next `event` alone.
-  pub fn once<K: crate::event::EventKey<crate::events::ContextEvent>>(
+  pub fn once<K: crate::event::EventKey<crate::events::ContextEvent>, R: crate::handler::Reply<M>, M>(
     &self,
     event: K,
-    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+    listener: impl Fn(K::Payload) -> R + Send + Sync + 'static,
   ) -> crate::events::ListenerId {
     self.lazy_enable_for_event(event.name());
     self.events.once(event, listener)
@@ -95,20 +82,24 @@ impl BrowserContext {
 
   /// Node's `prependListener`: [`Self::on`], ahead of every listener already
   /// attached to the same event.
-  pub fn prepend_listener<K: crate::event::EventKey<crate::events::ContextEvent>>(
+  pub fn prepend_listener<K: crate::event::EventKey<crate::events::ContextEvent>, R: crate::handler::Reply<M>, M>(
     &self,
     event: K,
-    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+    listener: impl Fn(K::Payload) -> R + Send + Sync + 'static,
   ) -> crate::events::ListenerId {
     self.lazy_enable_for_event(event.name());
     self.events.prepend(event, listener)
   }
 
   /// Node's `prependOnceListener`.
-  pub fn prepend_once_listener<K: crate::event::EventKey<crate::events::ContextEvent>>(
+  pub fn prepend_once_listener<
+    K: crate::event::EventKey<crate::events::ContextEvent>,
+    R: crate::handler::Reply<M>,
+    M,
+  >(
     &self,
     event: K,
-    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+    listener: impl Fn(K::Payload) -> R + Send + Sync + 'static,
   ) -> crate::events::ListenerId {
     self.lazy_enable_for_event(event.name());
     self.events.prepend_once(event, listener)
@@ -654,16 +645,20 @@ impl BrowserContext {
   }
 
   /// Answer the requests to URLs `matcher` takes (a glob, a `Regex` or a
-  /// predicate) with `handler`, which must not block: [`Self::route_async`]
-  /// is for one that waits.
+  /// predicate) with `handler`: a closure that answers with what it calls on
+  /// the [`Route`](crate::route::Route), or an async one. A request whose
+  /// route is dropped goes on as it is.
   ///
   /// ```no_run
   /// # use ferridriver::prelude::*;
   /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
-  /// context.route("**/api/user", |route| {
-  ///   let _ = route.fulfill_json(&serde_json::json!({ "name": "Ada" }));
+  /// context.route("**/api/user", |route| route.fulfill().json(&serde_json::json!({ "name": "Ada" })))
+  ///   .times(1)
+  ///   .await?;
+  /// context.route("**/api/slow", |route| async move {
+  ///   tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+  ///   route.abort().reason(AbortReason::TimedOut).await
   /// })
-  /// .times(1)
   /// .await?;
   /// # Ok(())
   /// # }
@@ -673,30 +668,15 @@ impl BrowserContext {
   ///
   /// As [`Self::add_route`].
   #[track_caller]
-  pub fn route(
+  pub fn route<R: crate::handler::Reply<M>, M>(
     &self,
     matcher: impl Into<crate::url_matcher::UrlMatcher>,
-    handler: impl Fn(crate::route::Route) + Send + Sync + 'static,
+    handler: impl Fn(crate::route::Route) -> R + Send + Sync + 'static,
   ) -> crate::action::Action<'_, crate::options::RouteOptions, crate::disposable::Disposable> {
     let matcher = matcher.into();
+    let handler: crate::route::RouteHandler = Arc::new(move |route| handler(route).finish("route"));
     crate::action::Action::new(move |options: crate::options::RouteOptions| {
-      Box::pin(self.add_route(matcher, Arc::new(handler), options.times))
-    })
-  }
-
-  /// [`Self::route`] with an async `handler`, each request a task of its own.
-  ///
-  /// # Errors
-  ///
-  /// As [`Self::add_route`].
-  #[track_caller]
-  pub fn route_async<Fut: std::future::Future<Output = ()> + Send + 'static>(
-    &self,
-    matcher: impl Into<crate::url_matcher::UrlMatcher>,
-    handler: impl Fn(crate::route::Route) -> Fut + Send + Sync + 'static,
-  ) -> crate::action::Action<'_, crate::options::RouteOptions, crate::disposable::Disposable> {
-    self.route(matcher, move |route| {
-      tokio::spawn(handler(route));
+      Box::pin(self.add_route(matcher, handler, options.times))
     })
   }
 

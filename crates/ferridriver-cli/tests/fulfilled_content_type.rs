@@ -1,10 +1,11 @@
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
+use ferridriver::Action;
 use ferridriver::BrowserType;
 use ferridriver::options::LaunchOptions;
 use ferridriver::protocol::SerializedArgument;
-use ferridriver::route::{FulfillResponse, Route};
+use ferridriver::route::{FulfillOptions, Route};
 
 const HUNG: Duration = Duration::from_secs(120);
 
@@ -16,15 +17,16 @@ const SHEET: &str = "#mark { color: rgb(1, 2, 3); }";
 
 const READING: &str = "() => [document.contentType, document.getElementById('mark')?.textContent ?? null, document.getElementById('mark') ? getComputedStyle(document.getElementById('mark')).color : null]";
 
-fn serving(document_type: &'static str, sheet_type: &'static str) -> impl Fn(Route) + Send + Sync {
+fn serving(
+  document_type: &'static str,
+  sheet_type: &'static str,
+) -> impl Fn(Route) -> Action<'static, FulfillOptions, ()> + Send + Sync {
   move |route| {
-    let sheet = route.request().url.ends_with("/sheet.css");
-    route.fulfill(FulfillResponse {
-      status: 200,
-      headers: Vec::new(),
-      body: if sheet { SHEET } else { DOCUMENT }.as_bytes().to_vec(),
-      content_type: Some(if sheet { sheet_type } else { document_type }.to_string()),
-    });
+    let sheet = route.request().url().ends_with("/sheet.css");
+    route
+      .fulfill()
+      .body(if sheet { SHEET } else { DOCUMENT })
+      .content_type(if sheet { sheet_type } else { document_type })
   }
 }
 

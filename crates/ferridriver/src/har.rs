@@ -160,7 +160,7 @@ pub fn route_handler_from_file(path: &std::path::Path, not_found: HarNotFound) -
   });
 
   Ok(Arc::new(move |route| {
-    let req = route.request();
+    let req = route.intercepted();
     let method = req.method.to_ascii_uppercase();
     let url = req.url.clone();
     let hit = entries
@@ -168,10 +168,10 @@ pub fn route_handler_from_file(path: &std::path::Path, not_found: HarNotFound) -
       .find(|e| e.method == method && e.url == url)
       .or_else(|| entries.iter().find(|e| e.url == url));
     match hit {
-      Some(rec) => route.fulfill(rec.response.clone()),
+      Some(rec) => route.answer(rec.response.clone()),
       None => match not_found {
-        HarNotFound::Abort => route.abort(),
-        HarNotFound::Fallback => route.fallback(),
+        HarNotFound::Abort => route.answer(crate::route::AbortReason::Failed),
+        HarNotFound::Fallback => route.answer(crate::route::RouteAction::pass()),
       },
     }
   }))

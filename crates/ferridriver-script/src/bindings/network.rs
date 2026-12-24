@@ -907,7 +907,7 @@ impl RouteJs {
       }
     }
     let response = opts.resolve().await.into_js_with(&ctx)?;
-    self.answer(&ctx)?.fulfill(response);
+    self.answer(&ctx)?.answer(response);
     Ok(())
   }
 
@@ -956,7 +956,7 @@ impl RouteJs {
       let route = route
         .as_ref()
         .ok_or_else(|| throw_named(&ctx, "Error", ferridriver::route::ALREADY_HANDLED))?;
-      (route.request().clone(), route.fetch_client().into_js_with(&ctx)?)
+      (route.intercepted().clone(), route.fetch_client().into_js_with(&ctx)?)
     };
     let response = request
       .fetch_through(&client, fetch, Some(guard))
@@ -978,7 +978,9 @@ impl RouteJs {
     options: rquickjs::function::Opt<Value<'js>>,
   ) -> rquickjs::Result<rquickjs::Promise<'js>> {
     let answered = overrides(&ctx, &options).and_then(|overrides| {
-      self.answer(&ctx)?.continue_with(overrides);
+      self
+        .answer(&ctx)?
+        .answer(ferridriver::route::RouteAction::Continue(overrides));
       Ok(())
     });
     settled_promise(&ctx, answered)
@@ -997,7 +999,9 @@ impl RouteJs {
     options: rquickjs::function::Opt<Value<'js>>,
   ) -> rquickjs::Result<rquickjs::Promise<'js>> {
     let answered = overrides(&ctx, &options).and_then(|overrides| {
-      self.answer(&ctx)?.fallback_with(overrides);
+      self
+        .answer(&ctx)?
+        .answer(ferridriver::route::RouteAction::Fallback(overrides));
       Ok(())
     });
     settled_promise(&ctx, answered)

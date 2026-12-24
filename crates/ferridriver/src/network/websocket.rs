@@ -149,19 +149,19 @@ impl WebSocket {
   /// # Ok(())
   /// # }
   /// ```
-  pub fn on<K: EventKey<WebSocketEvent>>(
+  pub fn on<K: EventKey<WebSocketEvent>, R: crate::handler::Reply<M>, M>(
     &self,
     event: K,
-    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+    listener: impl Fn(K::Payload) -> R + Send + Sync + 'static,
   ) -> ListenerId {
     self.inner.events.on(event, listener)
   }
 
   /// [`Self::on`], for the next `event` alone.
-  pub fn once<K: EventKey<WebSocketEvent>>(
+  pub fn once<K: EventKey<WebSocketEvent>, R: crate::handler::Reply<M>, M>(
     &self,
     event: K,
-    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+    listener: impl Fn(K::Payload) -> R + Send + Sync + 'static,
   ) -> ListenerId {
     self.inner.events.once(event, listener)
   }

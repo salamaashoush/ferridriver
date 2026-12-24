@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::step::StepError;
 use crate::world::BrowserWorld;
-use ferridriver::route::{FulfillResponse, InterceptedRequest};
+use ferridriver::route::InterceptedRequest;
 use ferridriver::url_matcher::UrlMatcher;
 use ferridriver_bdd_macros::{given, then, when};
 use ferridriver_test::expect::expect_poll;
@@ -89,12 +89,11 @@ async fn mock_fixture_route(
   world
     .page()?
     .route(matcher, move |route| {
-      route.fulfill(FulfillResponse {
-        status,
-        body: body.clone(),
-        content_type: Some(content_type.clone()),
-        ..FulfillResponse::default()
-      });
+      route
+        .fulfill()
+        .status(status)
+        .body(body.clone())
+        .content_type(content_type.as_str())
     })
     .await
     .map_err(|e| StepError::wrap(format!("mock with fixture \"{fixture_path}\""), &e))?;
@@ -120,11 +119,7 @@ async fn mock_with_status_and_body(world: &mut BrowserWorld, pattern: String, st
   world
     .page()?
     .route(matcher, move |route| {
-      route.fulfill(FulfillResponse {
-        status,
-        body: body_bytes.clone(),
-        ..FulfillResponse::default()
-      });
+      route.fulfill().status(status).body(body_bytes.clone())
     })
     .await
     .map_err(|e| StepError::wrap(format!("mock requests to \"{pattern}\""), &e))?;
@@ -138,12 +133,10 @@ async fn mock_with_json(world: &mut BrowserWorld, pattern: String, json_body: St
   world
     .page()?
     .route(matcher, move |route| {
-      route.fulfill(FulfillResponse {
-        status: 200,
-        body: body_bytes.clone(),
-        content_type: Some("application/json".to_string()),
-        ..FulfillResponse::default()
-      });
+      route
+        .fulfill()
+        .body(body_bytes.clone())
+        .content_type("application/json")
     })
     .await
     .map_err(|e| StepError::wrap(format!("mock JSON requests to \"{pattern}\""), &e))?;
@@ -167,7 +160,7 @@ async fn block_requests(world: &mut BrowserWorld, pattern: String) {
   world
     .page()?
     .route(matcher, |route| {
-      route.abort_with(ferridriver::route::AbortReason::BlockedByClient);
+      route.abort().reason(ferridriver::route::AbortReason::BlockedByClient)
     })
     .await
     .map_err(|e| StepError::wrap(format!("block requests to \"{pattern}\""), &e))?;
@@ -181,8 +174,8 @@ async fn intercept_requests(world: &mut BrowserWorld, pattern: String) {
   world
     .page()?
     .route(matcher, move |route| {
-      tracker.push(route.request().clone());
-      route.continue_route();
+      tracker.push(route.intercepted().clone());
+      route.continue_route()
     })
     .await
     .map_err(|e| StepError::wrap(format!("intercept requests to \"{pattern}\""), &e))?;

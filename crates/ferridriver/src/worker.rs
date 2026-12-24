@@ -151,28 +151,19 @@ impl Worker {
   /// # Ok(())
   /// # }
   /// ```
-  pub fn on<K: EventKey<WorkerEvent>>(
+  pub fn on<K: EventKey<WorkerEvent>, R: crate::handler::Reply<M>, M>(
     &self,
     event: K,
-    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+    listener: impl Fn(K::Payload) -> R + Send + Sync + 'static,
   ) -> ListenerId {
     self.inner.events.on(event, listener)
   }
 
-  /// [`Self::on`] with an async `listener`, each call a task of its own.
-  pub fn on_async<K: EventKey<WorkerEvent>, Fut: std::future::Future<Output = ()> + Send + 'static>(
-    &self,
-    event: K,
-    listener: impl Fn(K::Payload) -> Fut + Send + Sync + 'static,
-  ) -> ListenerId {
-    self.inner.events.on_async(event, listener)
-  }
-
   /// [`Self::on`], for the next `event` alone.
-  pub fn once<K: EventKey<WorkerEvent>>(
+  pub fn once<K: EventKey<WorkerEvent>, R: crate::handler::Reply<M>, M>(
     &self,
     event: K,
-    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+    listener: impl Fn(K::Payload) -> R + Send + Sync + 'static,
   ) -> ListenerId {
     self.inner.events.once(event, listener)
   }

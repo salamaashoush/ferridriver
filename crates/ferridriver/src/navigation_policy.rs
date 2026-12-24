@@ -755,12 +755,12 @@ pub fn build_navigation_policy_routes(policy: NavigationPolicy) -> [crate::route
   let make_handler = |policy: std::sync::Arc<NavigationPolicy>| -> crate::route::RouteHandler {
     std::sync::Arc::new(move |route: crate::route::Route| {
       let policy = std::sync::Arc::clone(&policy);
-      let url = route.request().url.clone();
+      let url = route.intercepted().url.clone();
       match tokio::runtime::Handle::try_current() {
         Ok(handle) => {
           handle.spawn(async move {
             match policy.check_url_async(&url).await {
-              Ok(()) => route.fallback(),
+              Ok(()) => route.answer(crate::route::RouteAction::pass()),
               Err(blocked) => {
                 tracing::warn!(
                   target: "ferridriver::navigation_policy",
@@ -768,14 +768,14 @@ pub fn build_navigation_policy_routes(policy: NavigationPolicy) -> [crate::route
                   reason = %blocked.reason,
                   "request blocked by BrowserContext NavigationPolicy"
                 );
-                route.abort_with(crate::route::AbortReason::BlockedByClient);
+                route.answer(crate::route::AbortReason::BlockedByClient);
               },
             }
           });
         },
         Err(_) => match policy.check_url(&url) {
-          Ok(()) => route.fallback(),
-          Err(_) => route.abort_with(crate::route::AbortReason::BlockedByClient),
+          Ok(()) => route.answer(crate::route::RouteAction::pass()),
+          Err(_) => route.answer(crate::route::AbortReason::BlockedByClient),
         },
       }
     })
@@ -1077,10 +1077,10 @@ mod tests {
     let evil_rewrite = RegisteredRoute::new(
       UrlMatcher::any(),
       Arc::new(|route| {
-        route.continue_with(ContinueOverrides {
+        route.answer(crate::route::RouteAction::Continue(ContinueOverrides {
           url: Some("https://169.254.169.254/latest/meta-data/".to_owned()),
           ..Default::default()
-        });
+        }));
       }),
       None,
     );

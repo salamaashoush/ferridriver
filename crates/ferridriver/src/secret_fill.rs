@@ -785,14 +785,14 @@ pub fn build_secret_headers_route(store: Arc<ScopedSecretStore>) -> Option<Regis
       .collect(),
   );
   let handler: RouteHandler = Arc::new(move |route| {
-    let req = route.request();
+    let req = route.intercepted();
     let injected = store.headers_for_request(&req.url, &req.method);
     let had_bound_header = req
       .headers
       .iter()
       .any(|(k, _)| bound_header_names.iter().any(|bound| bound.eq_ignore_ascii_case(k)));
     if injected.is_empty() && !had_bound_header {
-      route.fallback();
+      route.answer(crate::route::RouteAction::pass());
       return;
     }
     let mut headers: Vec<(String, String)> = req
@@ -802,10 +802,10 @@ pub fn build_secret_headers_route(store: Arc<ScopedSecretStore>) -> Option<Regis
       .map(|(k, v)| (k.clone(), v.clone()))
       .collect();
     headers.extend(injected);
-    route.fallback_with(ContinueOverrides {
+    route.answer(crate::route::RouteAction::Fallback(ContinueOverrides {
       headers: Some(headers),
       ..Default::default()
-    });
+    }));
   });
   Some(RegisteredRoute::internal_egress(UrlMatcher::any(), handler))
 }
@@ -1492,10 +1492,10 @@ mod tests {
     let user_route = RegisteredRoute::new(
       UrlMatcher::any(),
       Arc::new(move |route| {
-        if route.request().header("authorization").is_some() {
+        if route.intercepted().header("authorization").is_some() {
           seen_flag.store(true, Ordering::SeqCst);
         }
-        route.continue_route();
+        route.answer(crate::route::RouteAction::go());
       }),
       None,
     );

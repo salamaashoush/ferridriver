@@ -48,3 +48,50 @@ pub(crate) async fn results(page: &Page) -> Result<(), Box<dyn std::error::Error
   }
   Ok(())
 }
+
+/// A handler answers with nothing, an action or a future, and what goes wrong
+/// in a route leaves the request to the network.
+pub(crate) async fn answers(context: &BrowserContext) -> anyhow::Result<()> {
+  let page = context.new_page().await?;
+  page.goto(format!("{ORIGIN}/")).await?;
+  let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+  page
+    .route("**/held", move |route| {
+      let _ = tell.send(route);
+    })
+    .await?;
+  page
+    .route("**/broken", |route| async move {
+      std::fs::read("/no/such/file")?;
+      route.abort().await
+    })
+    .await?;
+  page
+    .route("**/both", |route| route.fulfill().body("text").json("json"))
+    .await?;
+  let held = page.evaluate::<String>("() => fetch('/held').then(answer => answer.text())");
+  let answer = async {
+    let route = told.recv().await.ok_or(FerriError::NotConnected)?;
+    let request = route_of(&route);
+    route.fulfill().body(request).await
+  };
+  let (held, answered) = tokio::join!(held.into_future(), answer);
+  answered?;
+  ensure!(held? == "GET /held");
+  // There is no such host for the request to go on to.
+  for path in ["/broken", "/both"] {
+    let body = crate::answered(&page, path).await?;
+    ensure!(body == "nothing", "{path} read {body:?}");
+  }
+
+  page.once(event::Dialog, |dialog| async move { dialog.accept().await });
+  ensure!(page.evaluate::<bool>("() => confirm('Sure?')").await?);
+  page.close().await?;
+  Ok(())
+}
+
+fn route_of(route: &Route) -> String {
+  let request = route.request();
+  let path = request.url().rsplit('/').next().unwrap_or_default();
+  format!("{} /{path}", request.method())
+}

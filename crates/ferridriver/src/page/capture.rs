@@ -803,7 +803,7 @@ impl Page {
     }
     let matcher = crate::url_matcher::UrlMatcher::glob(format!("{origin}/**"))?;
     let handler: crate::route::RouteHandler = Arc::new(|route| {
-      route.fulfill(crate::route::FulfillResponse {
+      route.answer(crate::route::FulfillResponse {
         status: 200,
         content_type: Some("text/html".into()),
         body: b"<!doctype html><html></html>".to_vec(),

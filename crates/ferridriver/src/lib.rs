@@ -72,6 +72,7 @@ pub mod expect;
 pub mod extension;
 pub mod file_chooser;
 pub mod frame;
+pub mod handler;
 pub(crate) use ferridriver_driver::frame_cache;
 pub mod har;
 pub mod heal;
@@ -166,7 +167,7 @@ pub mod prelude {
     ViewportOption, WaitState,
   };
   pub use crate::page::Page;
-  pub use crate::route::{AbortReason, ContinueOverrides, FulfillResponse, Route};
+  pub use crate::route::{AbortReason, Route};
   pub use crate::url_matcher::UrlMatcher;
   pub use crate::web_error::WebError;
   pub use crate::web_socket_route::{WebSocketRoute, WsMessage};

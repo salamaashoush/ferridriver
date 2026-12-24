@@ -13,8 +13,8 @@
 //! ```no_run
 //! # use ferridriver::prelude::*;
 //! # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
-//! page.on_async(event::Download, |download| async move {
-//!     let _ = download.save_as("/tmp/saved.bin").await;
+//! page.on(event::Download, |download| async move {
+//!     download.save_as("/tmp/saved.bin").await
 //! });
 //!
 //! let download = page.wait_for_event(event::Download).await?;
