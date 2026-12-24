@@ -123,14 +123,14 @@ impl Page {
     self.inner.opener().map(crate::identity::PageObject)
   }
 
-  #[napi(js_name = "context")]
-  pub fn context(&self) -> Result<crate::context::BrowserContext> {
+  #[napi(js_name = "context", ts_return_type = "BrowserContext")]
+  pub fn context(&self) -> Result<crate::identity::ContextObject> {
     let ctx = self
       .inner
       .context()
       .cloned()
       .ok_or_else(|| napi::Error::from_reason("page has no associated browser context"))?;
-    Ok(crate::context::BrowserContext::wrap(ctx))
+    Ok(crate::identity::ContextObject(ctx))
   }
 
   /// Playwright: `page.request` — the owning context's context-bound

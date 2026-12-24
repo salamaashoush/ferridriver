@@ -1,6 +1,5 @@
 //! Context-level event arguments, callback dispatch, and `BindingSource` conversion.
 
-use super::BrowserContext;
 use napi::Result;
 
 /// Playwright's `BindingSource` for an `exposeBinding` callback
@@ -17,7 +16,7 @@ impl napi::bindgen_prelude::ToNapiValue for BindingSourceJs {
     let js_env = napi::Env::from_raw(env);
     let mut object = napi::bindgen_prelude::Object::new(&js_env)?;
     if let Some(context) = val.0.live_context() {
-      object.set("context", BrowserContext::wrap(context))?;
+      object.set("context", crate::identity::ContextObject(context))?;
     }
     if let Some(page) = val.0.live_page() {
       object.set("page", crate::identity::PageObject(page))?;
@@ -102,7 +101,9 @@ impl napi::bindgen_prelude::ToNapiValue for ContextEventArg {
         crate::identity::WorkerObject::to_napi_value(env, crate::identity::WorkerObject(worker))
       },
       // SAFETY: `env` is the live environment napi-rs handed this conversion.
-      ContextEventArg::Context(context) => unsafe { BrowserContext::to_napi_value(env, BrowserContext::wrap(context)) },
+      ContextEventArg::Context(context) => unsafe {
+        crate::identity::ContextObject::to_napi_value(env, crate::identity::ContextObject(context))
+      },
     }
   }
 }

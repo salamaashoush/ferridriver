@@ -1,20 +1,22 @@
-//! One JS object per page and per frame, as Playwright's channel owners
+//! One JS object per context, page and frame, as Playwright's channel owners
 //! give: `page.mainFrame() === page.frames()[0]`, and `frame.page()` is
 //! the page the frame came from. Every binding that hands a page or a
 //! frame to script goes through here.
 
 use std::cell::RefCell;
 
-use ferridriver::{Frame, Page};
+use ferridriver::{BrowserContext, Frame, Page};
 use rquickjs::{Class, Ctx, JsLifetime, Persistent};
 
 use crate::bindings::android::AndroidDeviceJs;
+use crate::bindings::context::BrowserContextJs;
 use crate::bindings::dialog::DialogJs;
 use crate::bindings::frame::FrameJs;
 use crate::bindings::page::PageJs;
 
 #[derive(Default)]
 struct Wrappers {
+  contexts: Vec<(BrowserContext, Persistent<Class<'static, BrowserContextJs>>)>,
   pages: Vec<(Page, Persistent<Class<'static, PageJs>>)>,
   frames: Vec<(Frame, Persistent<Class<'static, FrameJs>>)>,
   dialogs: Vec<(ferridriver::dialog::Dialog, Persistent<Class<'static, DialogJs>>)>,
@@ -32,6 +34,7 @@ impl Wrappers {
   /// Forget closed pages and detached frames, whose objects script can
   /// still hold but no binding will hand out again.
   fn prune(&mut self) {
+    self.contexts.retain(|(context, _)| !context.is_closed());
     self.pages.retain(|(page, _)| !page.is_closed());
     self.workers.retain(|(worker, _)| !worker.is_closed());
     self.android_devices.retain(|(device, _)| !device.is_closed());
@@ -84,6 +87,29 @@ pub(crate) fn android_device_object<'js>(
   with_wrappers(ctx, |w| {
     w.prune();
     w.android_devices.push((device, saved));
+  });
+  Ok(object)
+}
+
+/// The context's object, made on first sight.
+pub(crate) fn context_object<'js>(
+  ctx: &Ctx<'js>,
+  context: BrowserContext,
+) -> rquickjs::Result<Class<'js, BrowserContextJs>> {
+  let known = with_wrappers(ctx, |w| {
+    w.contexts
+      .iter()
+      .find(|(known, _)| *known == context)
+      .map(|(_, object)| object.clone())
+  });
+  if let Some(object) = known {
+    return object.restore(ctx);
+  }
+  let object = Class::instance(ctx.clone(), BrowserContextJs::new(std::sync::Arc::new(context.clone())))?;
+  let saved = Persistent::save(ctx, object.clone());
+  with_wrappers(ctx, |w| {
+    w.prune();
+    w.contexts.push((context, saved));
   });
   Ok(object)
 }

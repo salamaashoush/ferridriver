@@ -947,11 +947,14 @@ impl AndroidDevice {
   /// & { pkg?: string, args?: string[] }): Promise<BrowserContext>`. The
   /// browser `pkg`, `com.android.chrome` when absent, started afresh, and
   /// its context: the one the device has.
-  #[napi(ts_args_type = "options?: Parameters<Browser['newContext']>[0] & { pkg?: string, args?: string[] }")]
+  #[napi(
+    ts_args_type = "options?: Parameters<Browser['newContext']>[0] & { pkg?: string, args?: string[] }",
+    ts_return_type = "Promise<BrowserContext>"
+  )]
   pub async fn launch_browser(
     &self,
     options: Option<AndroidLaunchBrowserOptions>,
-  ) -> Result<crate::context::BrowserContext> {
+  ) -> Result<crate::identity::ContextObject> {
     let (pkg, args, mut context) = match options {
       Some(options) => (options.pkg, options.args, options.context.into_core()?),
       None => (None, Vec::new(), ferridriver::options::BrowserContextOptions::default()),
@@ -968,7 +971,7 @@ impl AndroidDevice {
       })
       .await
       .into_napi()?;
-    Ok(crate::context::BrowserContext::wrap(context))
+    Ok(crate::identity::ContextObject(context))
   }
 
   /// Playwright: `androidDevice.close(): Promise<void>`.

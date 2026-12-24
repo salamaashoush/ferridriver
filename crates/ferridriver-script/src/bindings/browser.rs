@@ -17,7 +17,6 @@ use ferridriver::Browser;
 use rquickjs::function::{Opt, This};
 use rquickjs::{Ctx, JsLifetime, Value, class::Class, class::Trace};
 
-use super::context::BrowserContextJs;
 use crate::bindings::convert::FerriResultCtxExt;
 use crate::bindings::convert::serde_from_js;
 use crate::bindings::convert::throw_named;
@@ -56,17 +55,9 @@ crate::bindings::macros::qjs_impl! {
   #[qjs(rename = "newContext")]
   pub async fn new_context<'js>(&self, ctx: Ctx<'js>, options: Opt<Value<'js>>) -> rquickjs::Result<Value<'js>> {
     let core_opts = context_options(&ctx, options)?;
-    let ctx_ref = Arc::new(
-      self
-        .inner
-        .new_context()
-        .maybe_options(core_opts)
-        .await
-        .into_js_with(&ctx)?,
-    );
-    let wrapper = BrowserContextJs::new(ctx_ref);
-    let instance = Class::instance(ctx.clone(), wrapper)?;
-    rquickjs::IntoJs::into_js(instance, &ctx)
+    let context = self.inner.new_context().maybe_options(core_opts).await;
+    let context = context.into_js_with(&ctx)?;
+    rquickjs::IntoJs::into_js(crate::bindings::identity::context_object(&ctx, context)?, &ctx)
   }
 
   /// Playwright: `browser.version()` —
@@ -225,9 +216,7 @@ crate::bindings::macros::qjs_impl! {
     let contexts = self.inner.contexts();
     let arr = rquickjs::Array::new(ctx.clone())?;
     for (i, c) in contexts.into_iter().enumerate() {
-      let wrapper = BrowserContextJs::new(std::sync::Arc::new(c));
-      let instance = Class::instance(ctx.clone(), wrapper)?;
-      arr.set(i, instance)?;
+      arr.set(i, crate::bindings::identity::context_object(&ctx, c)?)?;
     }
     rquickjs::IntoJs::into_js(arr, &ctx)
   }
@@ -800,10 +789,9 @@ async fn drain_browser_event_pump(ctx: &Ctx<'_>) {
 /// The class instance a browser event hands its listener.
 fn browser_event_to_js<'js>(ctx: &Ctx<'js>, event: ferridriver::events::BrowserEvent) -> rquickjs::Result<Value<'js>> {
   match event {
-    ferridriver::events::BrowserEvent::Context(context) => rquickjs::IntoJs::into_js(
-      Class::instance(ctx.clone(), BrowserContextJs::new(Arc::new(context)))?,
-      ctx,
-    ),
+    ferridriver::events::BrowserEvent::Context(context) => {
+      rquickjs::IntoJs::into_js(crate::bindings::identity::context_object(ctx, context)?, ctx)
+    },
     ferridriver::events::BrowserEvent::Disconnected(browser) => {
       rquickjs::IntoJs::into_js(Class::instance(ctx.clone(), BrowserJs::new(Arc::new(browser)))?, ctx)
     },

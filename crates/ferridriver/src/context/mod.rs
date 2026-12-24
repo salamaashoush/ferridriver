@@ -293,6 +293,7 @@ use crate::state::BrowserState;
 
 /// Handle to a browser context. Created by `Browser::new_context()` / `default_context()`.
 /// Provides the Playwright-compatible context API by delegating to `BrowserState`.
+/// Two handles are equal when they are of the same context.
 #[derive(Clone)]
 pub struct BrowserContext {
   pub(crate) state: Arc<RwLock<BrowserState>>,
@@ -338,6 +339,14 @@ pub struct BrowserContext {
   /// awaits or finds it free.
   pages: Arc<std::sync::OnceLock<crate::state::ContextPages>>,
 }
+
+impl PartialEq for BrowserContext {
+  fn eq(&self, other: &Self) -> bool {
+    self.key == other.key && Arc::ptr_eq(&self.state, &other.state)
+  }
+}
+
+impl Eq for BrowserContext {}
 
 impl std::fmt::Debug for BrowserContext {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

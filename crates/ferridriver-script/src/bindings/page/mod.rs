@@ -675,9 +675,7 @@ crate::bindings::macros::qjs_impl! {
     let Some(cref) = self.inner.context() else {
       return Ok(rquickjs::Value::new_null(ctx));
     };
-    let wrapper = crate::bindings::context::BrowserContextJs::new(std::sync::Arc::new(cref.clone()));
-    let instance = rquickjs::class::Class::instance(ctx.clone(), wrapper)?;
-    rquickjs::IntoJs::into_js(instance, &ctx)
+    rquickjs::IntoJs::into_js(crate::bindings::identity::context_object(&ctx, cref.clone())?, &ctx)
   }
 
   /// Playwright: `page.opener(): Promise<null | Page>` — the page that

@@ -37,6 +37,20 @@ describe('browser.newPage', () => {
     }
   });
 
+  test('a context is one object wherever it is handed out', async ({ browser, context, page }) => {
+    expect(page.context()).toBe(context);
+    expect(page.context()).toBe(page.context());
+    expect(browser.contexts().filter(known => known === context)).toHaveLength(1);
+
+    const announced = browser.waitForEvent('context');
+    const made = await browser.newContext();
+    expect(await announced).toBe(made);
+    const closed = made.waitForEvent('close');
+    await made.close();
+    expect(await closed).toBe(made);
+    expect(browser.contexts().includes(made)).toBe(false);
+  });
+
   test('closing the page closes its context', async ({ browser }) => {
     const page = await browser.newPage();
     const context = page.context();

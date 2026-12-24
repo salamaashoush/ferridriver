@@ -83,7 +83,7 @@ impl napi::bindgen_prelude::ToNapiValue for BrowserEventArg {
     match val {
       // SAFETY: `env` is the live environment napi-rs handed this conversion.
       BrowserEventArg::Context(context) => unsafe {
-        crate::context::BrowserContext::to_napi_value(env, crate::context::BrowserContext::wrap(context))
+        crate::identity::ContextObject::to_napi_value(env, crate::identity::ContextObject(context))
       },
       // SAFETY: `env` is the live environment napi-rs handed this conversion.
       BrowserEventArg::Browser(browser) => unsafe { Browser::to_napi_value(env, Browser::wrap(browser)) },
@@ -191,7 +191,8 @@ impl Browser {
   /// Playwright's exact string-literal unions (e.g. `colorScheme:
   /// 'light' | 'dark' | 'no-preference' | null`) — napi-rs's default
   /// inference would widen them to `string`.
-  #[napi(ts_args_type = "options?: {
+  #[napi(
+    ts_args_type = "options?: {
     acceptDownloads?: boolean;
     baseURL?: string;
     bypassCSP?: boolean;
@@ -228,11 +229,13 @@ impl Browser {
      * exposed as this explicit boolean. Defaults to `false`.
      */
     disableViewport?: boolean;
-  }")]
+  }",
+    ts_return_type = "BrowserContext"
+  )]
   pub fn new_context(
     &self,
     options: Option<crate::context::NapiBrowserContextOptions>,
-  ) -> Result<crate::context::BrowserContext> {
+  ) -> Result<crate::identity::ContextObject> {
     let core = options
       .map(crate::context::NapiBrowserContextOptions::into_core)
       .transpose()?;
@@ -242,13 +245,13 @@ impl Browser {
       self.inner.new_context().maybe_options(core),
     ))
     .into_napi()?;
-    Ok(crate::context::BrowserContext::wrap(ctx))
+    Ok(crate::identity::ContextObject(ctx))
   }
 
   /// Get the default browser context.
-  #[napi]
-  pub fn default_context(&self) -> crate::context::BrowserContext {
-    crate::context::BrowserContext::wrap(self.inner.default_context())
+  #[napi(ts_return_type = "BrowserContext")]
+  pub fn default_context(&self) -> crate::identity::ContextObject {
+    crate::identity::ContextObject(self.inner.default_context())
   }
 
   /// Wait for a browser-level event. Playwright:
@@ -283,13 +286,13 @@ impl Browser {
 
   /// List all browser contexts. Sync — mirrors Playwright's
   /// `browser.contexts(): BrowserContext[]`.
-  #[napi]
-  pub fn contexts(&self) -> Vec<crate::context::BrowserContext> {
+  #[napi(ts_return_type = "Array<BrowserContext>")]
+  pub fn contexts(&self) -> Vec<crate::identity::ContextObject> {
     self
       .inner
       .contexts()
       .into_iter()
-      .map(crate::context::BrowserContext::wrap)
+      .map(crate::identity::ContextObject)
       .collect()
   }
 

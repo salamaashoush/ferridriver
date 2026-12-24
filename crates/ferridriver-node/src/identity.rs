@@ -1,4 +1,4 @@
-//! One JS object per page, frame and dialog, as Playwright's channel
+//! One JS object per context, page, frame and dialog, as Playwright's channel
 //! owners give: `page.mainFrame() === page.frames()[0]`, and the `Page` a
 //! frame reports is the one whose listeners and mouse state the caller
 //! set up. Bindings return [`PageObject`] / [`FrameObject`] /
@@ -18,6 +18,7 @@ use napi::bindgen_prelude::{JavaScriptClassExt, Reference, ToNapiValue, TypeName
 use napi::{Env, sys};
 
 use crate::android::{AndroidDevice, AndroidWebView};
+use crate::context::BrowserContext;
 use crate::dialog::Dialog;
 use crate::frame::Frame;
 use crate::page::Page;
@@ -65,6 +66,7 @@ impl<K, T: 'static> Cache<K, T> {
 }
 
 thread_local! {
+  static CONTEXTS: RefCell<Cache<ferridriver::BrowserContext, BrowserContext>> = const { RefCell::new(Cache::new()) };
   static PAGES: RefCell<Cache<ferridriver::Page, Page>> = const { RefCell::new(Cache::new()) };
   static FRAMES: RefCell<Cache<ferridriver::Frame, Frame>> = const { RefCell::new(Cache::new()) };
   static DIALOGS: RefCell<Cache<ferridriver::dialog::Dialog, Dialog>> = const { RefCell::new(Cache::new()) };
@@ -77,6 +79,41 @@ thread_local! {
 
 /// A page on its way to JS, as the object that already stands for it.
 pub struct PageObject(pub ferridriver::Page);
+
+/// A context on its way to JS, as the object that already stands for it.
+pub struct ContextObject(pub ferridriver::BrowserContext);
+
+#[expect(unsafe_code, reason = "napi-rs declares ToNapiValue::to_napi_value unsafe")]
+impl ToNapiValue for ContextObject {
+  unsafe fn to_napi_value(env: sys::napi_env, val: Self) -> napi::Result<sys::napi_value> {
+    let js_env = Env::from_raw(env);
+    let found = CONTEXTS.with(|contexts| contexts.borrow().find(js_env, |context| *context == val.0))?;
+    let reference = if let Some(reference) = found {
+      reference
+    } else {
+      let reference = BrowserContext::wrap(val.0.clone()).into_reference(js_env)?;
+      CONTEXTS.with(|contexts| {
+        let mut contexts = contexts.borrow_mut();
+        contexts.retain(|context| !context.is_closed());
+        contexts.insert(js_env, val.0, &reference)
+      })?;
+      reference
+    };
+    // SAFETY: `env` is the live environment napi-rs handed this conversion,
+    // and `reference` was cloned or created against it on this thread.
+    unsafe { Reference::to_napi_value(env, reference) }
+  }
+}
+
+impl TypeName for ContextObject {
+  fn type_name() -> &'static str {
+    "BrowserContext"
+  }
+
+  fn value_type() -> ValueType {
+    ValueType::Object
+  }
+}
 
 /// A frame on its way to JS, as the object that already stands for it.
 pub struct FrameObject(pub ferridriver::Frame);

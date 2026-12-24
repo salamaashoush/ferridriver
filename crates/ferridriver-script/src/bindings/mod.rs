@@ -241,7 +241,7 @@ pub fn install_browser_context_on<'js>(
   target: &rquickjs::Object<'js>,
   bcx: Arc<ferridriver::context::BrowserContext>,
 ) -> rquickjs::Result<()> {
-  let js_bcx = Class::instance(ctx.clone(), BrowserContextJs::new(bcx))?;
+  let js_bcx = crate::bindings::identity::context_object(ctx, Arc::unwrap_or_clone(bcx))?;
   target.set("context", js_bcx)?;
   Ok(())
 }

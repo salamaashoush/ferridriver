@@ -84,7 +84,8 @@ impl BrowserType {
   /// [`crate::context::NapiBrowserContextOptions`] context-options
   /// bag. The `ts_args_type` below forces the generated `.d.ts` to
   /// carry Playwright's exact merged shape.
-  #[napi(ts_args_type = "userDataDir: string, options?: {
+  #[napi(
+    ts_args_type = "userDataDir: string, options?: {
     headless?: boolean;
     executablePath?: string;
     args?: string[];
@@ -125,12 +126,14 @@ impl BrowserType {
     userAgent?: string;
     viewport?: { width: number; height: number } | 'maximized';
     disableViewport?: boolean;
-  }")]
+  }",
+    ts_return_type = "Promise<BrowserContext>"
+  )]
   pub async fn launch_persistent_context(
     &self,
     user_data_dir: String,
     options: Option<PersistentContextOptions>,
-  ) -> Result<crate::context::BrowserContext> {
+  ) -> Result<crate::identity::ContextObject> {
     let opts = options.unwrap_or_default();
     let launch = lower_launch_options(opts.launch);
     let context = opts
@@ -145,7 +148,7 @@ impl BrowserType {
       .options(core)
       .await
       .into_napi()?;
-    Ok(crate::context::BrowserContext::wrap(ctx))
+    Ok(crate::identity::ContextObject(ctx))
   }
 
   /// Playwright `browserType.launchServer(options?) -> Promise<BrowserServer>`.

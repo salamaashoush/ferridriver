@@ -536,8 +536,7 @@ pub(crate) fn binding_source_object<'js>(
 ) -> rquickjs::Result<rquickjs::Object<'js>> {
   let object = rquickjs::Object::new(ctx.clone())?;
   if let Some(context) = source.live_context() {
-    let wrapper = crate::bindings::context::BrowserContextJs::new(Arc::new(context));
-    object.set("context", rquickjs::Class::instance(ctx.clone(), wrapper)?)?;
+    object.set("context", crate::bindings::identity::context_object(ctx, context)?)?;
   }
   if let Some(page) = source.live_page() {
     object.set("page", crate::bindings::identity::page_object(ctx, page)?)?;

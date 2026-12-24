@@ -21,7 +21,6 @@ use rquickjs::function::Opt;
 use rquickjs::{Ctx, JsLifetime, Value, class::Class, class::Trace};
 
 use super::browser::BrowserJs;
-use super::context::BrowserContextJs;
 use crate::bindings::convert::serde_from_js;
 use crate::bindings::convert::throw_named;
 
@@ -214,9 +213,7 @@ impl BrowserTypeJs {
       Box::pin(resources(&ctx)?.launch_persistent_context(self.inner, std::path::Path::new(&user_data_dir), core))
         .await
         .map_err(|e| crate::bindings::convert::ferri_throw(&ctx, &e))?;
-    let wrapper = BrowserContextJs::new(Arc::new(ctx_ref));
-    let instance = Class::instance(ctx.clone(), wrapper)?;
-    rquickjs::IntoJs::into_js(instance, &ctx)
+    rquickjs::IntoJs::into_js(crate::bindings::identity::context_object(&ctx, ctx_ref)?, &ctx)
   }
 }
 

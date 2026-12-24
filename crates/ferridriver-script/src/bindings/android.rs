@@ -994,8 +994,7 @@ impl AndroidDeviceJs {
       })
       .await
       .into_js_with(&ctx)?;
-    let wrapper = crate::bindings::context::BrowserContextJs::new(std::sync::Arc::new(context));
-    rquickjs::IntoJs::into_js(Class::instance(ctx.clone(), wrapper)?, &ctx)
+    rquickjs::IntoJs::into_js(crate::bindings::identity::context_object(&ctx, context)?, &ctx)
   }
 
   /// Playwright: `androidDevice.close(): Promise<void>`.

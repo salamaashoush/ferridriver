@@ -26,6 +26,19 @@ for (const backend of BACKENDS) {
       await browser.close();
     });
 
+    it("hands out one object for a context everywhere", async () => {
+      const context = page.context();
+      expect(page.context()).toBe(context);
+      expect(browser.contexts().filter((known) => known === context)).toHaveLength(1);
+
+      const announced = browser.waitForEvent("context");
+      const made = browser.newContext();
+      expect(await announced).toBe(made);
+      expect(browser.contexts()).toContain(made);
+      await made.close();
+      expect(browser.contexts()).not.toContain(made);
+    });
+
     it("context.waitForEvent('framenavigated') resolves a Frame", async () => {
       const context = page.context();
       const [frame] = await Promise.all([
