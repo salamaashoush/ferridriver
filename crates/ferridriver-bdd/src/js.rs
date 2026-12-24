@@ -2351,9 +2351,8 @@ mod tests {
         .await
         .expect("load session");
       let step = format!("only {name} is set");
-      let result = session
-        .run_scenario(&simple_scenario(&[("Given ", &step)], &[]), &mut dummy_world())
-        .await;
+      let result =
+        Box::pin(session.run_scenario(&simple_scenario(&[("Given ", &step)], &[]), &mut dummy_world())).await;
       assert!(result.passed, "{name}: {:?}", result.steps);
     }
   }

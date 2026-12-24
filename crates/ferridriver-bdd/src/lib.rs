@@ -207,7 +207,7 @@ async fn run_bdd(mut run: Box<HarnessRun>) -> i32 {
     return run_bdd_watch(run, js_globs, extensions).await;
   }
 
-  let plans = match build_bdd_plans(config, &js_globs, &extensions, None).await {
+  let plans = match Box::pin(build_bdd_plans(config, &js_globs, &extensions, None)).await {
     Ok(built) => built,
     Err(e) => {
       eprintln!("{e}");
@@ -362,7 +362,7 @@ async fn run_bdd_watch(
     let js_globs = js_globs.clone();
     let extensions = extensions.clone();
     Box::pin(async move {
-      match build_bdd_plans(&config, &js_globs, &extensions, changed.as_deref()).await {
+      match Box::pin(build_bdd_plans(&config, &js_globs, &extensions, changed.as_deref())).await {
         // Watch and UI rebuild the shared plan only: a per-project
         // rebuild would have to reach the runner between cycles, and
         // the factory hands back one plan. A project-scoped BDD suite
