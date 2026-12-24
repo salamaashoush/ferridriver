@@ -30,8 +30,10 @@ pub(super) async fn handle_request_will_be_sent(ctx: &TargetListenerCtx, event: 
     Some(redirect) => {
       let previous = take(requests, &event.request_id);
       if let Some(previous) = &previous {
+        tell_sent_headers(ctx, previous, &redirect).await;
         let response = build_response(previous.clone(), redirect, None);
         previous.set_response(&response).await;
+        response.finish_success().await;
         ctx.emitter.emit(crate::events::PageEvent::Response(response));
         ctx
           .emitter
@@ -108,6 +110,32 @@ const SET_COOKIE_SEPARATOR: &str = if cfg!(target_os = "macos") {
   "playwright-set-cookie-separator"
 };
 
+/// `WebKit` tells the headers a request went out with, its cookies among
+/// them, along with the response
+/// (`wkInterceptableRequest.ts::createResponse`).
+async fn tell_sent_headers(ctx: &TargetListenerCtx, request: &NetworkRequest, response: &proto::Response) {
+  let sent = response.request_headers.as_ref().map_or_default(string_headers);
+  if sent.is_empty() {
+    return;
+  }
+  let mut sent = crate::network::headers_to_array(&sent);
+  if !sent.iter().any(|header| header.name.eq_ignore_ascii_case("host"))
+    && let Ok(url) = url::Url::parse(request.url())
+    && let Some(host) = url.host_str()
+  {
+    sent.push(crate::network::HeaderEntry {
+      name: "Host".to_string(),
+      value: url
+        .port()
+        .map_or_else(|| host.to_string(), |port| format!("{host}:{port}")),
+    });
+  }
+  if let Some(store) = ctx.scoped_secrets.load_full() {
+    store.scrub_header_entries(&mut sent);
+  }
+  request.set_raw_headers(sent).await;
+}
+
 /// Build a [`Response`] for `request`, whose body `body_fn` fetches.
 fn build_response(request: NetworkRequest, response: proto::Response, body_fn: Option<BodyFn>) -> Response {
   let headers = string_headers(&response.headers);
@@ -153,6 +181,7 @@ pub(super) async fn handle_response_received(ctx: &TargetListenerCtx, event: Res
     .cloned();
   let Some(req) = known else { return };
   let body_fn = build_body_fn(ctx.target(), event.request_id);
+  tell_sent_headers(ctx, &req, &event.response).await;
   let response = build_response(req.clone(), event.response, Some(body_fn));
   req.set_response(&response).await;
   ctx.emitter.emit(crate::events::PageEvent::Response(response));
