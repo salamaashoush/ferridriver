@@ -170,7 +170,7 @@ crate::bindings::macros::qjs_impl! {
     call_site
       .scope(async move {
         let opts = parse_goto_options(&ctx, options)?;
-        let resp = self.inner.reload().maybe_options(opts).await.into_js_with(&ctx)?;
+        let resp = self.inner.reload().maybe_options(opts.map(Into::into)).await.into_js_with(&ctx)?;
         Ok(resp.map(|r| crate::bindings::network::ResponseJs::new_with_page(r, self.inner.clone())))
       })
       .await
@@ -193,7 +193,7 @@ crate::bindings::macros::qjs_impl! {
     call_site
       .scope(async move {
         let opts = parse_goto_options(&ctx, options)?;
-        let resp = self.inner.go_back().maybe_options(opts).await.into_js_with(&ctx)?;
+        let resp = self.inner.go_back().maybe_options(opts.map(Into::into)).await.into_js_with(&ctx)?;
         Ok(resp.map(|r| crate::bindings::network::ResponseJs::new_with_page(r, self.inner.clone())))
       })
       .await
@@ -216,7 +216,7 @@ crate::bindings::macros::qjs_impl! {
     call_site
       .scope(async move {
         let opts = parse_goto_options(&ctx, options)?;
-        let resp = self.inner.go_forward().maybe_options(opts).await.into_js_with(&ctx)?;
+        let resp = self.inner.go_forward().maybe_options(opts.map(Into::into)).await.into_js_with(&ctx)?;
         Ok(resp.map(|r| crate::bindings::network::ResponseJs::new_with_page(r, self.inner.clone())))
       })
       .await

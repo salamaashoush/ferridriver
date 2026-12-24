@@ -902,9 +902,6 @@ pub fn modifiers_bitmask(mods: &[Modifier]) -> u32 {
   m
 }
 
-/// Full click option bag shared by Page/Locator/Frame click methods.
-/// All three expose the same 10-field surface.
-///
 /// Whether a pointer action scrolls its target into view first.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -950,7 +947,8 @@ pub use context::{
 pub use launch::{
   AutoConnectOptions, BrowserKind, BrowserSelection, BrowserTypeOptions, ChromiumTransport, ConnectOptions,
   ConnectOverCdpOptions, GotoOptions, IgnoreDefaultArgs, InstanceOverrides, LaunchOptions,
-  LaunchPersistentContextOptions, LaunchPlan, RecordVideoOptions, VideoSize, construct_url_with_base,
+  LaunchPersistentContextOptions, LaunchPlan, NavigationOptions, RecordVideoOptions, VideoSize,
+  construct_url_with_base,
 };
 pub use tls::{
   ClientCertificate, LoadedClientCertificate, append_chromium_spki_flag, chromium_spki_flag, extract_pem_certificates,

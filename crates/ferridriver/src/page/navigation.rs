@@ -2,7 +2,7 @@
 
 use crate::actions;
 use crate::error::Result;
-use crate::options::GotoOptions;
+use crate::options::{GotoOptions, NavigationOptions};
 
 use super::Page;
 
@@ -24,16 +24,12 @@ impl Page {
   pub fn goto(&self, url: &str) -> crate::action::Action<'static, GotoOptions, Option<crate::network::Response>> {
     let page = self.clone();
     let url = url.to_string();
-    crate::action::Action::new(move |opts| Box::pin(async move { page.goto_impl(&url, Some(opts)).await }))
+    crate::action::Action::new(move |opts| Box::pin(async move { page.goto_impl(&url, opts).await }))
   }
 
   /// Implementation of [`Self::goto`].
   #[tracing::instrument(skip(self, opts), fields(url))]
-  pub(crate) async fn goto_impl(
-    &self,
-    url: &str,
-    opts: Option<GotoOptions>,
-  ) -> Result<Option<crate::network::Response>> {
+  pub(crate) async fn goto_impl(&self, url: &str, opts: GotoOptions) -> Result<Option<crate::network::Response>> {
     // Resolve against the context's `baseURL` option when set —
     // mirrors Playwright's `constructURLBasedOnBaseURL` applied in
     // `Page._goto` (`/tmp/playwright/packages/playwright-core/src/client/page.ts`).
@@ -70,13 +66,15 @@ impl Page {
     tracing::debug!(target: "ferridriver::action", action = "goto", url = %resolved, "page.goto");
     let trace_span = self.trace_span("goto", serde_json::json!({ "url": resolved }));
     let trace_span = crate::trace::open_action(self.snapshot_before(trace_span).await).await;
-    let (lifecycle, timeout) = Self::resolve_nav_opts(opts.as_ref(), self.default_navigation_timeout());
-    let referer = opts.as_ref().and_then(|o| o.referer.as_deref());
+    let (lifecycle, timeout) = self.lifecycle_and_timeout(opts.wait_until, opts.timeout);
     let pre_nav = self.observed_lens();
     let result = crate::operation_budget::scoped(
       timeout,
       || format!("navigating to {resolved}"),
-      self.shared.inner.goto(&resolved, lifecycle, timeout, referer),
+      self
+        .shared
+        .inner
+        .goto(&resolved, lifecycle, timeout, opts.referer.as_deref()),
     )
     .await;
     if let Some(span) = trace_span {
@@ -167,14 +165,14 @@ impl Page {
   ///
   /// Returns an error if the navigation fails or the wait condition times out.
   #[track_caller]
-  pub fn go_back(&self) -> crate::action::Action<'_, GotoOptions, Option<crate::network::Response>> {
+  pub fn go_back(&self) -> crate::action::Action<'_, NavigationOptions, Option<crate::network::Response>> {
     let page = self;
-    crate::action::Action::new(move |opts| Box::pin(async move { page.go_back_impl(Some(opts)).await }))
+    crate::action::Action::new(move |opts| Box::pin(async move { page.go_back_impl(opts).await }))
   }
 
   /// Implementation of [`Self::go_back`].
-  pub(crate) async fn go_back_impl(&self, opts: Option<GotoOptions>) -> Result<Option<crate::network::Response>> {
-    let (lifecycle, timeout) = Self::resolve_nav_opts(opts.as_ref(), self.default_navigation_timeout());
+  pub(crate) async fn go_back_impl(&self, opts: NavigationOptions) -> Result<Option<crate::network::Response>> {
+    let (lifecycle, timeout) = self.lifecycle_and_timeout(opts.wait_until, opts.timeout);
     let trace_span = self.trace_span("goBack", serde_json::json!({}));
     let trace_span = crate::trace::open_action(self.snapshot_before(trace_span).await).await;
     let result = self
@@ -204,14 +202,14 @@ impl Page {
   ///
   /// Returns an error if the navigation fails or the wait condition times out.
   #[track_caller]
-  pub fn go_forward(&self) -> crate::action::Action<'_, GotoOptions, Option<crate::network::Response>> {
+  pub fn go_forward(&self) -> crate::action::Action<'_, NavigationOptions, Option<crate::network::Response>> {
     let page = self;
-    crate::action::Action::new(move |opts| Box::pin(async move { page.go_forward_impl(Some(opts)).await }))
+    crate::action::Action::new(move |opts| Box::pin(async move { page.go_forward_impl(opts).await }))
   }
 
   /// Implementation of [`Self::go_forward`].
-  pub(crate) async fn go_forward_impl(&self, opts: Option<GotoOptions>) -> Result<Option<crate::network::Response>> {
-    let (lifecycle, timeout) = Self::resolve_nav_opts(opts.as_ref(), self.default_navigation_timeout());
+  pub(crate) async fn go_forward_impl(&self, opts: NavigationOptions) -> Result<Option<crate::network::Response>> {
+    let (lifecycle, timeout) = self.lifecycle_and_timeout(opts.wait_until, opts.timeout);
     let trace_span = self.trace_span("goForward", serde_json::json!({}));
     let trace_span = crate::trace::open_action(self.snapshot_before(trace_span).await).await;
     let result = self
@@ -241,14 +239,14 @@ impl Page {
   ///
   /// Returns an error if the reload fails or the wait condition times out.
   #[track_caller]
-  pub fn reload(&self) -> crate::action::Action<'_, GotoOptions, Option<crate::network::Response>> {
+  pub fn reload(&self) -> crate::action::Action<'_, NavigationOptions, Option<crate::network::Response>> {
     let page = self;
-    crate::action::Action::new(move |opts| Box::pin(async move { page.reload_impl(Some(opts)).await }))
+    crate::action::Action::new(move |opts| Box::pin(async move { page.reload_impl(opts).await }))
   }
 
   /// Implementation of [`Self::reload`].
-  pub(crate) async fn reload_impl(&self, opts: Option<GotoOptions>) -> Result<Option<crate::network::Response>> {
-    let (lifecycle, timeout) = Self::resolve_nav_opts(opts.as_ref(), self.default_navigation_timeout());
+  pub(crate) async fn reload_impl(&self, opts: NavigationOptions) -> Result<Option<crate::network::Response>> {
+    let (lifecycle, timeout) = self.lifecycle_and_timeout(opts.wait_until, opts.timeout);
     let trace_span = self.trace_span("reload", serde_json::json!({}));
     let trace_span = crate::trace::open_action(self.snapshot_before(trace_span).await).await;
     let pre_nav = self.observed_lens();
@@ -290,13 +288,14 @@ impl Page {
     }
   }
 
-  /// Parse `GotoOptions` into backend `NavLifecycle` + timeout.
-  fn resolve_nav_opts(opts: Option<&GotoOptions>, default_timeout: u64) -> (crate::backend::NavLifecycle, u64) {
-    let wait_until = opts.and_then(|o| o.wait_until).unwrap_or_default();
-    let timeout = opts.and_then(|o| o.timeout).unwrap_or(default_timeout);
+  fn lifecycle_and_timeout(
+    &self,
+    wait_until: Option<crate::options::LoadState>,
+    timeout: Option<u64>,
+  ) -> (crate::backend::NavLifecycle, u64) {
     (
-      crate::backend::NavLifecycle::parse_lifecycle(wait_until.as_str()),
-      timeout,
+      crate::backend::NavLifecycle::parse_lifecycle(wait_until.unwrap_or_default().as_str()),
+      timeout.unwrap_or_else(|| self.default_navigation_timeout()),
     )
   }
 

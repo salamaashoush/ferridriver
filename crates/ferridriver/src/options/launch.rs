@@ -3,7 +3,7 @@
 use super::context::{BrowserContextOptions, ProxyConfig};
 use super::{LoadState, ViewportConfig};
 
-/// Navigation options for goto/reload/goBack/goForward.
+/// Playwright: `page.goto(url, options?: { waitUntil?, timeout?, referer? })`.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct GotoOptions {
@@ -15,6 +15,25 @@ pub struct GotoOptions {
   /// `page.goto(url, { referer })`. If both this and
   /// `extraHTTPHeaders.referer` are set, this wins.
   pub referer: Option<String>,
+}
+
+/// Playwright: `page.reload(options?: { waitUntil?, timeout? })`, and
+/// `goBack` and `goForward` alike.
+#[derive(Debug, Clone, Default)]
+pub struct NavigationOptions {
+  /// When to consider navigation complete. Default: [`LoadState::Load`].
+  pub wait_until: Option<LoadState>,
+  /// Maximum navigation timeout in milliseconds.
+  pub timeout: Option<u64>,
+}
+
+impl From<GotoOptions> for NavigationOptions {
+  fn from(options: GotoOptions) -> Self {
+    Self {
+      wait_until: options.wait_until,
+      timeout: options.timeout,
+    }
+  }
 }
 
 /// Which browser product. Three `BrowserType` instances exposed as

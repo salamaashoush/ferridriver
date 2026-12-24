@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context as _, ensure};
 use ferridriver::JSHandle;
 use ferridriver::backend::CookieData;
+use ferridriver::options::ActionScroll;
 use ferridriver::prelude::*;
 use ferridriver::web_socket_route::WsMessage;
 
@@ -214,10 +215,7 @@ async fn registrations(context: &BrowserContext) -> anyhow::Result<()> {
 
   let dir = tempfile::tempdir()?;
   let archive = dir.path().join("recorded.har");
-  let recording = page
-    .route_from_har(&archive)
-    .with(|options| options.update = true)
-    .await?;
+  let recording = page.route_from_har(&archive).update(true).await?;
   ensure!(answered(&page, "/recorded").await? == "page");
   recording.dispose().await?;
   let recorded = std::fs::read_to_string(&archive)?;
@@ -231,6 +229,93 @@ async fn registrations(context: &BrowserContext) -> anyhow::Result<()> {
   replay.dispose().await?;
   ensure!(answered(&page, "/other").await? == "page");
   page.close().await?;
+  Ok(())
+}
+
+/// Options set one by one, each seen to arrive.
+async fn options(browser: &Browser) -> anyhow::Result<()> {
+  let context = browser
+    .new_context()
+    .permissions(["geolocation"])
+    .geolocation((48.5, 2.25))
+    .extra_http_headers([("x-from", "options")])
+    .test_id_attribute("data-qa")
+    .await?;
+  context
+    .route("https://options.test/**", |route| {
+      let from = route.request().headers.get("x-from").cloned().unwrap_or_default();
+      let body = format!("<!doctype html><title>{from}</title><a href=/next data-qa=next>next</a>");
+      route.fulfill(FulfillResponse {
+        status: 200,
+        body: body.into(),
+        content_type: Some("text/html".into()),
+        ..Default::default()
+      });
+    })
+    .await?;
+  let page = context.new_page().await?;
+  page
+    .route_async("**/slow", |route| async move {
+      std::future::pending::<()>().await;
+      drop(route);
+    })
+    .await?;
+
+  page
+    .goto("https://options.test/")
+    .referer("https://options.test/before")
+    .await?;
+  let referrer: String = page.evaluate("() => document.referrer").await?;
+  ensure!(referrer == "https://options.test/before", "{referrer:?}");
+  ensure!(page.title().await? == "options");
+  let place: (f64, f64) = page
+    .evaluate(
+      "() => new Promise((done, failed) => navigator.geolocation.getCurrentPosition(
+        ({ coords }) => done([coords.latitude, coords.longitude]), failed))",
+    )
+    .await?;
+  ensure!(
+    (place.0 - 48.5).abs() < 0.01 && (place.1 - 2.25).abs() < 0.01,
+    "{place:?}"
+  );
+
+  let next = page
+    .wait_for_navigation()
+    .url("**/next")
+    .wait_until(LoadState::Commit)
+    .timeout(WAIT);
+  page.get_by_test_id("next").click().await?;
+  let next = next.await?.context("a response")?;
+  ensure!(next.url().ends_with("/next"), "{}", next.url());
+  page.go_back().wait_until(LoadState::Load).timeout(WAIT).await?;
+  ensure!(page.url() == "https://options.test/", "{}", page.url());
+
+  let slow = "<script>fetch('/slow')</script><div id=host></div>
+    <script>document.querySelector('#host').attachShadow({ mode: 'open' }).innerHTML = '<b>within</b>'</script>";
+  let idle = page
+    .set_content(slow)
+    .wait_until(LoadState::NetworkIdle)
+    .timeout(700)
+    .await;
+  ensure!(idle.as_ref().is_err_and(FerriError::is_timeout_error), "{idle:?}");
+  page.goto("https://options.test/").await?;
+  page
+    .set_content(slow)
+    .wait_until(LoadState::DomContentLoaded)
+    .timeout(WAIT)
+    .await?;
+  let seen = |content: String| content.matches("<b>within</b>").count();
+  ensure!(seen(page.content().await?) == 1, "the script's text alone");
+  ensure!(seen(page.content().include_shadow(true).await?) == 2);
+
+  page.goto("https://options.test/").await?;
+  page
+    .set_content("<div style='height: 3000px'></div><button>Far</button>")
+    .await?;
+  let unscrolled = page.click("button").scroll(ActionScroll::None).timeout(500).await;
+  ensure!(unscrolled.is_err(), "clicked out of view");
+  page.click("button").scroll(ActionScroll::Auto).await?;
+  context.close().await?;
   Ok(())
 }
 
@@ -565,6 +650,7 @@ async fn drives(browser: BrowserType) -> anyhow::Result<()> {
   handlers(&context).await.context("handlers")?;
   registrations(&context).await.context("registrations")?;
   expectations(&browser, &context).await.context("expectations")?;
+  Box::pin(options(&browser)).await.context("options")?;
   browser.close().await?;
   Ok(())
 }

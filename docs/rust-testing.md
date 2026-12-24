@@ -308,7 +308,14 @@ locator.fill("hello").timeout(2_000).await?;
 page.wait_for_url("**/dashboard").timeout(5_000).await?;
 
 let png = page.screenshot().full_page(true).format(ScreenshotFormat::Jpeg).await?;
-let ctx = browser.new_context().locale("de-DE").viewport((1280, 720)).await?;
+let ctx = browser
+    .new_context()
+    .locale("de-DE")
+    .viewport((1280, 720))
+    .geolocation((52.52, 13.4))
+    .permissions(["geolocation"])
+    .extra_http_headers([("x-tenant", "acme")])
+    .await?;
 // Or explicitly: ViewportOption::Size { width: 1280, height: 720 }
 ```
 

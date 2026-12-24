@@ -32,6 +32,14 @@ impl TryFrom<GotoOptions> for ferridriver::options::GotoOptions {
   }
 }
 
+impl TryFrom<GotoOptions> for ferridriver::options::NavigationOptions {
+  type Error = napi::Error;
+
+  fn try_from(o: GotoOptions) -> napi::Result<Self> {
+    ferridriver::options::GotoOptions::try_from(o).map(Into::into)
+  }
+}
+
 /// Options for `page.waitForURL(url, { timeout?, waitUntil? })`.
 #[napi(object, object_to_js = false)]
 #[derive(Debug, Clone, Default)]

@@ -166,6 +166,16 @@ macro_rules! action_setter {
       }
     }
   };
+  // `Option<Vec<String>>` fields: likewise.
+  ($opts:path, names $name:ident, $ty:ty) => {
+    impl<T> Action<'_, $opts, T> {
+      #[doc = concat!("Set the `", stringify!($name), "` option.")]
+      pub fn $name(mut self, value: impl IntoIterator<Item = impl Into<$ty>>) -> Self {
+        self.opts.$name = Some(value.into_iter().map(Into::into).collect());
+        self
+      }
+    }
+  };
   // Maps of text to text: accept any iterator of pairs, a map or an array.
   ($opts:path, pairs $name:ident, $ty:ty) => {
     impl<T> Action<'_, $opts, T> {
@@ -216,6 +226,9 @@ action_options!(crate::options::LaunchOptions {
   opt firefox_user_prefs: rustc_hash::FxHashMap<String, serde_json::Value>,
   opt proxy: crate::options::ProxyConfig,
   opt traces_dir: std::path::PathBuf,
+  opt handle_sighup: bool,
+  opt handle_sigint: bool,
+  opt handle_sigterm: bool,
 });
 
 action_options!(crate::options::ConnectOptions {
@@ -261,6 +274,27 @@ action_options!(crate::options::GrantPermissionsOptions {
 action_options!(crate::options::GotoOptions {
   opt wait_until: crate::options::LoadState,
   ms timeout: u64,
+  opt referer: String,
+});
+
+action_options!(crate::options::NavigationOptions {
+  opt wait_until: crate::options::LoadState,
+  ms timeout: u64,
+});
+
+action_options!(crate::options::SetContentOptions {
+  opt wait_until: crate::options::LoadState,
+  ms timeout: u64,
+});
+
+action_options!(crate::options::WaitForNavigationOptions {
+  opt url: crate::url_matcher::UrlMatcher,
+  opt wait_until: crate::options::LoadState,
+  ms timeout: u64,
+});
+
+action_options!(crate::options::ContentOptions {
+  opt include_shadow: bool,
 });
 
 action_options!(crate::options::ClickOptions {
@@ -274,6 +308,7 @@ action_options!(crate::options::ClickOptions {
   num steps: u32,
   ms timeout: u64,
   opt trial: bool,
+  opt scroll: crate::options::ActionScroll,
 });
 
 action_options!(crate::options::DblClickOptions {
@@ -286,6 +321,7 @@ action_options!(crate::options::DblClickOptions {
   num steps: u32,
   ms timeout: u64,
   opt trial: bool,
+  opt scroll: crate::options::ActionScroll,
 });
 
 action_options!(crate::options::FillOptions {
@@ -312,6 +348,7 @@ action_options!(crate::options::CheckOptions {
   opt position: crate::options::Point,
   ms timeout: u64,
   opt trial: bool,
+  opt scroll: crate::options::ActionScroll,
 });
 
 action_options!(crate::options::SelectOptionOptions {
@@ -336,6 +373,7 @@ action_options!(crate::options::HoverOptions {
   opt position: crate::options::Point,
   ms timeout: u64,
   opt trial: bool,
+  opt scroll: crate::options::ActionScroll,
 });
 
 action_options!(crate::options::TapOptions {
@@ -345,6 +383,7 @@ action_options!(crate::options::TapOptions {
   opt position: crate::options::Point,
   ms timeout: u64,
   opt trial: bool,
+  opt scroll: crate::options::ActionScroll,
 });
 
 action_options!(crate::options::DragAndDropOptions {
@@ -356,6 +395,7 @@ action_options!(crate::options::DragAndDropOptions {
   opt strict: bool,
   ms timeout: u64,
   opt trial: bool,
+  opt scroll: crate::options::ActionScroll,
 });
 
 action_options!(crate::options::DropOptions {
@@ -409,6 +449,10 @@ action_options!(crate::trace::TracingStartOptions {
   raw screenshots: bool,
   raw snapshots: bool,
   raw sources: bool,
+  raw attachments: bool,
+  raw streaming: crate::trace::TraceStreaming,
+  opt scoped_secrets: std::sync::Arc<crate::secret_fill::ScopedSecretStore>,
+  opt secrets: crate::response::Secrets,
 });
 
 action_options!(crate::trace::TracingChunkOptions {
@@ -505,6 +549,7 @@ action_options!(crate::options::ElementScreenshotOptions {
   opt scale: crate::options::ScreenshotScale,
   opt style: String,
   ms timeout: u64,
+  opt auto_mask_secrets: bool,
 });
 
 action_options!(crate::options::ContextCloseOptions {
@@ -560,6 +605,9 @@ action_options!(crate::options::EmulateMediaOptions {
 action_options!(crate::har::RouteFromHarOptions {
   opt url: crate::url_matcher::UrlMatcher,
   raw not_found: crate::har::HarNotFound,
+  raw update: bool,
+  opt update_content: crate::tracing::HarContentPolicy,
+  opt update_mode: crate::tracing::HarMode,
 });
 
 action_options!(crate::options::StorageStateOptions {
@@ -571,12 +619,15 @@ action_options!(crate::options::StorageStateOptions {
 
 action_options!(crate::options::BrowserContextOptions {
   opt accept_downloads: bool,
+  opt test_id_attribute: String,
   opt base_url: String,
   opt bypass_csp: bool,
+  strs ca_certs: String,
+  names client_certificates: crate::options::ClientCertificate,
   raw color_scheme: crate::options::MediaOverride,
   raw contrast: crate::options::MediaOverride,
   opt device_scale_factor: f64,
-  opt extra_http_headers: rustc_hash::FxHashMap<String, String>,
+  pairs extra_http_headers: String,
   raw forced_colors: crate::options::MediaOverride,
   opt geolocation: crate::options::Geolocation,
   opt has_touch: bool,
@@ -588,7 +639,7 @@ action_options!(crate::options::BrowserContextOptions {
   opt offline: bool,
   opt network_conditions: crate::options::NetworkConditions,
   opt cpu_throttling_rate: f64,
-  opt permissions: Vec<String>,
+  names permissions: String,
   opt proxy: crate::options::ProxyConfig,
   opt record_har: crate::options::RecordHarOptions,
   opt record_video: crate::options::RecordVideoOptions,
@@ -601,6 +652,7 @@ action_options!(crate::options::BrowserContextOptions {
   opt timezone_id: String,
   opt user_agent: String,
   raw viewport: crate::options::ViewportOption,
+  opt web_bot_auth: Box<crate::web_bot_auth::WebBotAuthConfig>,
   opt navigation_policy: crate::navigation_policy::NavigationPolicy,
   opt scoped_secrets: std::sync::Arc<crate::secret_fill::ScopedSecretStore>,
   opt auto_mask_secrets: bool,
@@ -720,6 +772,7 @@ impl<T> Action<'_, crate::http_client::RequestOptions, T> {
 mod tests {
   use super::Action;
   use crate::http_client::RequestOptions;
+  use crate::options::{BrowserContextOptions, ClientCertificate, LaunchOptions};
 
   #[tokio::test]
   async fn request_action_json_body_serializes_typed_struct() {
@@ -737,5 +790,40 @@ mod tests {
     };
     let captured = action.json_body(&payload).unwrap().timeout(1_500).await.unwrap();
     assert_eq!(captured, Some(serde_json::json!({ "name": "ada", "active": true })));
+  }
+
+  fn bag<O: Default + Send + 'static>() -> Action<'static, O, O> {
+    Action::new(|options| Box::pin(async { Ok(options) }))
+  }
+
+  #[tokio::test]
+  async fn options_only_a_browser_reads_reach_the_bag() {
+    let launch = bag::<LaunchOptions>()
+      .handle_sigint(false)
+      .handle_sigterm(false)
+      .handle_sighup(true);
+    let launch = launch.await.unwrap();
+    assert_eq!(
+      (launch.handle_sigint, launch.handle_sigterm, launch.handle_sighup),
+      (Some(false), Some(false), Some(true))
+    );
+
+    let context = bag::<BrowserContextOptions>()
+      .ca_certs(["root.pem"])
+      .client_certificates([ClientCertificate::default()])
+      .web_bot_auth(crate::web_bot_auth::WebBotAuthConfig::default());
+    let context = context.await.unwrap();
+    assert_eq!(context.ca_certs, ["root.pem"]);
+    assert_eq!(
+      context.client_certificates.map(|certificates| certificates.len()),
+      Some(1)
+    );
+    assert!(context.web_bot_auth.is_some());
+
+    let tracing = bag::<crate::trace::TracingStartOptions>()
+      .attachments(true)
+      .streaming(crate::trace::TraceStreaming::Live);
+    let tracing = tracing.await.unwrap();
+    assert!(tracing.attachments && matches!(tracing.streaming, crate::trace::TraceStreaming::Live));
   }
 }

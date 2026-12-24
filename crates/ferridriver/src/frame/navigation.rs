@@ -103,7 +103,7 @@ impl Frame {
     opts: crate::options::GotoOptions,
   ) -> Result<Option<crate::network::Response>> {
     if self.is_main_frame() {
-      return self.page.goto_impl(url, Some(opts)).await;
+      return self.page.goto_impl(url, opts).await;
     }
     if opts.referer.is_some() {
       return Err(crate::error::FerriError::unsupported(

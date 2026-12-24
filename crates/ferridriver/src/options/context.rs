@@ -16,6 +16,17 @@ pub struct Geolocation {
   pub accuracy: f64,
 }
 
+/// `(latitude, longitude)`, exactly there.
+impl From<(f64, f64)> for Geolocation {
+  fn from((latitude, longitude): (f64, f64)) -> Self {
+    Self {
+      latitude,
+      longitude,
+      accuracy: 0.0,
+    }
+  }
+}
+
 impl Default for Geolocation {
   fn default() -> Self {
     Self {

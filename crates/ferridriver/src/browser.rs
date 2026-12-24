@@ -1086,7 +1086,7 @@ impl Browser {
   /// Returns an error if page creation or navigation fails.
   pub async fn new_page_with_url(&self, url: &str) -> Result<Page> {
     let page = self.new_page().await?;
-    if let Err(error) = page.goto_impl(url, None).await {
+    if let Err(error) = page.goto_impl(url, crate::options::GotoOptions::default()).await {
       if let Err(cleanup) = page.close().await {
         return Err(crate::error::FerriError::backend(format!(
           "Opening page failed: {error}; closing its window failed: {cleanup}"

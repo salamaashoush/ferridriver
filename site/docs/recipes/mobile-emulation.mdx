@@ -160,7 +160,7 @@ let context = browser
         longitude: 2.294351,
         accuracy: 20.0,
     })
-    .permissions(vec!["geolocation".into()])
+    .permissions(["geolocation"])
     .timezone_id("Europe/Paris")
     .locale("fr-FR")
     .await?;
