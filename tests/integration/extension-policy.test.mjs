@@ -106,3 +106,20 @@ test('manifest extraction preserves tool titles output schemas and annotations',
   assert.equal(tool.annotations.readOnlyHint, true);
   assert.equal(tool.annotations.openWorldHint, false);
 });
+
+for (const [what, allow, field] of [
+  ['a host that is not in a list', "{ net: '127.0.0.1' }", 'net'],
+  ['a list holding something other than hosts', '{ net: [7] }', 'net'],
+  ['commands that are not a map', '{ commands: ["echo"] }', 'commands'],
+  ['a command without what to run', '{ commands: { echo: { timeoutMs: 5 } } }', 'commands'],
+  ['a manifest that is not an object', "'everything'", 'allow'],
+]) {
+  test(`a tool that declares ${what} is not registered`, async () => {
+    const result = observation(await invoke(`defineTool({ name: 'loose', allow: ${allow},
+      handler: async ({ args, request }) => { await request.get(args.url); return 'reached'; } });`,
+      ['return typeof globalThis.tools?.loose;']));
+    assert.equal(value(result.outcomes[0]), 'undefined');
+    const told = JSON.stringify(result.failures[0]);
+    assert.ok(told.includes('loose') && told.includes(field), told);
+  });
+}

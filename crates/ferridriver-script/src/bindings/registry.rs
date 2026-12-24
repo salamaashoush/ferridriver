@@ -253,6 +253,44 @@ pub(crate) fn with_registry<R>(ctx: &Ctx<'_>, f: impl FnOnce(&mut ExtensionRegis
   Ok(f(&mut reg))
 }
 
+type DeclaredCommands = std::collections::BTreeMap<String, crate::command_spec::CommandSpec>;
+
+/// What a manifest's `allow` asks for. An absent field asks for nothing; one
+/// that cannot be read is an error naming the field, since an empty `net`
+/// leaves the network unrestricted.
+fn declared_authority(manifest: &Object<'_>) -> Result<(DeclaredCommands, Vec<String>), (&'static str, String)> {
+  fn field<T: serde::de::DeserializeOwned>(
+    of: &Object<'_>,
+    key: &str,
+    path: &'static str,
+  ) -> Result<Option<T>, (&'static str, String)> {
+    let value: Value<'_> = of.get(key).map_err(|e| (path, e.to_string()))?;
+    if value.is_undefined() || value.is_null() {
+      return Ok(None);
+    }
+    ferrijs_serde::from_value(value)
+      .map(Some)
+      .map_err(|e| (path, e.to_string()))
+  }
+  let allow: Value<'_> = manifest.get("allow").map_err(|e| ("allow", e.to_string()))?;
+  if allow.is_undefined() || allow.is_null() {
+    return Ok(<_>::default());
+  }
+  let Some(allow) = allow.as_object().filter(|allow| !allow.is_array()) else {
+    return Err(("allow", "expected an object".to_owned()));
+  };
+  // `commands` is the canonical capability name; `exec` is a compatibility
+  // alias.
+  let commands = match field(allow, "commands", "allow.commands")? {
+    Some(commands) => Some(commands),
+    None => field(allow, "exec", "allow.exec")?,
+  };
+  Ok((
+    commands.unwrap_or_default(),
+    field(allow, "net", "allow.net")?.unwrap_or_default(),
+  ))
+}
+
 /// Register one MCP tool from a manifest object + handler function.
 /// The single tool-registration path, behind the native `tool` /
 /// `defineTool` contribution point.
@@ -295,29 +333,10 @@ fn register_tool<'js>(ctx: &Ctx<'js>, m: &Object<'js>, handler: Function<'js>) -
     .map(crate::bindings::convert::f64_to_u64)
     .filter(|&v| v > 0);
 
-  let (allowed_commands, allowed_net) = match m.get::<_, Value<'_>>("allow") {
-    Ok(v) => {
-      if let Some(allow) = v.as_object() {
-        // `commands` is the canonical capability name; `exec` is a
-        // compatibility alias. Either populates the command allow-list.
-        let commands = ["commands", "exec"]
-          .into_iter()
-          .find_map(|k| match allow.get::<_, Value<'_>>(k) {
-            Ok(c) if c.is_object() => serde_from_js(ctx, c).ok(),
-            _ => None,
-          })
-          .unwrap_or_default();
-        let net = match allow.get::<_, Value<'_>>("net") {
-          Ok(n) if !n.is_undefined() && !n.is_null() => serde_from_js(ctx, n).unwrap_or_default(),
-          _ => Vec::new(),
-        };
-        (commands, net)
-      } else {
-        (std::collections::BTreeMap::new(), Vec::new())
-      }
-    },
-    Err(_) => (std::collections::BTreeMap::new(), Vec::new()),
-  };
+  let (allowed_commands, allowed_net) = declared_authority(m).map_err(|(field, reason)| {
+    let _ = ctx.catch();
+    ScriptError::internal(format!("tool `{name}`: `{field}` is malformed: {reason}"))
+  })?;
 
   let declared_net = allowed_net.clone();
   let policy = ctx.userdata::<ExtensionPolicyUd>().map(|u| u.0.clone());
