@@ -510,8 +510,9 @@ impl From<serde_json::Error> for FerriError {
   }
 }
 
-/// Convenience alias. Every new public API function should return this.
-pub type Result<T> = std::result::Result<T, FerriError>;
+/// What a call answers with. The error may be named, so that a program which
+/// has this in scope can still return `Result<(), Box<dyn Error>>`.
+pub type Result<T, E = FerriError> = std::result::Result<T, E>;
 
 #[cfg(test)]
 mod tests {

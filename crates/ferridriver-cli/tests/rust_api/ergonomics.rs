@@ -39,3 +39,12 @@ pub(crate) async fn strings(context: &BrowserContext) -> anyhow::Result<()> {
   page.close().await?;
   Ok(())
 }
+
+/// The `Result` of the prelude takes another error where one is named.
+pub(crate) async fn results(page: &Page) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+  let count: String = page.evaluate("() => '12'").await?;
+  if count.parse::<u32>()? != 12 {
+    return Err(count.into());
+  }
+  Ok(())
+}

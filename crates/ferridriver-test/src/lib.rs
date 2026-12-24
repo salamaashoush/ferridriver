@@ -26,7 +26,7 @@
 
 /// Result type for `#[fixture]` bodies and other test helpers: a
 /// `std::result::Result` whose error is [`TestFailure`].
-pub type Result<T> = std::result::Result<T, model::TestFailure>;
+pub type Result<T, E = model::TestFailure> = std::result::Result<T, E>;
 
 // -- Core modules --
 pub mod api_steps;

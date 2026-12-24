@@ -901,6 +901,9 @@ async fn drives(browser: BrowserType) -> anyhow::Result<()> {
   Box::pin(types(&browser)).await.context("types")?;
   Box::pin(builders(&context)).await.context("builders")?;
   Box::pin(verbs(&context)).await.context("verbs")?;
+  ergonomics::results(&page)
+    .await
+    .map_err(|error| anyhow::anyhow!(error))?;
   Box::pin(ergonomics::strings(&context)).await.context("strings")?;
   browser.close().await?;
   Ok(())
