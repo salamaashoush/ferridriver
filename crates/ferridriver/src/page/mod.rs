@@ -62,6 +62,15 @@ impl PartialEq for Page {
 
 impl Eq for Page {}
 
+impl std::fmt::Debug for Page {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Page")
+      .field("url", &self.url())
+      .field("closed", &self.is_closed())
+      .finish_non_exhaustive()
+  }
+}
+
 /// A [`Page`] that does not keep it alive.
 #[derive(Clone, Default)]
 pub struct WeakPage(std::sync::Weak<PageShared>);
@@ -811,8 +820,17 @@ impl Page {
     selectors
   }
 
-  /// Attach or clear a runtime [`crate::heal::HealHook`] on this page.
-  pub fn set_heal_hook(&self, hook: Option<Arc<dyn crate::heal::HealHook>>) {
+  /// Attach a runtime [`crate::heal::HealHook`] to this page.
+  pub fn set_heal_hook(&self, hook: Arc<dyn crate::heal::HealHook>) {
+    self.change_heal_hook(Some(hook));
+  }
+
+  /// Detach the runtime [`crate::heal::HealHook`] of this page.
+  pub fn clear_heal_hook(&self) {
+    self.change_heal_hook(None);
+  }
+
+  fn change_heal_hook(&self, hook: Option<Arc<dyn crate::heal::HealHook>>) {
     let has_hook = hook.is_some();
     *self
       .shared
@@ -1128,12 +1146,6 @@ impl ScreencastFrames {
 impl std::fmt::Debug for ScreencastFrames {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     f.debug_struct("ScreencastFrames").finish_non_exhaustive()
-  }
-}
-
-impl std::fmt::Debug for Page {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("Page").finish()
   }
 }
 

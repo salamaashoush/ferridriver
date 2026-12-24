@@ -59,34 +59,31 @@ impl NetworkConditions {
     upload_throughput: None,
   };
 
+  pub const SLOW_3G: Self = Self {
+    latency: 2000.0,
+    download_throughput: Some(50_000.0),
+    upload_throughput: Some(50_000.0),
+  };
+
+  pub const SLOW_4G: Self = Self {
+    latency: 562.5,
+    download_throughput: Some(180_000.0),
+    upload_throughput: Some(84_375.0),
+  };
+
+  pub const FAST_4G: Self = Self {
+    latency: 165.0,
+    download_throughput: Some(1_012_500.0),
+    upload_throughput: Some(168_750.0),
+  };
+
   /// The presets Chrome's developer tools offer, with their numbers
   /// (`front_end/core/sdk/NetworkManager.ts`), so a page throttled here
   /// matches what a developer reproduces there.
   pub const PRESETS: &[(&str, Self)] = &[
-    (
-      "slow-3g",
-      Self {
-        latency: 2000.0,
-        download_throughput: Some(50_000.0),
-        upload_throughput: Some(50_000.0),
-      },
-    ),
-    (
-      "slow-4g",
-      Self {
-        latency: 562.5,
-        download_throughput: Some(180_000.0),
-        upload_throughput: Some(84_375.0),
-      },
-    ),
-    (
-      "fast-4g",
-      Self {
-        latency: 165.0,
-        download_throughput: Some(1_012_500.0),
-        upload_throughput: Some(168_750.0),
-      },
-    ),
+    ("slow-3g", Self::SLOW_3G),
+    ("slow-4g", Self::SLOW_4G),
+    ("fast-4g", Self::FAST_4G),
   ];
 
   #[must_use]
@@ -174,6 +171,17 @@ pub struct HttpCredentials {
   /// `"always"` sends credentials on every `APIRequest`; `"unauthorized"`
   /// (default) waits for a 401. default: unauthorized.
   pub send: Option<HttpCredentialsSend>,
+}
+
+impl HttpCredentials {
+  /// For any origin that asks.
+  pub fn new(username: impl Into<String>, password: impl Into<String>) -> Self {
+    Self {
+      username: username.into(),
+      password: password.into(),
+      ..Self::default()
+    }
+  }
 }
 
 /// Playwright takes one set of credentials or a list of them

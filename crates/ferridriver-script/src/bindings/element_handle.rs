@@ -522,7 +522,8 @@ crate::bindings::macros::qjs_impl! {
           let timeout_ms = parse_timeout_options(&ctx, options)?;
           self
             .inner
-            .wait_for_element_state(st, timeout_ms)
+            .wait_for_element_state(st)
+            .options(ferridriver::options::TimeoutOptions { timeout: timeout_ms })
             .await
             .into_js_with(&ctx)
         })
@@ -547,7 +548,8 @@ crate::bindings::macros::qjs_impl! {
           let timeout_ms = parse_timeout_options(&ctx, options)?;
           let maybe = self
             .inner
-            .wait_for_selector(&selector, timeout_ms)
+            .wait_for_selector(&selector)
+            .options(ferridriver::options::TimeoutOptions { timeout: timeout_ms })
             .await
             .into_js_with(&ctx)?;
           Ok(maybe.map(ElementHandleJs::new))

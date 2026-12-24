@@ -162,7 +162,7 @@ impl Lifecycle {
         Ok(Value::Null)
       },
       Action::AddInitScript { source } => {
-        self.context()?.add_init_script(source.into(), None).await?;
+        self.context()?.add_init_script(source).await?;
         Ok(Value::Null)
       },
       Action::ContextState => self.context_state().await,

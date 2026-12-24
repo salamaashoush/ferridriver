@@ -30,6 +30,13 @@ use crate::error::{FerriError, Result};
 use crate::network::Request;
 use crate::url_matcher::UrlMatcher;
 
+/// Playwright: `tracing.group(name, options?: { location? })`.
+#[derive(Debug, Clone, Default)]
+pub struct TracingGroupOptions {
+  /// The place in a program the viewer shows for the group.
+  pub location: Option<crate::trace::StackFrame>,
+}
+
 #[derive(Clone)]
 enum TracingBackend {
   Context(BrowserContext),
@@ -286,13 +293,36 @@ impl Tracing {
   }
 
   /// Playwright: `tracing.group(name, options?: { location? })`. Nests
-  /// everything recorded until [`Self::group_end`] under one titled
-  /// entry in the viewer's action tree.
+  /// everything recorded until [`Self::group_end`], or until the returned
+  /// [`crate::disposable::Disposable`] is disposed of, under one titled entry
+  /// in the viewer's action tree.
   ///
   /// # Errors
   ///
   /// Errors if tracing was not started.
-  pub fn group(&self, name: String, location: Option<crate::trace::StackFrame>) -> Result<()> {
+  #[track_caller]
+  pub fn group(
+    &self,
+    name: impl Into<String>,
+  ) -> crate::action::Action<'static, TracingGroupOptions, crate::disposable::Disposable> {
+    let (tracing, name) = (self.clone(), name.into());
+    crate::action::Action::new(move |options: TracingGroupOptions| {
+      Box::pin(async move {
+        tracing.begin_group(name, options.location)?;
+        Ok(crate::disposable::Disposable::new(move || async move {
+          tracing.group_end()
+        }))
+      })
+    })
+  }
+
+  /// [`Self::group`] at once, for a binding layer whose call answers without
+  /// a promise.
+  ///
+  /// # Errors
+  ///
+  /// As [`Self::group`].
+  pub fn begin_group(&self, name: String, location: Option<crate::trace::StackFrame>) -> Result<()> {
     let ctx = match &self.backend {
       TracingBackend::HttpClient(http) => return http.group(name, location),
       TracingBackend::Context(ctx) => ctx,

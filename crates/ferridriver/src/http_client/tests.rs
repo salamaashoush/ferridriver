@@ -1430,7 +1430,7 @@ mod rfc6265_and_request_parity_tests {
     let client = HttpClient::new(HttpClientOptions::default());
     let tracing = client.tracing();
     assert!(tracing.stop().await.is_err());
-    assert!(tracing.group("early".into(), None).is_err());
+    assert!(tracing.group("early").await.is_err());
 
     let dir = std::env::temp_dir().join(format!("fd-api-trace-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1448,9 +1448,9 @@ mod rfc6265_and_request_parity_tests {
       .unwrap();
     assert!(tracing.start().await.is_err());
 
-    tracing.group("fetch-group".into(), None).unwrap();
+    let group = tracing.group("fetch-group").await.unwrap();
     assert_eq!(client.get(&format!("{base}/chunk1?a=1")).await.unwrap().status(), 200);
-    tracing.group_end().unwrap();
+    group.dispose().await.unwrap();
 
     tracing
       .stop_chunk()

@@ -259,7 +259,7 @@ impl ScreencastJs {
       Some(val) if !val.is_undefined() && !val.is_null() => Some(serde_from_js(&ctx, val)?),
       _ => None,
     };
-    let disposable = self.inner.show_actions(opts).await.into_js_with(&ctx)?;
+    let disposable = self.inner.show_actions().maybe_options(opts).await.into_js_with(&ctx)?;
     disposable_to_js(&ctx, disposable)
   }
 
@@ -289,7 +289,12 @@ impl ScreencastJs {
       Some(val) if !val.is_undefined() && !val.is_null() => Some(serde_from_js(&ctx, val)?),
       _ => None,
     };
-    let handle = self.inner.show_overlay(&html, opts).await.into_js_with(&ctx)?;
+    let handle = self
+      .inner
+      .show_overlay(&html)
+      .maybe_options(opts)
+      .await
+      .into_js_with(&ctx)?;
     let instance = Class::instance(ctx.clone(), ScreencastOverlayJs { inner: handle })?;
     let obj: Object<'js> = instance.clone().into_inner();
     attach_async_dispose(&ctx, &obj);
@@ -303,7 +308,11 @@ impl ScreencastJs {
   /// Rejects if overlay removal fails.
   #[qjs(rename = "hideOverlay")]
   pub async fn hide_overlay(&self, ctx: Ctx<'_>, id: Opt<String>) -> rquickjs::Result<()> {
-    self.inner.hide_overlay(id.0.as_deref()).await.into_js_with(&ctx)
+    match id.0 {
+      Some(id) => self.inner.hide_overlay(&id).await,
+      None => self.inner.remove_overlays().await,
+    }
+    .into_js_with(&ctx)
   }
 
   /// Playwright: `screencast.showOverlays(): Promise<void>`.
@@ -342,6 +351,11 @@ impl ScreencastJs {
       Some(val) if !val.is_undefined() && !val.is_null() => Some(serde_from_js(&ctx, val)?),
       _ => None,
     };
-    self.inner.show_chapter(&title, opts).await.into_js_with(&ctx)
+    self
+      .inner
+      .show_chapter(&title)
+      .maybe_options(opts)
+      .await
+      .into_js_with(&ctx)
   }
 }

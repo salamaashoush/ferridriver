@@ -549,16 +549,21 @@ impl BrowserContext {
     }))
   }
 
-  /// Delete a specific cookie by name and optional domain
-  /// (matches Playwright's `context.clearCookies({ name })`).
+  /// Delete the cookies called `name`, of every domain or of `.domain(..)`.
   ///
   /// # Errors
   ///
   /// Returns an error if the context does not exist or deleting fails.
-  pub async fn delete_cookie(&self, name: &str, domain: Option<&str>) -> Result<()> {
-    let state = self.state.read().await;
-    let ctx = state.context(&self.name)?;
-    ctx.delete_cookie(name, domain).await
+  #[track_caller]
+  pub fn delete_cookie(&self, name: &str) -> crate::action::Action<'static, crate::options::DeleteCookieOptions, ()> {
+    let (context, name) = (self.clone(), name.to_owned());
+    crate::action::Action::new(move |options: crate::options::DeleteCookieOptions| {
+      Box::pin(async move {
+        let state = context.state.read().await;
+        let state = state.context(&context.name)?;
+        state.delete_cookie(&name, options.domain.as_deref()).await
+      })
+    })
   }
 }
 

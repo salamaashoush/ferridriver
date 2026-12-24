@@ -116,11 +116,11 @@ impl Page {
     let behavior = options
       .and_then(|o| o.behavior)
       .map(|b| parse_unroute_behavior(&b))
-      .transpose()?
-      .unwrap_or_default();
+      .transpose()?;
     self
       .inner
-      .unroute_all(Some(behavior))
+      .unroute_all()
+      .options(ferridriver::options::UnrouteAllOptions { behavior })
       .await
       .map_err(crate::error::to_napi)?;
     self.routes.clear();

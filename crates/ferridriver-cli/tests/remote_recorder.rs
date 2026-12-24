@@ -558,7 +558,7 @@ async fn the_selection_moves_only_when_asked(browser: ferridriver::Browser) -> a
           .map_err(|error| ferridriver::FerriError::backend(error.to_string()))
       })
       .await?;
-    popup.wait_for_load_state(None).await?;
+    popup.wait_for_load_state().await?;
     popups.push(popup);
     let listed = pages_where(&mut events, "the popup in the page list", |pages| {
       pages.len() == count && pages.iter().all(|page| !page.title.is_empty())
@@ -630,7 +630,7 @@ async fn the_selection_moves_only_when_asked(browser: ferridriver::Browser) -> a
     );
     tokio::time::sleep(Duration::from_millis(50)).await;
   };
-  slow.wait_for_load_state(None).await?;
+  slow.wait_for_load_state().await?;
   let reply = press(&endpoint, "c", None).await?;
   ensure!(reply.ok, "{:?}", reply.error);
   ensure!(
@@ -840,7 +840,7 @@ async fn a_popup_opened_after_another_step_replaces_the_step_that_opened_it() ->
         .map_err(|error| ferridriver::FerriError::backend(error.to_string()))
     })
     .await?;
-  popup.wait_for_load_state(None).await?;
+  popup.wait_for_load_state().await?;
 
   // The opener's button opens its popup only after a step on the first
   // popup has been recorded, in the popup a viewer selected.

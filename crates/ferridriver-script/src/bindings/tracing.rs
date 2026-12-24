@@ -111,7 +111,7 @@ impl TracingJs {
     options: Opt<Value<'js>>,
   ) -> rquickjs::Result<()> {
     let location = parse_group_location(&options)?;
-    self.inner.group(name, location).into_js_with(&ctx)
+    self.inner.begin_group(name, location).into_js_with(&ctx)
   }
 
   /// Playwright: `tracing.groupEnd()`.

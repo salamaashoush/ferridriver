@@ -509,7 +509,8 @@ pub(crate) async fn analyze_performance_impl(page: &Page, opts: PerformanceOptio
   }
 
   let categories = resolve_trace_categories(opts.categories, opts.include_selector_stats);
-  if let Err(err) = page.start_tracing(categories.as_deref()).await {
+  let tracing = ferridriver::options::PageTracingOptions { categories };
+  if let Err(err) = page.start_tracing().options(tracing).await {
     cleanup_coverage(page, js_cov_started, css_cov_started).await;
     return Err(err);
   }

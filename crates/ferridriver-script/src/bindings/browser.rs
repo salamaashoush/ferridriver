@@ -291,13 +291,15 @@ crate::bindings::macros::qjs_impl! {
       crate::bindings::convert::writable(&ctx, std::path::Path::new(path))?;
     }
     let core_opts = ferridriver::browser::BrowserTracingOptions {
+      page: traced,
       path: parsed.path.map(std::path::PathBuf::from),
       screenshots: parsed.screenshots.unwrap_or(false),
       categories: parsed.categories,
     };
     self
       .inner
-      .start_tracing(traced.as_ref(), core_opts)
+      .start_tracing()
+      .options(core_opts)
       .await
       .into_js_with(&ctx)
   }

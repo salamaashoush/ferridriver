@@ -195,7 +195,12 @@ impl Locator {
     let style = options
       .and_then(|o| o.get("style").cloned())
       .and_then(crate::types::highlight_style_to_rust);
-    let disposable = self.inner.highlight(style).await.map_err(crate::error::to_napi)?;
+    let disposable = self
+      .inner
+      .highlight()
+      .options(ferridriver::options::HighlightOptions { style })
+      .await
+      .map_err(crate::error::to_napi)?;
     Ok(crate::disposable::Disposable::wrap(disposable))
   }
 

@@ -176,19 +176,19 @@ impl BrowserContext {
   ///
   /// Returns an error if `evaluation_script` lowering fails, the context
   /// does not exist, or script injection fails on any page.
-  pub async fn add_init_script(
+  #[track_caller]
+  pub fn add_init_script(
     &self,
-    script: crate::options::InitScriptSource,
-    arg: Option<serde_json::Value>,
-  ) -> Result<crate::disposable::Disposable> {
-    let source = crate::options::evaluation_script(script, arg.as_ref())?;
-    self
-      .traced(
-        "addInitScript",
-        serde_json::json!({}),
-        self.add_init_script_source(source),
-      )
-      .await
+    script: impl Into<crate::options::InitScriptSource>,
+  ) -> crate::action::Action<'static, crate::options::AddInitScriptOptions, crate::disposable::Disposable> {
+    let (context, script) = (self.clone(), script.into());
+    crate::action::Action::new(move |options: crate::options::AddInitScriptOptions| {
+      Box::pin(async move {
+        let source = crate::options::evaluation_script(script, options.arg.as_ref())?;
+        let added = context.add_init_script_source(source);
+        context.traced("addInitScript", serde_json::json!({}), added).await
+      })
+    })
   }
 
   /// Playwright: `browserContext.addInitScript(script, arg, {
@@ -335,7 +335,7 @@ impl BrowserContext {
       guard.contains_key(&composite)
     };
     if routed {
-      self.unroute_all(None).await?;
+      self.unroute_all().await?;
     }
 
     let bindings: Vec<String> = {
@@ -370,16 +370,16 @@ impl BrowserContext {
     let options = self.state.read().await.get_context_options(&composite);
     if let Some(options) = options {
       if options.geolocation.is_some() {
-        self.set_geolocation(None).await?;
+        self.clear_geolocation().await?;
       }
       if options.offline == Some(true) {
         self.set_offline(false).await?;
       }
       if options.network_conditions.is_some_and(|c| c.is_throttled()) {
-        self.set_network_conditions(None).await?;
+        self.clear_network_conditions().await?;
       }
       if options.cpu_throttling_rate.is_some_and(|r| r > 1.0) {
-        self.set_cpu_throttling(None).await?;
+        self.clear_cpu_throttling().await?;
       }
       if options.extra_http_headers.is_some_and(|headers| !headers.is_empty()) {
         self
@@ -387,7 +387,7 @@ impl BrowserContext {
           .await?;
       }
       if options.http_credentials.is_some() {
-        self.set_http_credentials(None).await?;
+        self.clear_http_credentials().await?;
       }
     }
     Ok(())
@@ -416,14 +416,27 @@ impl BrowserContext {
     Ok(())
   }
 
-  /// Playwright: `browserContext.setGeolocation(geolocation | null)` —
-  /// for the pages open now and the ones opened later. `None` ends the
-  /// emulation.
+  /// Playwright: `browserContext.setGeolocation(geolocation)`: where the pages
+  /// open now and the ones opened later are. `(latitude, longitude)` does.
   ///
   /// # Errors
   ///
   /// Returns an error if the browser refuses the change for any page.
-  pub async fn set_geolocation(&self, geolocation: Option<crate::options::Geolocation>) -> Result<()> {
+  pub async fn set_geolocation(&self, geolocation: impl Into<crate::options::Geolocation>) -> Result<()> {
+    self.change_geolocation(Some(geolocation.into())).await
+  }
+
+  /// Playwright: `browserContext.setGeolocation(null)`, the end of
+  /// [`Self::set_geolocation`].
+  ///
+  /// # Errors
+  ///
+  /// As [`Self::set_geolocation`].
+  pub async fn clear_geolocation(&self) -> Result<()> {
+    self.change_geolocation(None).await
+  }
+
+  async fn change_geolocation(&self, geolocation: Option<crate::options::Geolocation>) -> Result<()> {
     self
       .traced(
         "setGeolocation",
@@ -503,14 +516,13 @@ impl BrowserContext {
   }
 
   /// Throttles the network of every page in the context, open and
-  /// future; `None` lifts it. Not in Playwright. Chromium only.
+  /// future: `NetworkConditions::SLOW_4G`. Not in Playwright. Chromium only.
   ///
   /// # Errors
   ///
   /// Invalid numbers, a backend that cannot throttle, or a failure
   /// applying the conditions to an open page.
-  pub async fn set_network_conditions(&self, conditions: Option<crate::options::NetworkConditions>) -> Result<()> {
-    let conditions = conditions.unwrap_or(crate::options::NetworkConditions::NONE);
+  pub async fn set_network_conditions(&self, conditions: crate::options::NetworkConditions) -> Result<()> {
     conditions.validate()?;
     let params = serde_json::json!({
       "latency": conditions.latency,
@@ -526,15 +538,25 @@ impl BrowserContext {
       .await
   }
 
-  /// Slows every page's CPU by `rate` (`4.0` is four times slower);
-  /// `None` lifts it. Not in Playwright. Chromium only.
+  /// Lifts [`Self::set_network_conditions`].
+  ///
+  /// # Errors
+  ///
+  /// As [`Self::set_network_conditions`].
+  pub async fn clear_network_conditions(&self) -> Result<()> {
+    self
+      .set_network_conditions(crate::options::NetworkConditions::NONE)
+      .await
+  }
+
+  /// Slows every page's CPU by `rate`: `4.0` is four times slower. Not in
+  /// Playwright. Chromium only.
   ///
   /// # Errors
   ///
   /// A rate below 1, a backend that cannot throttle, or a failure
   /// applying it to an open page.
-  pub async fn set_cpu_throttling(&self, rate: Option<f64>) -> Result<()> {
-    let rate = rate.unwrap_or(1.0);
+  pub async fn set_cpu_throttling(&self, rate: f64) -> Result<()> {
     if !(rate.is_finite() && rate >= 1.0) {
       return Err(crate::error::FerriError::invalid_argument(
         "rate",
@@ -550,27 +572,40 @@ impl BrowserContext {
       .await
   }
 
-  /// Playwright: `browserContext.setHTTPCredentials(httpCredentials:
-  /// HttpCredentials | HttpCredentials[] | null)`
-  /// (`packages/playwright-core/src/client/browserContext.ts`). A
-  /// challenge is answered with the first entry bound to no origin or to
-  /// the request's.
-  /// Stores the credentials on the context options bag so pages opened
-  /// later inherit them, and applies them to every already-open page.
-  /// Passing `None` clears stored credentials — future 401 challenges
-  /// then surface as the browser's native auth dialog rather than being
-  /// answered automatically.
+  /// Lifts [`Self::set_cpu_throttling`].
   ///
-  /// The bag mutation alone cannot express "clear" (the per-field
-  /// `apply_context_options` future is keyed on `Some`), so this drives
-  /// the dedicated [`crate::Page::set_http_credentials`] backend path on
-  /// each open page directly.
+  /// # Errors
+  ///
+  /// As [`Self::set_cpu_throttling`].
+  pub async fn clear_cpu_throttling(&self) -> Result<()> {
+    self.set_cpu_throttling(1.0).await
+  }
+
+  /// Playwright: `browserContext.setHTTPCredentials(httpCredentials:
+  /// HttpCredentials | HttpCredentials[])`
+  /// (`packages/playwright-core/src/client/browserContext.ts`), for the pages
+  /// open now and the ones opened later. A challenge is answered with the
+  /// first entry bound to no origin or to the request's.
   ///
   /// # Errors
   ///
   /// Returns an error if any open page's backend rejects the change
   /// (e.g. a backend that does not support auth-challenge interception).
-  pub async fn set_http_credentials(&self, credentials: Option<Vec<crate::options::HttpCredentials>>) -> Result<()> {
+  pub async fn set_http_credentials(&self, credentials: impl Into<Vec<crate::options::HttpCredentials>>) -> Result<()> {
+    self.change_http_credentials(Some(credentials.into())).await
+  }
+
+  /// Playwright: `browserContext.setHTTPCredentials(null)`. The browser asks
+  /// its user about a challenge from then on.
+  ///
+  /// # Errors
+  ///
+  /// As [`Self::set_http_credentials`].
+  pub async fn clear_http_credentials(&self) -> Result<()> {
+    self.change_http_credentials(None).await
+  }
+
+  async fn change_http_credentials(&self, credentials: Option<Vec<crate::options::HttpCredentials>>) -> Result<()> {
     self
       .traced(
         "setHTTPCredentials",
@@ -580,6 +615,8 @@ impl BrowserContext {
       .await
   }
 
+  // The bag alone cannot say that there are none any more: a page applies
+  // the fields that are set. Each open page is told itself.
   async fn set_http_credentials_untraced(
     &self,
     credentials: Option<Vec<crate::options::HttpCredentials>>,
@@ -1011,7 +1048,15 @@ impl BrowserContext {
   /// # Errors
   ///
   /// Returns an error if the underlying interception teardown fails.
-  pub async fn unroute_all(&self, behavior: Option<crate::options::UnrouteBehavior>) -> Result<()> {
+  #[track_caller]
+  pub fn unroute_all(&self) -> crate::action::Action<'static, crate::options::UnrouteAllOptions, ()> {
+    let context = self.clone();
+    crate::action::Action::new(move |options: crate::options::UnrouteAllOptions| {
+      Box::pin(async move { context.unroute_all_impl(options.behavior.unwrap_or_default()).await })
+    })
+  }
+
+  async fn unroute_all_impl(&self, behavior: crate::options::UnrouteBehavior) -> Result<()> {
     {
       let registry = self.state.read().await.context_routes_handle();
       let mut guard = registry.write().await;
@@ -1023,7 +1068,7 @@ impl BrowserContext {
     };
     for page in inner_pages {
       page
-        .unroute_all(behavior.unwrap_or_default(), Some(crate::route::RouteScope::Context))
+        .unroute_all(behavior, Some(crate::route::RouteScope::Context))
         .await?;
     }
     Ok(())

@@ -50,7 +50,7 @@ async fn wait_for_hidden(world: &mut BrowserWorld, selector: String) {
 async fn wait_for_page_load(world: &mut BrowserWorld) {
   world
     .page()?
-    .wait_for_load_state(Some(LoadState::Load))
+    .wait_for_load_state()
     .await
     .map_err(|e| StepError::wrap("wait for page load", &e))?;
 }
@@ -60,7 +60,8 @@ async fn wait_for_load_state(world: &mut BrowserWorld, state: String) {
   let state = LoadState::parse_option("state", &state).map_err(|e| StepError::from(e.to_string()))?;
   world
     .page()?
-    .wait_for_load_state(Some(state))
+    .wait_for_load_state()
+    .state(state)
     .await
     .map_err(|e| StepError::wrap(format!("wait for load state \"{state}\""), &e))?;
 }

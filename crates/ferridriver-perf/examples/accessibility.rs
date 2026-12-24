@@ -24,7 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let context = browser.new_context().await?;
   let page = context.new_page().await?;
   page.goto(&url).await?;
-  page.wait_for_load_state(None).await?;
+  page.wait_for_load_state().await?;
   let report = page.check_accessibility().await?;
   browser.close().await?;
   writeln!(std::io::stdout().lock(), "{}", serde_json::to_string_pretty(&report)?)?;

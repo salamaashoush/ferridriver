@@ -446,36 +446,25 @@ impl Page {
   ///
   /// Playwright: `page.waitForLoadState(state?, options?: { timeout? })`.
   ///
+  /// ```ignore
+  /// page.wait_for_load_state().state(LoadState::NetworkIdle).timeout(5_000).await?;
+  /// ```
+  ///
   /// # Errors
   ///
   /// Returns an error if the wait times out before the load state is reached.
   #[track_caller]
-  pub fn wait_for_load_state(
-    &self,
-    state: Option<crate::options::LoadState>,
-  ) -> crate::action::Action<'static, crate::options::WaitForLoadStateOptions, ()> {
+  pub fn wait_for_load_state(&self) -> crate::action::Action<'static, crate::options::WaitForLoadStateOptions, ()> {
     let page = self.clone();
-    crate::action::Action::new(move |opts| {
+    crate::action::Action::new(move |opts: crate::options::WaitForLoadStateOptions| {
       Box::pin(async move {
+        let state = serde_json::json!({ "state": opts.state.unwrap_or_default().as_str() });
+        let frame = page.main_frame();
         page
-          .traced(
-            "waitForLoadState",
-            serde_json::json!({ "state": state.unwrap_or_default().as_str() }),
-            page.wait_for_load_state_impl(state, opts),
-          )
+          .traced("waitForLoadState", state, frame.wait_for_load_state_impl(opts))
           .await
       })
     })
-  }
-
-  /// Implementation of [`Self::wait_for_load_state`], which is the main
-  /// frame's.
-  pub(crate) async fn wait_for_load_state_impl(
-    &self,
-    state: Option<crate::options::LoadState>,
-    opts: crate::options::WaitForLoadStateOptions,
-  ) -> Result<()> {
-    self.main_frame().wait_for_load_state_impl(state, opts).await
   }
 
   // ── Focus / dispatch ─────────────────────────────────────────────────
@@ -489,7 +478,11 @@ impl Page {
     self.locator(selector).focus().await
   }
 
-  /// Dispatch an event on an element by selector.
+  /// Playwright: `page.dispatchEvent(selector, type, eventInit?, options?)`.
+  ///
+  /// ```ignore
+  /// page.dispatch_event("#menu", "keydown").event_init(json!({ "key": "Escape" })).await?;
+  /// ```
   ///
   /// # Errors
   ///
@@ -499,17 +492,12 @@ impl Page {
     &self,
     selector: &str,
     event_type: &str,
-    event_init: crate::protocol::SerializedArgument,
   ) -> crate::action::Action<'static, crate::options::DispatchEventOptions, ()> {
     let page = self.clone();
     let selector = selector.to_string();
     let event_type = event_type.to_string();
     crate::action::Action::new(move |opts| {
-      Box::pin(async move {
-        page
-          .dispatch_event_impl(&selector, &event_type, event_init, Some(opts))
-          .await
-      })
+      Box::pin(async move { page.dispatch_event_impl(&selector, &event_type, opts).await })
     })
   }
 
@@ -518,13 +506,9 @@ impl Page {
     &self,
     selector: &str,
     event_type: &str,
-    event_init: crate::protocol::SerializedArgument,
-    opts: Option<crate::options::DispatchEventOptions>,
+    opts: crate::options::DispatchEventOptions,
   ) -> Result<()> {
-    self
-      .locator(selector)
-      .dispatch_event_impl(event_type, event_init, opts)
-      .await
+    self.locator(selector).dispatch_event_impl(event_type, opts).await
   }
 
   /// Check if an element is editable (not disabled, not readonly).

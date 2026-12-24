@@ -87,7 +87,7 @@ impl TraceStreaming {
 /// One frame of an action's call stack (`trace.ts` `StackFrame`). The
 /// viewer's Source tab loads `resources/src@<sha1-of-file-path>.txt`
 /// for the top frame's `file` when the trace embeds sources.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct StackFrame {
   pub file: String,
   pub line: u32,

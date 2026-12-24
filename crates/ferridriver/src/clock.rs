@@ -45,7 +45,62 @@ pub enum ClockTicks {
   Text(String),
 }
 
+impl From<&str> for ClockTime {
+  fn from(date: &str) -> Self {
+    Self::Text(date.to_owned())
+  }
+}
+
+impl From<String> for ClockTime {
+  fn from(date: String) -> Self {
+    Self::Text(date)
+  }
+}
+
+impl From<std::time::SystemTime> for ClockTime {
+  fn from(time: std::time::SystemTime) -> Self {
+    let millis = |span: std::time::Duration| span.as_secs_f64() * 1000.0;
+    Self::Millis(match time.duration_since(std::time::UNIX_EPOCH) {
+      Ok(since) => millis(since),
+      Err(before) => -millis(before.duration()),
+    })
+  }
+}
+
+impl From<&str> for ClockTicks {
+  fn from(time: &str) -> Self {
+    Self::Text(time.to_owned())
+  }
+}
+
+impl From<String> for ClockTicks {
+  fn from(time: String) -> Self {
+    Self::Text(time)
+  }
+}
+
+impl From<std::time::Duration> for ClockTicks {
+  fn from(span: std::time::Duration) -> Self {
+    Self::Millis(span.as_secs_f64() * 1000.0)
+  }
+}
+
+/// Whole milliseconds.
+impl From<u32> for ClockTicks {
+  fn from(millis: u32) -> Self {
+    Self::Millis(f64::from(millis))
+  }
+}
+
+/// Playwright: `clock.install(options?: { time? })`.
+#[derive(Debug, Clone, Default)]
+pub struct ClockInstallOptions {
+  /// What time it is. Default: now.
+  pub time: Option<ClockTime>,
+}
+
 /// `context.clock` handle. Cheap to construct (wraps a [`BrowserContext`]).
+#[derive(Debug, Clone)]
 pub struct Clock {
   ctx: BrowserContext,
 }
@@ -61,15 +116,26 @@ impl Clock {
   /// `AbortSignal.timeout` are faked, auto-advancing from `time`,
   /// default: current system time).
   ///
+  /// ```ignore
+  /// context.clock().install().time("2024-02-02T10:00:00Z").await?;
+  /// context.clock().fast_forward(Duration::from_secs(30)).await?;
+  /// ```
+  ///
   /// # Errors
   ///
   /// Errors on an invalid `time` or if delivery to the page fails.
-  pub async fn install(&self, time: Option<ClockTime>) -> Result<()> {
-    let time_ms = match time {
-      Some(t) => parse_time(&t)?,
-      None => now_epoch_ms(),
-    };
-    self.dispatch("install", Some(time_ms)).await
+  #[track_caller]
+  pub fn install(&self) -> crate::action::Action<'static, ClockInstallOptions, ()> {
+    let clock = self.clone();
+    crate::action::Action::new(move |options: ClockInstallOptions| {
+      Box::pin(async move {
+        let time_ms = match options.time {
+          Some(time) => parse_time(&time)?,
+          None => now_epoch_ms(),
+        };
+        clock.dispatch("install", Some(time_ms)).await
+      })
+    })
   }
 
   /// Playwright: `clock.fastForward(ticks)`. Jumps forward, firing each
@@ -78,8 +144,8 @@ impl Clock {
   /// # Errors
   ///
   /// Errors on an invalid `ticks` grammar or a page-side engine error.
-  pub async fn fast_forward(&self, ticks: ClockTicks) -> Result<()> {
-    let ticks_ms = parse_ticks(&ticks)?;
+  pub async fn fast_forward(&self, ticks: impl Into<ClockTicks>) -> Result<()> {
+    let ticks_ms = parse_ticks(&ticks.into())?;
     self.dispatch("fastForward", Some(ticks_ms)).await
   }
 
@@ -89,8 +155,8 @@ impl Clock {
   /// # Errors
   ///
   /// Errors on an invalid `time` or when `time` is in the past.
-  pub async fn pause_at(&self, time: ClockTime) -> Result<()> {
-    let time_ms = parse_time(&time)?;
+  pub async fn pause_at(&self, time: impl Into<ClockTime>) -> Result<()> {
+    let time_ms = parse_time(&time.into())?;
     self.dispatch("pauseAt", Some(time_ms)).await
   }
 
@@ -110,8 +176,8 @@ impl Clock {
   ///
   /// Errors on an invalid `ticks` grammar, negative ticks, or a timer
   /// callback exception (rethrown by the engine).
-  pub async fn run_for(&self, ticks: ClockTicks) -> Result<()> {
-    let ticks_ms = parse_ticks(&ticks)?;
+  pub async fn run_for(&self, ticks: impl Into<ClockTicks>) -> Result<()> {
+    let ticks_ms = parse_ticks(&ticks.into())?;
     self.dispatch("runFor", Some(ticks_ms)).await
   }
 
@@ -121,8 +187,8 @@ impl Clock {
   /// # Errors
   ///
   /// Errors on an invalid `time`.
-  pub async fn set_fixed_time(&self, time: ClockTime) -> Result<()> {
-    let time_ms = parse_time(&time)?;
+  pub async fn set_fixed_time(&self, time: impl Into<ClockTime>) -> Result<()> {
+    let time_ms = parse_time(&time.into())?;
     self.dispatch("setFixedTime", Some(time_ms)).await
   }
 
@@ -132,8 +198,8 @@ impl Clock {
   /// # Errors
   ///
   /// Errors on an invalid `time`.
-  pub async fn set_system_time(&self, time: ClockTime) -> Result<()> {
-    let time_ms = parse_time(&time)?;
+  pub async fn set_system_time(&self, time: impl Into<ClockTime>) -> Result<()> {
+    let time_ms = parse_time(&time.into())?;
     self.dispatch("setSystemTime", Some(time_ms)).await
   }
 

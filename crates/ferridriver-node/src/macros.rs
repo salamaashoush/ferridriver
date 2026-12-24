@@ -189,7 +189,10 @@ macro_rules! napi_selector_surface {
         let handle = $crate::error::IntoNapi::into_napi(
           self
             .inner
-            .query_selector(&selector, options.and_then(|o| o.strict))
+            .query_selector(&selector)
+            .options(ferridriver::options::QuerySelectorOptions {
+              strict: options.and_then(|o| o.strict),
+            })
             .await,
         )?;
         Ok(handle.map($crate::element_handle::ElementHandle::wrap))
@@ -355,13 +358,10 @@ macro_rules! napi_selector_surface {
       ) -> napi::Result<()> {
         $crate::error::IntoNapi::into_napi(
           $crate::abort::Bag::bag(
-            self.inner.dispatch_event(
-              &selector,
-              &event_type,
-              $crate::page::build_evaluate_argument(event_init, false)?,
-            ),
+            self.inner.dispatch_event(&selector, &event_type),
             options,
           )?
+          .event_init($crate::page::build_evaluate_argument(event_init, false)?)
           .await,
         )
       }
@@ -551,7 +551,9 @@ macro_rules! napi_selector_surface {
         let state = state.map(|state| ferridriver::options::LoadState::parse_option("state", &state));
         let state = $crate::error::IntoNapi::into_napi(state.transpose())?;
         $crate::error::IntoNapi::into_napi(
-          $crate::abort::Bag::bag(self.inner.wait_for_load_state(state), options)?.await,
+          $crate::abort::Bag::bag(self.inner.wait_for_load_state(), options)?
+            .state(state.unwrap_or_default())
+            .await,
         )
       }
 
@@ -731,13 +733,9 @@ macro_rules! napi_element_actions {
         options: Option<$crate::types::DispatchEventOptions>,
       ) -> napi::Result<()> {
         $crate::error::IntoNapi::into_napi(
-          $crate::abort::Bag::bag(
-            self
-              .inner
-              .dispatch_event(&event_type, $crate::page::build_evaluate_argument(event_init, false)?),
-            options,
-          )?
-          .await,
+          $crate::abort::Bag::bag(self.inner.dispatch_event(&event_type), options)?
+            .event_init($crate::page::build_evaluate_argument(event_init, false)?)
+            .await,
         )
       }
 

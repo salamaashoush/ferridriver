@@ -152,12 +152,12 @@ impl Browser {
   ) -> Result<()> {
     let opts = options.unwrap_or_default();
     let core_opts = ferridriver::browser::BrowserTracingOptions {
+      page: page.map(crate::page::Page::inner_arc),
       path: opts.path.map(std::path::PathBuf::from),
       screenshots: opts.screenshots.unwrap_or(false),
       categories: opts.categories,
     };
-    let page = page.map(crate::page::Page::inner_arc);
-    self.inner.start_tracing(page.as_ref(), core_opts).await.into_napi()
+    self.inner.start_tracing().options(core_opts).await.into_napi()
   }
 
   /// Playwright: `browser.stopTracing(): Promise<Buffer>`. Chromium-only.

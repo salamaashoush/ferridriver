@@ -538,7 +538,8 @@ crate::bindings::macros::qjs_impl! {
       call_site
         .scope(async move {
           let style = parse_highlight_style(options)?;
-          let disposable = self.inner.highlight(style).await.into_js_with(&ctx)?;
+          let options = ferridriver::options::HighlightOptions { style };
+          let disposable = self.inner.highlight().options(options).await.into_js_with(&ctx)?;
           Ok(crate::bindings::disposable::DisposableJs::new(disposable))
         })
         .await

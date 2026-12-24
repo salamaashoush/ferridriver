@@ -127,8 +127,8 @@ impl Android {
   /// Playwright: `android.setDefaultTimeout(timeout: number)`. The
   /// default timeout of every device listed from now on; a device
   /// already handed out keeps its own.
-  pub fn set_default_timeout(&self, timeout_ms: u64) {
-    self.default_timeout.store(timeout_ms, Ordering::Relaxed);
+  pub fn set_default_timeout(&self, timeout: impl Into<crate::options::TimeoutMs>) {
+    self.default_timeout.store(timeout.into().0, Ordering::Relaxed);
   }
 
   /// Playwright: `android.connect(endpoint, options?): Promise<AndroidDevice>`.

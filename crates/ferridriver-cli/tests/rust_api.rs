@@ -6,9 +6,10 @@
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
+use ferridriver::ElementState;
 use ferridriver::JSHandle;
 use ferridriver::backend::CookieData;
-use ferridriver::options::ActionScroll;
+use ferridriver::options::{ActionScroll, HttpCredentials, InitScriptSource};
 use ferridriver::prelude::*;
 use ferridriver::web_socket_route::WsMessage;
 
@@ -71,7 +72,7 @@ async fn events(page: &Page) -> anyhow::Result<()> {
   page.off(listener);
 
   page.on_async(event::Dialog, |dialog| async move {
-    let _ = dialog.accept(Some("Ada")).await;
+    let _ = dialog.accept_with("Ada").await;
   });
   let named: String = page.evaluate("() => prompt('Who?')").await?;
   ensure!(named == "Ada", "the prompt was answered {named:?}");
@@ -315,7 +316,88 @@ async fn options(browser: &Browser) -> anyhow::Result<()> {
   let unscrolled = page.click("button").scroll(ActionScroll::None).timeout(500).await;
   ensure!(unscrolled.is_err(), "clicked out of view");
   page.click("button").scroll(ActionScroll::Auto).await?;
+
+  let whereabouts = "() => new Promise(done => navigator.geolocation.getCurrentPosition(
+    ({ coords }) => done(Math.round(coords.latitude)), () => done(null), { timeout: 500 }))";
+  context.set_geolocation((10.0, 20.0)).await?;
+  let latitude: Option<f64> = page.evaluate(whereabouts).await?;
+  ensure!(latitude == Some(10.0), "{latitude:?}");
+  context
+    .set_http_credentials(HttpCredentials::new("ada", "secret"))
+    .await?;
+  context.clear_http_credentials().await?;
   context.close().await?;
+  Ok(())
+}
+
+/// What is optional is a setter on what is awaited, and a plain value where a
+/// call has one.
+async fn builders(context: &BrowserContext) -> anyhow::Result<()> {
+  let page = context.new_page().await?;
+  let every = page.add_init_script("window.every = 'document'").await?;
+  let greet = InitScriptSource::Function {
+    body: "name => { window.greeting = `hello ${name}`; }".into(),
+  };
+  page.add_init_script(greet).arg("Ada").await?;
+  page.goto(&format!("{ORIGIN}/")).await?;
+  let set: (String, String) = page.evaluate("() => [window.every, window.greeting]").await?;
+  ensure!(set == ("document".into(), "hello Ada".into()), "{set:?}");
+  every.dispose().await?;
+  page.goto(&format!("{ORIGIN}/")).await?;
+  ensure!(page.evaluate::<String>("() => typeof window.every").await? == "undefined");
+
+  page
+    .set_content(
+      "<p>one</p><p>two</p><input onkeydown='window.key = event.key'><button disabled>late</button>
+      <script>setTimeout(() => { document.querySelector('button').disabled = false }, 100)</script>",
+    )
+    .await?;
+  page
+    .dispatch_event("input", "keydown")
+    .event_init(serde_json::json!({ "key": "Escape" }))
+    .timeout(WAIT)
+    .await?;
+  ensure!(page.evaluate::<String>("() => window.key").await? == "Escape");
+  let first = page.query_selector("p").await?.context("a paragraph")?;
+  ensure!(first.text_content().await?.as_deref() == Some("one"));
+  let several = page.query_selector("p").strict(true).await.err();
+  ensure!(
+    several.as_ref().is_some_and(FerriError::is_strict_mode_violation),
+    "{several:?}"
+  );
+  let button = page.query_selector("button").await?.context("a button")?;
+  let early = button.wait_for_element_state(ElementState::Hidden).timeout(50).await;
+  ensure!(early.is_err_and(|error| error.is_timeout_error()));
+  button
+    .wait_for_element_state(ElementState::Enabled)
+    .timeout(WAIT)
+    .await?;
+  page
+    .wait_for_load_state()
+    .state(LoadState::NetworkIdle)
+    .timeout(WAIT)
+    .await?;
+
+  page
+    .route("**/taken", |route| route.fulfill(FulfillResponse::text("taken")))
+    .await?;
+  ensure!(answered(&page, "/taken").await? == "taken");
+  page.unroute_all().await?;
+  ensure!(answered(&page, "/taken").await? == "page");
+
+  let clock = context.clock();
+  clock.install().time("2024-02-02T10:00:00Z").await?;
+  clock.pause_at("2024-02-02T11:00:00Z").await?;
+  clock.fast_forward(Duration::from_secs(90)).await?;
+  clock.run_for("00:30").await?;
+  let now: String = page.evaluate("() => new Date().toISOString()").await?;
+  ensure!(now == "2024-02-02T11:02:00.000Z", "{now}");
+  clock
+    .set_fixed_time(std::time::UNIX_EPOCH + Duration::from_secs(1))
+    .await?;
+  ensure!((page.evaluate::<f64>("() => Date.now()").await? - 1000.0).abs() < f64::EPSILON);
+  clock.resume().await?;
+  page.close().await?;
   Ok(())
 }
 
@@ -330,7 +412,7 @@ async fn expectations(browser: &Browser, context: &BrowserContext) -> anyhow::Re
     .timeout(WAIT)
     .await?;
   ensure!(dialog.message() == "one", "{dialog:?}");
-  dialog.accept(None).await?;
+  dialog.accept().await?;
   let answers: Vec<bool> = page
     .evaluate("() => new Promise(done => { const look = () => window.answers ? done(window.answers) : setTimeout(look, 10); look(); })")
     .await?;
@@ -651,6 +733,7 @@ async fn drives(browser: BrowserType) -> anyhow::Result<()> {
   registrations(&context).await.context("registrations")?;
   expectations(&browser, &context).await.context("expectations")?;
   Box::pin(options(&browser)).await.context("options")?;
+  Box::pin(builders(&context)).await.context("builders")?;
   browser.close().await?;
   Ok(())
 }

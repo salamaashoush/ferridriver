@@ -73,7 +73,7 @@ for cookie in &cookies {
 }
 
 // Delete a single cookie or clear all cookies in the context
-context.delete_cookie("session", Some(".example.com")).await?;
+context.delete_cookie("session").domain(".example.com").await?;
 context.clear_cookies().await?;
 ```
 
@@ -188,9 +188,7 @@ context
         r#"
         window.sessionStorage.setItem('returning_visitor', '1');
         window.sessionStorage.removeItem('onboarding_step');
-        "#
-        .into(),
-        None,
+        "#,
     )
     .await?;
 

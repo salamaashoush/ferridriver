@@ -388,25 +388,21 @@ impl ElementHandle {
   pub fn dispatch_event(
     &self,
     event_type: &str,
-    event_init: crate::protocol::SerializedArgument,
   ) -> crate::action::Action<'static, crate::options::DispatchEventOptions, ()> {
     let handle = self.clone();
     let event_type = event_type.to_string();
-    crate::action::Action::new(move |opts| {
-      Box::pin(async move { handle.dispatch_event_impl(&event_type, event_init, Some(opts)).await })
-    })
+    crate::action::Action::new(move |opts| Box::pin(async move { handle.dispatch_event_impl(&event_type, opts).await }))
   }
 
   pub(crate) async fn dispatch_event_impl(
     &self,
     event_type: &str,
-    event_init: crate::protocol::SerializedArgument,
-    opts: Option<crate::options::DispatchEventOptions>,
+    opts: crate::options::DispatchEventOptions,
   ) -> Result<()> {
     self.ensure_live()?;
     let nonce = self.temp_tag().await?;
     let locator = self.page().locator(&Self::temp_selector(&nonce));
-    let result = locator.dispatch_event_impl(event_type, event_init, opts).await;
+    let result = locator.dispatch_event_impl(event_type, opts).await;
     self.temp_untag().await;
     result
   }

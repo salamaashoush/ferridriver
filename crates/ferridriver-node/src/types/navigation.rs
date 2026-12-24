@@ -237,6 +237,7 @@ impl From<WaitForLoadStateOptions> for ferridriver::options::WaitForLoadStateOpt
   fn from(o: WaitForLoadStateOptions) -> Self {
     Self {
       timeout: o.timeout.map(f64_to_u64),
+      ..Default::default()
     }
   }
 }

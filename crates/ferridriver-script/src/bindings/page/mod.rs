@@ -283,7 +283,8 @@ crate::bindings::macros::qjs_impl! {
           self.inner.add_init_script_exposing_functions(init, arg).await
         } else {
           let (init, arg_json) = init_script_from_js(&ctx, script, arg.0)?;
-          self.inner.add_init_script(init, arg_json).await
+          let options = ferridriver::options::AddInitScriptOptions { arg: arg_json };
+          self.inner.add_init_script(init).options(options).await
         }
         .into_js_with(&ctx)?;
         let instance =
@@ -1429,7 +1430,8 @@ crate::bindings::macros::qjs_impl! {
     call_site
       .scope(async move {
         let behavior = routing::parse_unroute_all_behavior(&ctx, options)?;
-        self.inner.unroute_all(behavior).await.into_js_with(&ctx)?;
+        let options = ferridriver::options::UnrouteAllOptions { behavior };
+        self.inner.unroute_all().options(options).await.into_js_with(&ctx)?;
         with_page_callbacks(&ctx, |r| r.remove_routes_for_owner(&self.route_owner()))?;
         Ok(())
       })

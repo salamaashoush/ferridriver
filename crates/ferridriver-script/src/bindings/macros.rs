@@ -367,7 +367,11 @@ macro_rules! qjs_impl {
           .scope(async move {
             let strict = $crate::bindings::page::opt_strict(&options)?;
             let handle = $crate::bindings::convert::FerriResultCtxExt::into_js_with(
-              self.inner.query_selector(&selector, strict).await,
+              self
+                .inner
+                .query_selector(&selector)
+                .options(ferridriver::options::QuerySelectorOptions { strict })
+                .await,
               &ctx,
             )?;
             Ok(handle.map($crate::bindings::element_handle::ElementHandleJs::new))
@@ -549,8 +553,9 @@ macro_rules! qjs_impl {
             $crate::bindings::convert::FerriResultCtxExt::into_js_with(
               self
                 .inner
-                .wait_for_load_state(state)
+                .wait_for_load_state()
                 .maybe_options(opts)
+                .state(state.unwrap_or_default())
                 .await,
               &ctx,
             )
@@ -1018,8 +1023,9 @@ macro_rules! qjs_impl {
             $crate::bindings::convert::FerriResultCtxExt::into_js_with(
               self
                 .inner
-                .dispatch_event(&selector, &event_type, init_json)
+                .dispatch_event(&selector, &event_type)
                 .maybe_options(opts)
+                .event_init(init_json)
                 .await,
               &ctx,
             )
@@ -1618,8 +1624,9 @@ macro_rules! qjs_impl {
             $crate::bindings::convert::FerriResultCtxExt::into_js_with(
               self
                 .inner
-                .dispatch_event(&event_type, init_json)
+                .dispatch_event(&event_type)
                 .maybe_options(opts)
+                .event_init(init_json)
                 .await,
               &ctx,
             )

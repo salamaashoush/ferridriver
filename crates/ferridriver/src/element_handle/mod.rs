@@ -811,7 +811,7 @@ impl ElementHandle {
   /// (`packages/playwright-core/src/client/elementHandle.ts`).
   /// Polls the element's state via the injected engine's
   /// `checkElementStates` helper until it matches `state` or the
-  /// timeout fires. `None` timeout means the page's default.
+  /// timeout fires.
   ///
   /// Polling cadence mirrors the locator's `RETRY_BACKOFFS_MS` schedule
   /// (`0, 0, 20, 50, 100, 100, 500`) capped at the last value.
@@ -820,7 +820,18 @@ impl ElementHandle {
   ///
   /// Returns [`FerriError::Timeout`] when the deadline passes without
   /// the state matching; forwards backend / page-side errors otherwise.
-  pub async fn wait_for_element_state(&self, state: ElementState, timeout_ms: Option<u64>) -> Result<()> {
+  #[track_caller]
+  pub fn wait_for_element_state(
+    &self,
+    state: ElementState,
+  ) -> crate::action::Action<'static, crate::options::TimeoutOptions, ()> {
+    let handle = self.clone();
+    crate::action::Action::new(move |options: crate::options::TimeoutOptions| {
+      Box::pin(async move { handle.wait_for_element_state_impl(state, options.timeout).await })
+    })
+  }
+
+  async fn wait_for_element_state_impl(&self, state: ElementState, timeout_ms: Option<u64>) -> Result<()> {
     self.ensure_live()?;
     let resolved_timeout = timeout_ms.unwrap_or_else(|| self.page().default_timeout());
     let deadline = if resolved_timeout == 0 {
@@ -904,7 +915,18 @@ impl ElementHandle {
   ///
   /// Returns [`FerriError::Timeout`] when the deadline passes without
   /// the selector matching.
-  pub async fn wait_for_selector(&self, selector: &str, timeout_ms: Option<u64>) -> Result<Option<ElementHandle>> {
+  #[track_caller]
+  pub fn wait_for_selector(
+    &self,
+    selector: &str,
+  ) -> crate::action::Action<'static, crate::options::TimeoutOptions, Option<ElementHandle>> {
+    let (handle, selector) = (self.clone(), selector.to_owned());
+    crate::action::Action::new(move |options: crate::options::TimeoutOptions| {
+      Box::pin(async move { handle.wait_for_selector_impl(&selector, options.timeout).await })
+    })
+  }
+
+  async fn wait_for_selector_impl(&self, selector: &str, timeout_ms: Option<u64>) -> Result<Option<ElementHandle>> {
     self.ensure_live()?;
     let resolved_timeout = timeout_ms.unwrap_or_else(|| self.page().default_timeout());
     let deadline = if resolved_timeout == 0 {

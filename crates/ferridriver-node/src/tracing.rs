@@ -93,7 +93,7 @@ impl Tracing {
         line: location.line.unwrap_or(0),
         column: location.column.unwrap_or(0),
       });
-    self.inner.group(name, location).into_napi()
+    self.inner.begin_group(name, location).into_napi()
   }
 
   /// Playwright: `tracing.groupEnd()`.

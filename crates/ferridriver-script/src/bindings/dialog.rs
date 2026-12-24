@@ -86,7 +86,11 @@ impl DialogJs {
   /// Rejects with the core error when the dialog was already handled or cannot be accepted.
   #[qjs(rename = "accept")]
   pub async fn accept(&self, ctx: rquickjs::Ctx<'_>, prompt_text: Opt<String>) -> rquickjs::Result<()> {
-    self.inner.accept(prompt_text.0.as_deref()).await.into_js_with(&ctx)
+    match prompt_text.0 {
+      Some(text) => self.inner.accept_with(text).await,
+      None => self.inner.accept().await,
+    }
+    .into_js_with(&ctx)
   }
 
   /// Playwright: `dialog.dismiss(): Promise<void>`.

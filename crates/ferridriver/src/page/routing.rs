@@ -210,12 +210,19 @@ impl Page {
   /// # Errors
   ///
   /// Returns an error if the underlying interception teardown fails.
-  pub async fn unroute_all(&self, behavior: Option<crate::options::UnrouteBehavior>) -> Result<()> {
-    self
-      .shared
-      .inner
-      .unroute_all(behavior.unwrap_or_default(), Some(crate::route::RouteScope::Page))
-      .await
+  #[track_caller]
+  pub fn unroute_all(&self) -> crate::action::Action<'static, crate::options::UnrouteAllOptions, ()> {
+    let page = self.clone();
+    crate::action::Action::new(move |options: crate::options::UnrouteAllOptions| {
+      Box::pin(async move {
+        let behavior = options.behavior.unwrap_or_default();
+        page
+          .shared
+          .inner
+          .unroute_all(behavior, Some(crate::route::RouteScope::Page))
+          .await
+      })
+    })
   }
 
   /// Playwright: `page.routeWebSocket(url, handler)`. A `WebSocket` of the page opens
@@ -591,6 +598,10 @@ impl Page {
   /// Mirrors Playwright's `page.addInitScript(script, arg)` from
   /// `/tmp/playwright/packages/playwright-core/src/client/page.ts:520`.
   ///
+  /// ```ignore
+  /// page.add_init_script("window.beta = true").await?;
+  /// ```
+  ///
   /// Accepts the full Playwright argument shape: a JS function body
   /// (pre-serialised via `fn.toString()` at the binding layer), a verbatim
   /// source string, a `{ path }`, or a `{ content }`. The optional `arg`
@@ -607,17 +618,21 @@ impl Page {
   ///
   /// Returns an error if `evaluation_script` lowering fails (bad path, bad
   /// arg combination, JSON serialisation) or the backend injection fails.
-  pub async fn add_init_script(
+  #[track_caller]
+  pub fn add_init_script(
     &self,
-    script: crate::options::InitScriptSource,
-    arg: Option<serde_json::Value>,
-  ) -> Result<crate::disposable::Disposable> {
-    let source = crate::options::evaluation_script(script, arg.as_ref())?;
-    let identifier = self.shared.inner.add_init_script(&source).await?;
-    let inner = self.shared.inner.clone();
-    Ok(crate::disposable::Disposable::new(move || async move {
-      inner.remove_init_script(&identifier).await
-    }))
+    script: impl Into<crate::options::InitScriptSource>,
+  ) -> crate::action::Action<'static, crate::options::AddInitScriptOptions, crate::disposable::Disposable> {
+    let (page, script) = (self.clone(), script.into());
+    crate::action::Action::new(move |options: crate::options::AddInitScriptOptions| {
+      Box::pin(async move {
+        let source = crate::options::evaluation_script(script, options.arg.as_ref())?;
+        let identifier = page.shared.inner.add_init_script(&source).await?;
+        Ok(crate::disposable::Disposable::new(move || async move {
+          page.remove_init_script(&identifier).await
+        }))
+      })
+    })
   }
 
   /// Playwright: `page.addInitScript(script, arg, { exposeFunctions: true })`.

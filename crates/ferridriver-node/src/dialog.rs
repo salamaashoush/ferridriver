@@ -62,7 +62,11 @@ impl Dialog {
   #[napi]
   pub async fn accept(&self, prompt_text: Option<String>) -> Result<()> {
     use crate::error::IntoNapi;
-    self.inner.accept(prompt_text.as_deref()).await.into_napi()
+    match prompt_text {
+      Some(text) => self.inner.accept_with(text).await,
+      None => self.inner.accept().await,
+    }
+    .into_napi()
   }
 
   /// Playwright: `dialog.dismiss(): Promise<void>`.

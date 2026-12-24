@@ -364,6 +364,7 @@ action_options!(crate::options::SetInputFilesOptions {
 
 action_options!(crate::options::DispatchEventOptions {
   ms timeout: u64,
+  raw event_init: crate::protocol::SerializedArgument,
 });
 
 action_options!(crate::options::HoverOptions {
@@ -485,7 +486,64 @@ action_options!(crate::options::AddStyleTagOptions {
   opt url: String,
 });
 
+action_options!(crate::options::QuerySelectorOptions {
+  opt strict: bool,
+});
+
+action_options!(crate::options::AddInitScriptOptions {
+  opt arg: serde_json::Value,
+});
+
+action_options!(crate::options::UnrouteAllOptions {
+  opt behavior: crate::options::UnrouteBehavior,
+});
+
+action_options!(crate::options::HighlightOptions {
+  opt style: crate::options::HighlightStyle,
+});
+
+action_options!(crate::options::DeleteCookieOptions {
+  opt domain: String,
+});
+
+action_options!(crate::options::PageTracingOptions {
+  names categories: String,
+});
+
+action_options!(crate::browser::BrowserTracingOptions {
+  opt page: crate::page::Page,
+  opt path: std::path::PathBuf,
+  raw screenshots: bool,
+  names categories: String,
+});
+
+action_options!(crate::clock::ClockInstallOptions {
+  opt time: crate::clock::ClockTime,
+});
+
+action_options!(crate::tracing::TracingGroupOptions {
+  opt location: crate::trace::StackFrame,
+});
+
+action_options!(crate::screencast::ShowActionsOptions {
+  opt position: crate::screencast::ActionPosition,
+  ms duration: u64,
+  num font_size: u32,
+  opt style: crate::screencast::ActionDecorationStyle,
+  opt cursor: bool,
+});
+
+action_options!(crate::screencast::ShowOverlayOptions {
+  ms duration: u64,
+});
+
+action_options!(crate::screencast::ShowChapterOptions {
+  opt description: String,
+  ms duration: u64,
+});
+
 action_options!(crate::options::WaitForLoadStateOptions {
+  opt state: crate::options::LoadState,
   ms timeout: u64,
 });
 

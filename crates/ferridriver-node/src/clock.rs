@@ -57,7 +57,8 @@ impl Clock {
   #[napi(ts_args_type = "options?: { time?: number | string | Date }")]
   pub async fn install(&self, options: Option<ClockInstallOptions>) -> Result<()> {
     let time = options.and_then(|o| o.time).map(lower_time);
-    self.inner.clock().install(time).await.into_napi()
+    let options = ferridriver::clock::ClockInstallOptions { time };
+    self.inner.clock().install().options(options).await.into_napi()
   }
 
   /// Playwright: `clock.fastForward(ticks)`.

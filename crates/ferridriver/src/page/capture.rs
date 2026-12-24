@@ -493,7 +493,7 @@ impl Page {
         .set_scoped_secrets(opts.scoped_secrets.clone());
     }
     if let Some(ref hook) = opts.heal_hook {
-      self.set_heal_hook(Some(Arc::clone(hook)));
+      self.set_heal_hook(Arc::clone(hook));
     }
     // Track the emulated viewport for the sync `viewport_size` accessor
     // (`viewport: null` opts out — the accessor then reports None).
@@ -636,18 +636,20 @@ impl Page {
 
   // ── Tracing ─────────────────────────────────────────────────────────────
 
-  /// Start a Chrome performance trace. `None` records
-  /// [`crate::trace_categories::DEFAULT`], the set `DevTools` and
-  /// Lighthouse use.
-  ///
-  /// Chromium only.
+  /// Start a Chrome performance trace of
+  /// [`crate::trace_categories::DEFAULT`], the set `DevTools` and Lighthouse
+  /// use, or of `.categories([..])`. Chromium only.
   ///
   /// # Errors
   ///
   /// [`crate::error::FerriError::Unsupported`] on the `BiDi` and `WebKit`
   /// backends, whose protocols have no `Tracing` domain.
-  pub async fn start_tracing(&self, categories: Option<&[String]>) -> Result<()> {
-    self.shared.inner.start_tracing(categories).await
+  #[track_caller]
+  pub fn start_tracing(&self) -> crate::action::Action<'static, crate::options::PageTracingOptions, ()> {
+    let page = self.clone();
+    crate::action::Action::new(move |options: crate::options::PageTracingOptions| {
+      Box::pin(async move { page.shared.inner.start_tracing(options.categories.as_deref()).await })
+    })
   }
 
   /// End the trace and return the raw UTF-8 Chrome trace JSON bytes directly

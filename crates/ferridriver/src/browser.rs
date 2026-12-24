@@ -87,6 +87,8 @@ struct BrowserInner {
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BrowserTracingOptions {
+  /// Trace this page alone.
+  pub page: Option<Page>,
   /// Optional output file path to write the recorded Chrome trace JSON to.
   pub path: Option<std::path::PathBuf>,
   /// Include screenshots (`disabled-by-default-devtools.screenshot`) in the trace.
@@ -1272,6 +1274,10 @@ impl Browser {
 
   /// Start recording a Chromium `DevTools` performance trace.
   ///
+  /// ```ignore
+  /// browser.start_tracing().page(page.clone()).path("trace.json").await?;
+  /// ```
+  ///
   /// Mirrors Playwright's `browser.startTracing(page?, { path?, screenshots?, categories? })`
   /// (`packages/playwright-core/src/client/browser.ts`). Chromium-only.
   ///
@@ -1280,7 +1286,13 @@ impl Browser {
   /// Returns [`crate::error::FerriError::Unsupported`] on non-Chromium backends,
   /// [`crate::error::FerriError::InvalidArgument`] if a trace is already active
   /// or `page` is not a Chromium page, or a protocol error if `Tracing.start` fails.
-  pub async fn start_tracing(&self, page: Option<&Page>, options: BrowserTracingOptions) -> Result<()> {
+  #[track_caller]
+  pub fn start_tracing(&self) -> crate::action::Action<'static, BrowserTracingOptions, ()> {
+    let browser = self.clone();
+    crate::action::Action::new(move |options| Box::pin(async move { browser.start_tracing_impl(options).await }))
+  }
+
+  async fn start_tracing_impl(&self, options: BrowserTracingOptions) -> Result<()> {
     if !matches!(
       self.inner.backend_kind,
       crate::backend::BackendKind::CdpPipe | crate::backend::BackendKind::CdpWs
@@ -1308,7 +1320,7 @@ impl Browser {
         "browser.startTracing() is only supported on Chromium (CDP backends)",
       ));
     };
-    let session_id = match page {
+    let session_id = match &options.page {
       Some(p) => match p.inner() {
         crate::backend::AnyPage::Cdp(cdp_page) => cdp_page.primary_session_id().map(str::to_string),
         _ => {
@@ -1423,7 +1435,7 @@ mod tests {
     let custom = resolve_browser_trace_categories(&BrowserTracingOptions {
       categories: Some(vec!["toplevel".into(), SCREENSHOTS_TRACE_CATEGORY.into()]),
       screenshots: true,
-      path: None,
+      ..Default::default()
     });
     assert_eq!(custom.len(), 2);
     assert_eq!(
@@ -1454,13 +1466,7 @@ mod tests {
       Arc::default(),
       Arc::new(std::sync::atomic::AtomicBool::new(true)),
     );
-    assert!(
-      bidi_browser
-        .start_tracing(None, BrowserTracingOptions::default())
-        .await
-        .unwrap_err()
-        .is_unsupported()
-    );
+    assert!(bidi_browser.start_tracing().await.unwrap_err().is_unsupported());
     assert!(bidi_browser.stop_tracing().await.unwrap_err().is_unsupported());
   }
 }

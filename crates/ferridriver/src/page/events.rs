@@ -62,7 +62,7 @@ impl Page {
   ///
   /// ```ignore
   /// page.on_async(event::Dialog, |dialog| async move {
-  ///   let _ = dialog.accept(None).await;
+  ///   let _ = dialog.accept().await;
   /// });
   /// ```
   pub fn on_async<K: EventKey<PageEvent>, Fut: std::future::Future<Output = ()> + Send + 'static>(

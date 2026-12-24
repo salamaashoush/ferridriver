@@ -90,7 +90,7 @@ async fn set_cookie(world: &mut BrowserWorld, name: String, value: String) {
 async fn delete_cookie(world: &mut BrowserWorld, name: String) {
   world
     .context()?
-    .delete_cookie(&name, None)
+    .delete_cookie(&name)
     .await
     .map_err(|e| StepError::wrap(format!("delete cookie \"{name}\""), &e))?;
 }

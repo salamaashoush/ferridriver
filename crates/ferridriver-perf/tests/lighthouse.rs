@@ -241,7 +241,7 @@ where
       let page = context.new_page().await.map_err(|e| format!("new page: {e}"))?;
       page.goto(&url).await.map_err(|e| format!("goto fixture page: {e}"))?;
       page
-        .wait_for_load_state(None)
+        .wait_for_load_state()
         .await
         .map_err(|e| format!("load state: {e}"))?;
       let result = read(&page).await;

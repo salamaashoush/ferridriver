@@ -93,7 +93,8 @@ impl ClockJs {
       },
       None => None,
     };
-    self.inner.clock().install(time).await.into_js_with(&ctx)
+    let options = ferridriver::clock::ClockInstallOptions { time };
+    self.inner.clock().install().options(options).await.into_js_with(&ctx)
   }
 
   /// Playwright: `clock.fastForward(ticks)`.

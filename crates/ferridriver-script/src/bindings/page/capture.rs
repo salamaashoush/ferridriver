@@ -217,7 +217,8 @@ impl PageJs {
       Some(value) if !value.is_undefined() && !value.is_null() => Some(serde_from_js::<Vec<String>>(ctx, value)?),
       _ => None,
     };
-    self.inner.start_tracing(categories.as_deref()).await.into_js_with(ctx)
+    let options = ferridriver::options::PageTracingOptions { categories };
+    self.inner.start_tracing().options(options).await.into_js_with(ctx)
   }
 
   pub(super) async fn stop_tracing_impl<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {

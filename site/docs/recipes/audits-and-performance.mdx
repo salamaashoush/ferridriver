@@ -168,9 +168,9 @@ async fn asserts_core_web_vitals_and_insights(
     page: &Page,
 ) -> ferridriver_test::Result<()> {
     // Pass None for DevTools/Lighthouse default trace categories
-    page.start_tracing(None).await?;
+    page.start_tracing().await?;
     page.goto("https://app.example.com/").await?;
-    page.wait_for_load_state(None).await?;
+    page.wait_for_load_state().await?;
 
     // Let two compositor frames commit so FCP/LCP markers are recorded
     page.evaluate(
@@ -492,15 +492,14 @@ async fn throttles_network_and_cpu(
     page: &Page,
 ) -> ferridriver_test::Result<()> {
     context
-        .set_network_conditions(NetworkConditions::preset("slow-4g"))
+        .set_network_conditions(NetworkConditions::SLOW_4G)
         .await?;
-    context.set_cpu_throttling(Some(4.0)).await?;
+    context.set_cpu_throttling(4.0).await?;
 
     page.goto("https://app.example.com/dashboard").await?;
 
-    // Pass None to lift throttling
-    context.set_network_conditions(None).await?;
-    context.set_cpu_throttling(None).await?;
+    context.clear_network_conditions().await?;
+    context.clear_cpu_throttling().await?;
     Ok(())
 }
 ```

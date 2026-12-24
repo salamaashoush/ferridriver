@@ -114,7 +114,10 @@ fn set_dialog_action(world: &mut BrowserWorld, action: DialogAction) -> Result<(
       tokio::spawn(async move {
         match current_action {
           DialogAction::Accept(prompt_text) => {
-            let _ = dialog.accept(prompt_text.as_deref()).await;
+            let _ = match prompt_text {
+              Some(text) => dialog.accept_with(text).await,
+              None => dialog.accept().await,
+            };
           },
           DialogAction::Dismiss => {
             let _ = dialog.dismiss().await;

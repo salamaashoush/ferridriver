@@ -386,6 +386,9 @@ impl From<&[&str]> for SelectOptionValues {
 #[serde(rename_all = "camelCase", default)]
 pub struct DispatchEventOptions {
   pub timeout: Option<u64>,
+  /// The event's own properties, Playwright's `eventInit`.
+  #[serde(skip)]
+  pub event_init: crate::protocol::SerializedArgument,
 }
 
 /// Options for hover actions. Shape is [`ClickOptions`] minus `button`,

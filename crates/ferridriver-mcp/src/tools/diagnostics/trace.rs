@@ -188,7 +188,8 @@ impl McpServer {
 
     self
       .on_page(p.session.as_opt(), async |page, _s| {
-        page.start_tracing(categories.as_deref()).await.map_err(Self::err)?;
+        let options = ferridriver::options::PageTracingOptions { categories };
+        page.start_tracing().options(options).await.map_err(Self::err)?;
         if should_reload {
           page.reload().wait_until(LoadState::Load).await.map_err(Self::err)?;
           Ok(self.ok_text("Trace started and page reloaded. Interact if needed, then call audit(type='trace_stop')."))

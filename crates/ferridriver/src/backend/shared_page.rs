@@ -486,7 +486,7 @@ mod tests {
       if let PageEvent::Dialog(dialog) = ev {
         seen_cb.store(true, Ordering::SeqCst);
         tokio::spawn(async move {
-          let _ = dialog.accept(Some("alice")).await;
+          let _ = dialog.accept_with("alice").await;
         });
       }
     });

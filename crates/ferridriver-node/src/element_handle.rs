@@ -230,7 +230,9 @@ impl ElementHandle {
     let st = ferridriver::ElementState::parse(&state).into_napi()?;
     let signal = crate::abort::take(&mut options);
     let timeout = options.and_then(|o| o.timeout).map(crate::types::f64_to_u64);
-    crate::abort::run(signal, self.inner.wait_for_element_state(st, timeout)).await
+    let options = ferridriver::options::TimeoutOptions { timeout };
+    let reached = self.inner.wait_for_element_state(st).options(options);
+    reached.maybe_signal(signal).await.into_napi()
   }
 
   #[napi]
@@ -241,7 +243,9 @@ impl ElementHandle {
   ) -> Result<Option<ElementHandle>> {
     let signal = crate::abort::take(&mut options);
     let timeout = options.and_then(|o| o.timeout).map(crate::types::f64_to_u64);
-    let maybe = crate::abort::run(signal, self.inner.wait_for_selector(&selector, timeout)).await?;
+    let options = ferridriver::options::TimeoutOptions { timeout };
+    let found = self.inner.wait_for_selector(&selector).options(options);
+    let maybe = found.maybe_signal(signal).await.into_napi()?;
     Ok(maybe.map(ElementHandle::wrap))
   }
 }

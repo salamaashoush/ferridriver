@@ -191,7 +191,7 @@ impl Screencast {
     };
     let inner = self.inner.clone();
     env.spawn_future_with_callback(
-      async move { inner.show_actions(opts).await.into_napi() },
+      async move { inner.show_actions().maybe_options(opts).await.into_napi() },
       |env, disposable| {
         let instance = crate::disposable::Disposable::wrap(disposable).into_instance(env)?;
         let mut obj = instance.as_object(env);
@@ -228,7 +228,7 @@ impl Screencast {
     };
     let inner = self.inner.clone();
     env.spawn_future_with_callback(
-      async move { inner.show_overlay(&html, opts).await.into_napi() },
+      async move { inner.show_overlay(&html).maybe_options(opts).await.into_napi() },
       |env, handle| {
         let instance = ScreencastOverlay { inner: handle }.into_instance(env)?;
         let mut obj = instance.as_object(env);
@@ -241,7 +241,11 @@ impl Screencast {
   /// Playwright: `screencast.hideOverlay(id?): Promise<void>`.
   #[napi(js_name = "hideOverlay")]
   pub async fn hide_overlay(&self, id: Option<String>) -> Result<()> {
-    self.inner.hide_overlay(id.as_deref()).await.into_napi()
+    match id {
+      Some(id) => self.inner.hide_overlay(&id).await,
+      None => self.inner.remove_overlays().await,
+    }
+    .into_napi()
   }
 
   /// Playwright: `screencast.showOverlays(): Promise<void>`.
@@ -269,6 +273,6 @@ impl Screencast {
       ),
       _ => None,
     };
-    self.inner.show_chapter(&title, opts).await.into_napi()
+    self.inner.show_chapter(&title).maybe_options(opts).await.into_napi()
   }
 }

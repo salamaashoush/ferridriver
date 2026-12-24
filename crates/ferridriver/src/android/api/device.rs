@@ -144,8 +144,8 @@ impl AndroidDevice {
   /// long a selector action waits for its view when given no timeout of
   /// its own. It reaches the driver as it is, and the driver reads zero
   /// as "look once", not as "wait for ever".
-  pub fn set_default_timeout(&self, timeout_ms: u64) {
-    self.inner.default_timeout.store(timeout_ms, Ordering::Relaxed);
+  pub fn set_default_timeout(&self, timeout: impl Into<crate::options::TimeoutMs>) {
+    self.inner.default_timeout.store(timeout.into().0, Ordering::Relaxed);
   }
 
   /// The limit [`Self::set_default_timeout`] set, thirty seconds until

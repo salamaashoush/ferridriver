@@ -207,9 +207,8 @@ impl BrowserContext {
 
   #[napi]
   pub async fn delete_cookie(&self, name: String, domain: Option<String>) -> Result<()> {
-    let state = self.inner.state().read().await;
-    let ctx = state.context(self.inner.name()).map_err(crate::error::to_napi)?;
-    ctx.delete_cookie(&name, domain.as_deref()).await.into_napi()
+    let options = ferridriver::options::DeleteCookieOptions { domain };
+    self.inner.delete_cookie(&name).options(options).await.into_napi()
   }
 
   // ── Storage state ──
@@ -290,7 +289,11 @@ impl BrowserContext {
       longitude: g.longitude,
       accuracy: g.accuracy.unwrap_or(1.0),
     });
-    self.inner.set_geolocation(geo).await.into_napi()
+    match geo {
+      Some(geolocation) => self.inner.set_geolocation(geolocation).await,
+      None => self.inner.clear_geolocation().await,
+    }
+    .into_napi()
   }
 
   #[napi(js_name = "setExtraHTTPHeaders")]
@@ -328,14 +331,22 @@ impl BrowserContext {
       .map(serde_json::from_value::<ferridriver::options::NetworkConditions>)
       .transpose()
       .map_err(|e| napi::Error::from_reason(format!("networkConditions: {e}")))?;
-    self.inner.set_network_conditions(conditions).await.into_napi()
+    match conditions {
+      Some(conditions) => self.inner.set_network_conditions(conditions).await,
+      None => self.inner.clear_network_conditions().await,
+    }
+    .into_napi()
   }
 
   /// ferridriver extension, Chromium only: CPU slowdown factor; `null`
   /// lifts it.
   #[napi(js_name = "setCPUThrottling")]
   pub async fn set_cpu_throttling(&self, rate: Option<f64>) -> Result<()> {
-    self.inner.set_cpu_throttling(rate).await.into_napi()
+    match rate {
+      Some(rate) => self.inner.set_cpu_throttling(rate).await,
+      None => self.inner.clear_cpu_throttling().await,
+    }
+    .into_napi()
   }
 
   /// Playwright: `browserContext.setHTTPCredentials(httpCredentials:
@@ -347,8 +358,11 @@ impl BrowserContext {
     ts_args_type = "httpCredentials: { username: string; password: string; origin?: string; send?: 'always' | 'unauthorized' } | Array<{ username: string; password: string; origin?: string; send?: 'always' | 'unauthorized' }> | null"
   )]
   pub async fn set_http_credentials(&self, http_credentials: Option<NapiHttpCredentialsInput>) -> Result<()> {
-    let creds = http_credentials.and_then(http_credentials_list);
-    self.inner.set_http_credentials(creds).await.into_napi()
+    match http_credentials.and_then(http_credentials_list) {
+      Some(credentials) => self.inner.set_http_credentials(credentials).await,
+      None => self.inner.clear_http_credentials().await,
+    }
+    .into_napi()
   }
 
   /// Playwright: `browserContext.routeFromHAR(har, options?)`. Replays a
@@ -494,7 +508,8 @@ impl BrowserContext {
       .and_then(|o| o.behavior)
       .map(|b| crate::page::parse_unroute_behavior(&b))
       .transpose()?;
-    self.inner.unroute_all(behavior).await.map_err(crate::error::to_napi)?;
+    let options = ferridriver::options::UnrouteAllOptions { behavior };
+    self.inner.unroute_all().options(options).await.into_napi()?;
     self.routes.clear();
     Ok(())
   }
@@ -522,7 +537,12 @@ impl BrowserContext {
         .add_init_script_exposing_functions(script.into(), arg.into_exposed()?)
         .await
     } else {
-      self.inner.add_init_script(script.into(), arg.into_json()).await
+      let options = ferridriver::options::AddInitScriptOptions { arg: arg.into_json() };
+      self
+        .inner
+        .add_init_script(ferridriver::options::InitScriptSource::from(script))
+        .options(options)
+        .await
     }
     .into_napi()?;
     Ok(crate::disposable::Disposable::wrap(disposable))

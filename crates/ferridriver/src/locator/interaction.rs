@@ -221,21 +221,27 @@ impl Locator {
   ///
   /// Returns an error if selector parsing, frame resolution, or the
   /// injected `addHighlight` call fails.
-  pub async fn highlight(
+  #[track_caller]
+  pub fn highlight(
     &self,
-    style: Option<crate::options::HighlightStyle>,
-  ) -> Result<crate::disposable::Disposable> {
-    let (frame, selector) = self.resolved().await?;
-    let css = style.as_ref().map(crate::options::HighlightStyle::to_css_string);
-    frame.highlight(&selector, css.as_deref()).await?;
+  ) -> crate::action::Action<'static, crate::options::HighlightOptions, crate::disposable::Disposable> {
     let this = self.clone();
-    Ok(crate::disposable::Disposable::new(move || async move {
-      match this.hide_highlight().await {
-        Ok(()) => Ok(()),
-        Err(e) if e.is_target_closed_error() => Ok(()),
-        Err(e) => Err(e),
-      }
-    }))
+    crate::action::Action::new(move |options: crate::options::HighlightOptions| {
+      Box::pin(async move {
+        let (frame, selector) = this.resolved().await?;
+        let css = options
+          .style
+          .as_ref()
+          .map(crate::options::HighlightStyle::to_css_string);
+        frame.highlight(&selector, css.as_deref()).await?;
+        Ok(crate::disposable::Disposable::new(move || async move {
+          match this.hide_highlight().await {
+            Err(error) if !error.is_target_closed_error() => Err(error),
+            _ => Ok(()),
+          }
+        }))
+      })
+    })
   }
 
   /// Hide the element-highlight overlay shown by [`Locator::highlight`].
@@ -801,22 +807,23 @@ impl Locator {
   pub fn dispatch_event(
     &self,
     event_type: &str,
-    event_init: crate::protocol::SerializedArgument,
   ) -> crate::action::Action<'static, crate::options::DispatchEventOptions, ()> {
     let locator = self.clone();
     let event_type = event_type.to_string();
     crate::action::Action::new(move |opts| {
-      Box::pin(async move { locator.dispatch_event_impl(&event_type, event_init, Some(opts)).await })
+      Box::pin(async move { locator.dispatch_event_impl(&event_type, opts).await })
     })
   }
 
   pub(crate) async fn dispatch_event_impl(
     &self,
     event_type: &str,
-    event_init: crate::protocol::SerializedArgument,
-    opts: Option<crate::options::DispatchEventOptions>,
+    opts: crate::options::DispatchEventOptions,
   ) -> Result<()> {
-    let timeout_ms = opts.and_then(|o| o.timeout);
+    let crate::options::DispatchEventOptions {
+      timeout: timeout_ms,
+      event_init,
+    } = opts;
     // `eventInit` is an evaluation argument, as Playwright serializes it
     // (`client/frame.ts` `serializeArgument(eventInit)`), so a JSHandle in
     // it (a `DataTransfer` for a drop) reaches the page as the object it

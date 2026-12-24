@@ -489,7 +489,53 @@ pub struct AddStyleTagOptions {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct WaitForLoadStateOptions {
+  /// Which state to wait for. Default: [`LoadState::Load`].
+  #[serde(skip)]
+  pub state: Option<LoadState>,
   pub timeout: Option<u64>,
+}
+
+/// Playwright: `page.$(selector, options?: { strict? })`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct QuerySelectorOptions {
+  /// Fail when the selector matches more than one element. Unset, the
+  /// context's `strictSelectors` decides.
+  pub strict: Option<bool>,
+}
+
+/// Playwright: `page.addInitScript(script, arg?)`.
+#[derive(Debug, Clone, Default)]
+pub struct AddInitScriptOptions {
+  /// What the script, a function then, is called with.
+  pub arg: Option<serde_json::Value>,
+}
+
+/// Playwright: `page.unrouteAll(options?: { behavior? })`.
+#[derive(Debug, Clone, Default)]
+pub struct UnrouteAllOptions {
+  pub behavior: Option<UnrouteBehavior>,
+}
+
+/// Playwright: `locator.highlight(options?: { style? })`.
+#[derive(Debug, Clone, Default)]
+pub struct HighlightOptions {
+  /// CSS for the box around the element.
+  pub style: Option<HighlightStyle>,
+}
+
+/// Which cookies [`crate::BrowserContext::delete_cookie`] deletes.
+#[derive(Debug, Clone, Default)]
+pub struct DeleteCookieOptions {
+  /// Only of this domain.
+  pub domain: Option<String>,
+}
+
+/// What a page's performance trace records.
+#[derive(Debug, Clone, Default)]
+pub struct PageTracingOptions {
+  /// Unset, [`crate::trace_categories::DEFAULT`], the set `DevTools` and
+  /// Lighthouse use.
+  pub categories: Option<Vec<String>>,
 }
 
 /// `LocatorEvaluateOptions` — only the `timeout` field today.

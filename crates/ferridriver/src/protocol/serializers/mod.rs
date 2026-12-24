@@ -1096,6 +1096,16 @@ impl SerializationContext {
   }
 }
 
+impl From<serde_json::Value> for SerializedArgument {
+  fn from(json: serde_json::Value) -> Self {
+    Self {
+      value: SerializedValue::from_json_owned(json, &mut SerializationContext::default()),
+      handles: Vec::new(),
+      functions: Vec::new(),
+    }
+  }
+}
+
 /// Why [`SerializedValue::to_js_source`] could not render a value.
 enum JsSourceError {
   Handle,

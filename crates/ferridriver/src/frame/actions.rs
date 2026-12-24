@@ -324,17 +324,12 @@ impl Frame {
     &self,
     selector: &str,
     event_type: &str,
-    event_init: crate::protocol::SerializedArgument,
   ) -> crate::action::Action<'static, crate::options::DispatchEventOptions, ()> {
     let frame = self.clone();
     let selector = selector.to_string();
     let event_type = event_type.to_string();
     crate::action::Action::new(move |opts| {
-      Box::pin(async move {
-        frame
-          .dispatch_event_impl(&selector, &event_type, event_init, Some(opts))
-          .await
-      })
+      Box::pin(async move { frame.dispatch_event_impl(&selector, &event_type, opts).await })
     })
   }
 
@@ -342,13 +337,9 @@ impl Frame {
     &self,
     selector: &str,
     event_type: &str,
-    event_init: crate::protocol::SerializedArgument,
-    opts: Option<crate::options::DispatchEventOptions>,
+    opts: crate::options::DispatchEventOptions,
   ) -> Result<()> {
-    self
-      .locator(selector)
-      .dispatch_event_impl(event_type, event_init, opts)
-      .await
+    self.locator(selector).dispatch_event_impl(event_type, opts).await
   }
 
   // -- Content / attribute reads ----------------------------------------

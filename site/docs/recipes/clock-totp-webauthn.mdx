@@ -15,17 +15,17 @@ Authentication flows, session timeouts, countdown timers, and passkey ceremonies
 
 | TypeScript | Rust | Behavior |
 |---|---|---|
-| `clock.install({ time? })` | `clock.install(Option<ClockTime>)` | Installs the fake clock and auto-advances from `time` (default: current system time) |
-| `clock.pauseAt(time)` | `clock.pause_at(ClockTime)` | Advances to `time`, fires due timers, then freezes time |
-| `clock.fastForward(ticks)` | `clock.fast_forward(ClockTicks)` | Jumps forward by `ticks`, firing each due timer at most once ("laptop lid closed" semantics) |
-| `clock.runFor(ticks)` | `clock.run_for(ClockTicks)` | Steps forward by `ticks`, firing every due timer (including repeating `setInterval` callbacks) |
+| `clock.install({ time? })` | `clock.install().time(..)` | Installs the fake clock and auto-advances from `time` (default: current system time) |
+| `clock.pauseAt(time)` | `clock.pause_at(time)` | Advances to `time`, fires due timers, then freezes time |
+| `clock.fastForward(ticks)` | `clock.fast_forward(ticks)` | Jumps forward by `ticks`, firing each due timer at most once ("laptop lid closed" semantics) |
+| `clock.runFor(ticks)` | `clock.run_for(ticks)` | Steps forward by `ticks`, firing every due timer (including repeating `setInterval` callbacks) |
 | `clock.resume()` | `clock.resume()` | Resumes auto-advancing time after `pauseAt` |
-| `clock.setFixedTime(time)` | `clock.set_fixed_time(ClockTime)` | Freezes `Date.now()` at `time` while timers keep ticking normally |
-| `clock.setSystemTime(time)` | `clock.set_system_time(ClockTime)` | Jumps the wall clock to `time` without firing timers |
+| `clock.setFixedTime(time)` | `clock.set_fixed_time(time)` | Freezes `Date.now()` at `time` while timers keep ticking normally |
+| `clock.setSystemTime(time)` | `clock.set_system_time(time)` | Jumps the wall clock to `time` without firing timers |
 
 Accepted inputs:
-- **Time instants** (`ClockTime`): epoch milliseconds (`number` / `ClockTime::Millis`), ISO-8601 strings (`"2026-06-01T09:00:00Z"`), human-readable date strings (`"Feb 1 2024 10:30 GMT"`), or JS `Date` objects in TypeScript.
-- **Tick durations** (`ClockTicks`): milliseconds (`1500` / `ClockTicks::Millis(1500.0)`) or `"ss"`, `"mm:ss"`, `"hh:mm:ss"` strings (`"05:00"` / `ClockTicks::Text("05:00".into())`).
+- **Time instants** (`ClockTime`): epoch milliseconds (`number` / `ClockTime::Millis`), ISO-8601 strings (`"2026-06-01T09:00:00Z"`), human-readable date strings (`"Feb 1 2024 10:30 GMT"`), and a JS `Date` in TypeScript or a `SystemTime` in Rust.
+- **Tick durations** (`ClockTicks`): milliseconds (`1500`) or `"ss"`, `"mm:ss"`, `"hh:mm:ss"` strings, and in Rust a `Duration`.
 
 <Tabs groupId="lang">
 <Tab label="TypeScript">
@@ -67,7 +67,6 @@ test('pins Date.now() for deterministic UI timestamps', async ({ context, page }
 <Tab label="Rust">
 
 ```rust title="tests/clock.rs"
-use ferridriver::clock::{ClockTicks, ClockTime};
 use ferridriver_test::prelude::*;
 
 #[ferritest]
@@ -78,21 +77,17 @@ async fn verifies_polling_and_session_expiry(
     // context.clock() returns Clock directly; page.clock() returns Option<Clock>
     let clock = context.clock();
 
-    clock
-        .install(Some(ClockTime::Text("2026-06-01T09:00:00Z".into())))
-        .await?;
+    clock.install().time("2026-06-01T09:00:00Z").await?;
     page.goto("https://app.example.com/session").await?;
 
-    clock
-        .pause_at(ClockTime::Text("2026-06-01T09:05:00Z".into()))
-        .await?;
+    clock.pause_at("2026-06-01T09:05:00Z").await?;
 
     // Fire every 1-minute interval callback over 3 minutes
-    clock.run_for(ClockTicks::Text("03:00".into())).await?;
+    clock.run_for("03:00").await?;
     expect(page.get_by_test_id("poll-count")).to_have_text("3").await?;
 
     // Jump 30 minutes forward, firing each due timer at most once
-    clock.fast_forward(ClockTicks::Text("30:00".into())).await?;
+    clock.fast_forward(Duration::from_secs(30 * 60)).await?;
     expect(page.get_by_text("Session expired")).to_be_visible().await?;
 
     clock.resume().await?;
@@ -105,18 +100,14 @@ async fn pins_fixed_and_system_time(
     page: &Page,
 ) -> ferridriver_test::Result<()> {
     let clock = context.clock();
-    clock
-        .set_fixed_time(ClockTime::Text("2026-06-01T12:00:00Z".into()))
-        .await?;
+    clock.set_fixed_time("2026-06-01T12:00:00Z").await?;
     page.goto("https://app.example.com/invoice").await?;
     expect(page.get_by_test_id("issued-at"))
         .to_have_text("2026-06-01")
         .await?;
 
     // Move wall clock without firing timers
-    clock
-        .set_system_time(ClockTime::Text("2026-07-01T12:00:00Z".into()))
-        .await?;
+    clock.set_system_time("2026-07-01T12:00:00Z").await?;
     Ok(())
 }
 ```

@@ -270,20 +270,20 @@ impl Frame {
   ///
   /// Returns an error if the selector does not parse, matches more than
   /// one element under strict mode, or the query fails.
-  pub async fn query_selector(
+  #[track_caller]
+  pub fn query_selector(
     &self,
     selector: &str,
-    strict: Option<bool>,
-  ) -> Result<Option<crate::element_handle::ElementHandle>> {
-    self
-      .page
-      .traced_as(
-        "Frame",
-        "$",
-        serde_json::json!({ "selector": selector }),
-        self.query_selector_untraced(selector, strict),
-      )
-      .await
+  ) -> crate::action::Action<'static, crate::options::QuerySelectorOptions, Option<crate::element_handle::ElementHandle>>
+  {
+    let (frame, selector) = (self.clone(), selector.to_owned());
+    crate::action::Action::new(move |options: crate::options::QuerySelectorOptions| {
+      Box::pin(async move {
+        let params = serde_json::json!({ "selector": selector });
+        let found = frame.query_selector_untraced(&selector, options.strict);
+        frame.page.traced_as("Frame", "$", params, found).await
+      })
+    })
   }
 
   pub(crate) async fn query_selector_untraced(

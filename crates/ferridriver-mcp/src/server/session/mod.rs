@@ -307,7 +307,9 @@ impl McpServer {
     }
     let _ = tokio::time::timeout(
       std::time::Duration::from_millis(budget),
-      page.wait_for_load_state(Some(ferridriver::options::LoadState::NetworkIdle)),
+      page
+        .wait_for_load_state()
+        .state(ferridriver::options::LoadState::NetworkIdle),
     )
     .await;
   }

@@ -607,6 +607,7 @@ impl From<DispatchEventOptions> for ferridriver::options::DispatchEventOptions {
   fn from(o: DispatchEventOptions) -> Self {
     Self {
       timeout: o.timeout.map(f64_to_u64),
+      ..Default::default()
     }
   }
 }

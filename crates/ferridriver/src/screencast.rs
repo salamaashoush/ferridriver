@@ -486,7 +486,7 @@ impl OverlayHandle {
     if self.disposed.swap(true, Ordering::AcqRel) {
       return Ok(());
     }
-    self.screencast.hide_overlay(Some(&self.id)).await
+    self.screencast.hide_overlay(&self.id).await
   }
 
   /// Convert into a generic [`crate::Disposable`].
@@ -825,8 +825,13 @@ impl Screencast {
   /// # Errors
   ///
   /// Returns an error if injecting or configuring the overlay fails.
-  pub async fn show_actions(&self, options: Option<ShowActionsOptions>) -> Result<crate::Disposable> {
-    let opts = options.unwrap_or_default();
+  #[track_caller]
+  pub fn show_actions(&self) -> crate::action::Action<'static, ShowActionsOptions, crate::Disposable> {
+    let screencast = self.clone();
+    crate::action::Action::new(move |options| Box::pin(async move { screencast.show_actions_impl(options).await }))
+  }
+
+  async fn show_actions_impl(&self, opts: ShowActionsOptions) -> Result<crate::Disposable> {
     self.ensure_highlight_host().await?;
 
     let config = serde_json::json!({
@@ -930,7 +935,15 @@ impl Screencast {
   /// # Errors
   ///
   /// Returns an error if injecting the overlay fails.
-  pub async fn show_overlay(&self, html: &str, options: Option<ShowOverlayOptions>) -> Result<OverlayHandle> {
+  #[track_caller]
+  pub fn show_overlay(&self, html: &str) -> crate::action::Action<'static, ShowOverlayOptions, OverlayHandle> {
+    let (screencast, html) = (self.clone(), html.to_owned());
+    crate::action::Action::new(move |options: ShowOverlayOptions| {
+      Box::pin(async move { screencast.show_overlay_impl(&html, options.duration).await })
+    })
+  }
+
+  async fn show_overlay_impl(&self, html: &str, duration: Option<u64>) -> Result<OverlayHandle> {
     self.ensure_highlight_host().await?;
 
     let id = {
@@ -958,7 +971,7 @@ impl Screencast {
       disposed: Arc::new(AtomicBool::new(false)),
     };
 
-    if let Some(duration_ms) = options.and_then(|o| o.duration) {
+    if let Some(duration_ms) = duration {
       let timer_handle = handle.clone();
       tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(duration_ms)).await;
@@ -969,14 +982,27 @@ impl Screencast {
     Ok(handle)
   }
 
-  /// Remove a single overlay by `id`, or all active overlays when `id` is `None`.
-  ///
-  /// Mirrors Playwright's `page.screencast.hideOverlay(id?)`.
+  /// Playwright: `page.screencast.hideOverlay(id)`. Remove one overlay, as
+  /// [`OverlayHandle::dispose`] does.
   ///
   /// # Errors
   ///
   /// Returns an error if evaluating the removal script fails on a live page.
-  pub async fn hide_overlay(&self, id: Option<&str>) -> Result<()> {
+  pub async fn hide_overlay(&self, id: &str) -> Result<()> {
+    self.take_overlays(Some(id)).await
+  }
+
+  /// Playwright: `page.screencast.hideOverlay()`. Remove every overlay there
+  /// is; [`Self::hide_overlays`] only keeps them from showing.
+  ///
+  /// # Errors
+  ///
+  /// As [`Self::hide_overlay`].
+  pub async fn remove_overlays(&self) -> Result<()> {
+    self.take_overlays(None).await
+  }
+
+  async fn take_overlays(&self, id: Option<&str>) -> Result<()> {
     let ids: Vec<String> = {
       let mut state = self.state().lock().await;
       match id {
@@ -1036,11 +1062,18 @@ impl Screencast {
   /// # Errors
   ///
   /// Returns an error if injecting or removing the chapter overlay fails.
-  pub async fn show_chapter(&self, title: &str, options: Option<ShowChapterOptions>) -> Result<()> {
-    let opts = options.unwrap_or_default();
+  #[track_caller]
+  pub fn show_chapter(&self, title: &str) -> crate::action::Action<'static, ShowChapterOptions, ()> {
+    let (screencast, title) = (self.clone(), title.to_owned());
+    crate::action::Action::new(move |options| {
+      Box::pin(async move { screencast.show_chapter_impl(&title, options).await })
+    })
+  }
+
+  async fn show_chapter_impl(&self, title: &str, opts: ShowChapterOptions) -> Result<()> {
     let duration_ms = opts.duration.unwrap_or(DEFAULT_CHAPTER_DURATION_MS);
     let html = render_chapter_html(title, opts.description.as_deref());
-    let overlay = self.show_overlay(&html, None).await?;
+    let overlay = self.show_overlay(&html).await?;
     if duration_ms > 0 {
       tokio::time::sleep(Duration::from_millis(duration_ms)).await;
     }

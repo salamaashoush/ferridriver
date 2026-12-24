@@ -212,7 +212,8 @@ crate::bindings::macros::qjs_impl! {
       .scope(async move {
         self
           .inner
-          .delete_cookie(&name, domain.0.as_deref())
+          .delete_cookie(&name)
+          .options(ferridriver::options::DeleteCookieOptions { domain: domain.0 })
           .await
           .into_js_with(&ctx)
       })
@@ -398,7 +399,11 @@ crate::bindings::macros::qjs_impl! {
             accuracy: parsed.accuracy.unwrap_or(1.0),
           })
         };
-        self.inner.set_geolocation(geo).await.into_js_with(&ctx)
+        match geo {
+          Some(geolocation) => self.inner.set_geolocation(geolocation).await,
+          None => self.inner.clear_geolocation().await,
+        }
+        .into_js_with(&ctx)
       })
       .await
   }
@@ -459,7 +464,11 @@ crate::bindings::macros::qjs_impl! {
           },
           _ => None,
         };
-        self.inner.set_network_conditions(conditions).await.into_js_with(&ctx)
+        match conditions {
+          Some(conditions) => self.inner.set_network_conditions(conditions).await,
+          None => self.inner.clear_network_conditions().await,
+        }
+        .into_js_with(&ctx)
       })
       .await
   }
@@ -477,7 +486,13 @@ crate::bindings::macros::qjs_impl! {
     rate: Opt<Option<f64>>,
   ) -> rquickjs::Result<()> {
     call_site
-      .scope(async move { self.inner.set_cpu_throttling(rate.0.flatten()).await.into_js_with(&ctx) })
+      .scope(async move {
+        match rate.0.flatten() {
+          Some(rate) => self.inner.set_cpu_throttling(rate).await,
+          None => self.inner.clear_cpu_throttling().await,
+        }
+        .into_js_with(&ctx)
+      })
       .await
   }
 
@@ -505,7 +520,11 @@ crate::bindings::macros::qjs_impl! {
           },
           _ => None,
         };
-        self.inner.set_http_credentials(creds).await.into_js_with(&ctx)
+        match creds {
+          Some(credentials) => self.inner.set_http_credentials(credentials).await,
+          None => self.inner.clear_http_credentials().await,
+        }
+        .into_js_with(&ctx)
       })
       .await
   }
@@ -767,7 +786,8 @@ crate::bindings::macros::qjs_impl! {
     call_site
       .scope(async move {
         let behavior = crate::bindings::page::routing::parse_unroute_all_behavior(&ctx, options)?;
-        self.inner.unroute_all(behavior).await.into_js_with(&ctx)?;
+        let options = ferridriver::options::UnrouteAllOptions { behavior };
+        self.inner.unroute_all().options(options).await.into_js_with(&ctx)?;
         with_page_callbacks(&ctx, |r| r.remove_routes_for_owner(&self.route_owner()))?;
         Ok(())
       })
@@ -807,7 +827,8 @@ crate::bindings::macros::qjs_impl! {
           self.inner.add_init_script_exposing_functions(init, arg).await
         } else {
           let (init, arg_json) = init_script_from_js(&ctx, script, arg.0)?;
-          self.inner.add_init_script(init, arg_json).await
+          let options = ferridriver::options::AddInitScriptOptions { arg: arg_json };
+          self.inner.add_init_script(init).options(options).await
         }
         .into_js_with(&ctx)?;
         let instance =

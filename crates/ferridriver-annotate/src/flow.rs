@@ -939,7 +939,7 @@ impl Pages {
       acted.await?;
     }
     // A page that never finishes loading may still show what the step led to.
-    let _ = page.wait_for_load_state(None).timeout(STEP_TIMEOUT_MS).await;
+    let _ = page.wait_for_load_state().timeout(STEP_TIMEOUT_MS).await;
     Ok(page)
   }
 }

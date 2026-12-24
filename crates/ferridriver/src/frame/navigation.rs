@@ -249,12 +249,10 @@ impl Frame {
     let remaining = remaining_timeout(deadline)
       .ok_or_else(|| crate::error::FerriError::timeout("waiting for navigation", timeout_ms))?;
     self
-      .wait_for_load_state_impl(
-        Some(state),
-        crate::options::WaitForLoadStateOptions {
-          timeout: Some(remaining),
-        },
-      )
+      .wait_for_load_state_impl(crate::options::WaitForLoadStateOptions {
+        state: Some(state),
+        timeout: Some(remaining),
+      })
       .await?;
     Ok(response)
   }
@@ -376,12 +374,10 @@ impl Frame {
     let remaining = remaining_timeout(deadline).ok_or_else(timed_out)?;
     self
       .live(main)
-      .wait_for_load_state_impl(
-        Some(state),
-        crate::options::WaitForLoadStateOptions {
-          timeout: Some(remaining),
-        },
-      )
+      .wait_for_load_state_impl(crate::options::WaitForLoadStateOptions {
+        state: Some(state),
+        timeout: Some(remaining),
+      })
       .await
   }
 
@@ -526,10 +522,10 @@ impl Frame {
         if written.is_none() && load {
           let timeout = Some(remaining_timeout(deadline).ok_or_else(timed_out)?);
           self
-            .wait_for_load_state_impl(
-              Some(crate::options::LoadState::Load),
-              crate::options::WaitForLoadStateOptions { timeout },
-            )
+            .wait_for_load_state_impl(crate::options::WaitForLoadStateOptions {
+              state: Some(crate::options::LoadState::Load),
+              timeout,
+            })
             .await?;
         }
         (wait_until == crate::options::LoadState::NetworkIdle).then_some(wait_until)
@@ -537,12 +533,10 @@ impl Frame {
       if let Some(state) = state {
         let remaining = remaining_timeout(deadline).ok_or_else(timed_out)?;
         self
-          .wait_for_load_state_impl(
-            Some(state),
-            crate::options::WaitForLoadStateOptions {
-              timeout: Some(remaining),
-            },
-          )
+          .wait_for_load_state_impl(crate::options::WaitForLoadStateOptions {
+            state: Some(state),
+            timeout: Some(remaining),
+          })
           .await?;
       }
       // Only re-fetch the frame tree when subframes exist (or existed before
@@ -575,21 +569,14 @@ impl Frame {
   ///
   /// Returns an error if the wait times out before the load state is reached.
   #[track_caller]
-  pub fn wait_for_load_state(
-    &self,
-    state: Option<crate::options::LoadState>,
-  ) -> crate::action::Action<'static, crate::options::WaitForLoadStateOptions, ()> {
+  pub fn wait_for_load_state(&self) -> crate::action::Action<'static, crate::options::WaitForLoadStateOptions, ()> {
     let frame = self.clone();
-    crate::action::Action::new(move |opts| {
+    crate::action::Action::new(move |opts: crate::options::WaitForLoadStateOptions| {
       Box::pin(async move {
+        let state = serde_json::json!({ "state": opts.state.unwrap_or_default().as_str() });
         frame
           .page
-          .traced_as(
-            "Frame",
-            "waitForLoadState",
-            serde_json::json!({ "state": state.unwrap_or_default().as_str() }),
-            frame.wait_for_load_state_impl(state, opts),
-          )
+          .traced_as("Frame", "waitForLoadState", state, frame.wait_for_load_state_impl(opts))
           .await
       })
     })
@@ -602,11 +589,7 @@ impl Frame {
   /// with its document on cross-document navigation — the loop re-arms
   /// in the new document. Each attempt is also capped so a reply lost
   /// to a target swap (`WebKit`) re-arms instead of hanging forever.
-  pub(crate) async fn wait_for_load_state_impl(
-    &self,
-    state: Option<crate::options::LoadState>,
-    opts: crate::options::WaitForLoadStateOptions,
-  ) -> Result<()> {
+  pub(crate) async fn wait_for_load_state_impl(&self, opts: crate::options::WaitForLoadStateOptions) -> Result<()> {
     use crate::options::LoadState;
     const JS_WAIT_LOAD: &str = "() => document.readyState === 'complete' \
        ? true \
@@ -636,7 +619,7 @@ impl Frame {
        })(); \
      })";
 
-    let state = state.unwrap_or_default();
+    let state = opts.state.unwrap_or_default();
     // Every document a frame can show has committed.
     if state == LoadState::Commit {
       return Ok(());

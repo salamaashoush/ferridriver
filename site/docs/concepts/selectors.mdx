@@ -201,19 +201,11 @@ testIdAttribute = "data-cy"
 <Tab label="Rust">
 
 ```rust title="test_id_attribute.rs"
-use ferridriver::options::BrowserContextOptions;
-
 // Process-wide default for every new context
 ferridriver::selectors::set_default_test_id_attribute("data-qa");
 
 // Or override on a single BrowserContext
-let context = browser
-    .new_context()
-    .options(BrowserContextOptions {
-        test_id_attribute: Some("data-cy".into()),
-        ..Default::default()
-    })
-    .await?;
+let context = browser.new_context().test_id_attribute("data-cy").await?;
 ```
 
 </Tab>

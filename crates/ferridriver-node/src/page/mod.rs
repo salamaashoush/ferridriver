@@ -646,7 +646,8 @@ impl Page {
   pub async fn start_tracing(&self, categories: Option<Vec<String>>) -> Result<()> {
     self
       .inner
-      .start_tracing(categories.as_deref())
+      .start_tracing()
+      .options(ferridriver::options::PageTracingOptions { categories })
       .await
       .map_err(crate::error::to_napi)
   }
@@ -856,7 +857,12 @@ impl Page {
         .add_init_script_exposing_functions(script.into(), arg.into_exposed()?)
         .await
     } else {
-      self.inner.add_init_script(script.into(), arg.into_json()).await
+      let options = ferridriver::options::AddInitScriptOptions { arg: arg.into_json() };
+      self
+        .inner
+        .add_init_script(ferridriver::options::InitScriptSource::from(script))
+        .options(options)
+        .await
     }
     .map_err(crate::error::to_napi)?;
     Ok(crate::disposable::Disposable::wrap(disposable))

@@ -32,7 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   // then trace a re-navigation.
   if std::env::args().nth(3).as_deref() == Some("prenav") {
     page.goto(&url).await?;
-    page.wait_for_load_state(None).await?;
+    page.wait_for_load_state().await?;
   }
   // Extra categories, if any were named. The default set is what
   // Lighthouse records; anything beyond it is opt-in on both sides,
@@ -49,9 +49,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     all.extend(extra);
     all
   });
-  page.start_tracing(categories.as_deref()).await?;
+  page
+    .start_tracing()
+    .options(ferridriver::options::PageTracingOptions { categories })
+    .await?;
   page.goto(&url).await?;
-  page.wait_for_load_state(None).await?;
+  page.wait_for_load_state().await?;
   // `load` fires before the compositor has necessarily committed a
   // frame, and the paint markers (FCP, LCP candidates) are emitted from
   // that commit. Ending the trace at `load` captures a trace with no

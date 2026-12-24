@@ -397,7 +397,7 @@ name what to wait for; a name as text works too, and gives the whole `PageEvent`
 ```rust
 page.on(event::Console, |message| println!("{}", message.text()));
 page.on_async(event::Dialog, |dialog| async move {
-    let _ = dialog.accept(None).await;
+    let _ = dialog.accept().await;
 });
 
 let saved = page

@@ -37,7 +37,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     page.locator("#search").fill("rust").await?;
     page.locator("button[type=submit]").click().await?;
-    page.wait_for_load_state(Some("networkidle")).await?;
+    page.wait_for_load_state().state(LoadState::NetworkIdle).await?;
 
     browser.close().await?;
     Ok(())

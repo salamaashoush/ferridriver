@@ -10,7 +10,7 @@
 //!
 //! ```ignore
 //! page.on_async(event::Dialog, |dialog| async move {
-//!     let _ = dialog.accept(None).await;
+//!     let _ = dialog.accept().await;
 //! });
 //! ```
 //!
@@ -221,8 +221,8 @@ impl Dialog {
     self.inner.handled.load(Ordering::Acquire)
   }
 
-  /// Accept the dialog, optionally with prompt text for
-  /// `prompt` dialogs. Playwright: `dialog.accept(promptText?): Promise<void>`.
+  /// Playwright: `dialog.accept(): Promise<void>`. A prompt is answered with
+  /// nothing; [`Self::accept_with`] is for text.
   ///
   /// # Errors
   ///
@@ -231,12 +231,25 @@ impl Dialog {
   ///   after the dialog was already accepted or dismissed.
   /// * Returns [`FerriError::Backend`] wrapping the backend error if the
   ///   underlying protocol call fails.
-  pub async fn accept(&self, prompt_text: Option<&str>) -> Result<()> {
+  pub async fn accept(&self) -> Result<()> {
+    self.accept_answering(None).await
+  }
+
+  /// Playwright: `dialog.accept(promptText): Promise<void>`: answer a prompt.
+  /// Another dialog has no use for the text.
+  ///
+  /// # Errors
+  ///
+  /// As [`Self::accept`].
+  pub async fn accept_with(&self, prompt_text: impl Into<String>) -> Result<()> {
+    self.accept_answering(Some(prompt_text.into())).await
+  }
+
+  async fn accept_answering(&self, prompt_text: Option<String>) -> Result<()> {
     self.mark_handled_or_error("accept")?;
     if let Some(mgr) = &self.inner.manager {
       mgr.dialog_will_close(self);
     }
-    let prompt_text = prompt_text.map(str::to_string);
     (self.inner.responder)(DialogResponse::Accept { prompt_text }).await?;
     self.did_close();
     Ok(())
