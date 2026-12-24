@@ -109,15 +109,19 @@ pub(crate) fn intercept_file_choosers() -> Prepared {
 }
 
 impl WebKitPage {
-  /// All that has been set so far, for a process that takes the page over.
-  pub(crate) fn process_settings(&self) -> Vec<Prepared> {
-    let viewport = self
+  /// The viewport the page was last given.
+  pub(crate) fn viewport_config(&self) -> Option<ViewportConfig> {
+    self
       .emulated_viewport
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
       .config
-      .clone();
-    let mut commands = viewport.as_ref().map_or_default(viewport_commands);
+      .clone()
+  }
+
+  /// All that has been set so far, for a process that takes the page over.
+  pub(crate) fn process_settings(&self) -> Vec<Prepared> {
+    let mut commands = self.viewport_config().as_ref().map_or_default(viewport_commands);
     // Behind the viewport: a screen of its own wins over the viewport's.
     commands.extend(
       self

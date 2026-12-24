@@ -201,9 +201,7 @@ impl AnnotatePageState {
       Arc::clone(&binding),
       Arc::clone(&self.hub),
     ));
-    if let Some(cdp) = page.inner().as_cdp() {
-      cdp.abort_task_on_close(worker.abort_handle());
-    }
+    page.inner().abort_task_on_close(worker.abort_handle());
     self.hud = Some(HudSession {
       handle,
       worker,

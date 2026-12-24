@@ -330,7 +330,7 @@ impl WebKitPage {
     // without it `page.waitForEvent('close')`, the frame-cache
     // listener's exit, and the context-level `PageClose` bridge never
     // fire on WebKit.
-    self.events.emit(crate::events::PageEvent::Close);
+    self.announce_close();
     Ok(())
   }
 
@@ -344,7 +344,7 @@ impl WebKitPage {
     conn.close_route(Some(&self.proxy_id), Some(&self.target_id()));
     conn.close_route(Some(&self.proxy_id), None);
     super::super::worker::terminated(None, &self.workers);
-    self.events.emit(crate::events::PageEvent::Close);
+    self.announce_close();
   }
 
   #[must_use]

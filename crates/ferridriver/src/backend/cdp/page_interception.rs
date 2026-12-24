@@ -338,7 +338,7 @@ impl CdpPage {
         },
       )
       .await;
-    self.events.emit(crate::events::PageEvent::Close);
+    self.announce_close();
     // The per-page listeners subscribe to transport-wide event
     // channels that outlive this page — abort them so a closed page
     // stops waking on every future CDP event and releases the state
@@ -364,7 +364,7 @@ impl CdpPage {
   /// gone.
   pub fn dispose_local(&self) {
     if !self.closed.swap(true, std::sync::atomic::Ordering::SeqCst) {
-      self.events.emit(crate::events::PageEvent::Close);
+      self.announce_close();
     }
     if let Ok(mut guard) = self.listener_tasks.lock() {
       for handle in guard.drain(..) {

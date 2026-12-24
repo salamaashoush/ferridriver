@@ -122,7 +122,7 @@ impl JugglerPage {
   pub fn dispose_local(&self) {
     if !self.shared.closed.swap(true, std::sync::atomic::Ordering::AcqRel) {
       self.workers_leave(None);
-      self.events.emit(PageEvent::Close);
+      self.announce_close();
     }
   }
 

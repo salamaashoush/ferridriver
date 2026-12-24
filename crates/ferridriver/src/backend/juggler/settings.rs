@@ -1,8 +1,6 @@
 //! What a page is told of settings its context has, and the few it has of
 //! its own.
 
-use std::sync::atomic::Ordering;
-
 use serde_json::Value;
 
 use super::context::{headers, size};
@@ -37,15 +35,24 @@ impl JugglerPage {
     self.context.set_geolocation(position).await
   }
 
+  fn own_viewport(&self) -> std::sync::MutexGuard<'_, Option<ViewportConfig>> {
+    self.viewport.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+  }
+
+  /// The viewport the page was last given, itself or with its context.
+  pub(crate) fn viewport_config(&self) -> Option<ViewportConfig> {
+    self.own_viewport().clone().or_else(|| self.context.viewport())
+  }
+
   /// # Errors
   /// When the page goes away.
   pub async fn emulate_viewport(&self, viewport: &ViewportConfig) -> Result<()> {
     // Not only a command saved: the blank document a phone's page starts
     // with is laid out wider than asked, and the answer would wait for it.
-    if !self.sized.load(Ordering::Acquire) && self.context.viewport().as_ref() == Some(viewport) {
+    if self.own_viewport().is_none() && self.context.viewport().as_ref() == Some(viewport) {
       return Ok(());
     }
-    self.sized.store(true, Ordering::Release);
+    *self.own_viewport() = Some(viewport.clone());
     self
       .send(&SetViewportSize {
         viewport_size: Some(size(viewport.width, viewport.height)),

@@ -521,6 +521,15 @@ impl BidiPage {
     Ok(())
   }
 
+  /// The viewport the page was last given.
+  pub(crate) fn viewport_config(&self) -> Option<crate::options::ViewportConfig> {
+    self
+      .emulated_viewport
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .clone()
+  }
+
   /// # Errors
   ///
   /// Returns `FerriError::Unsupported` when a page that is showing a document is to become mobile,

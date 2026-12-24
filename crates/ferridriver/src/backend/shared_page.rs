@@ -112,6 +112,8 @@ pub struct SharedPageState {
   pub(crate) pointer: Arc<Pointer>,
   /// Whether this page has been closed.
   pub(crate) closed: Arc<AtomicBool>,
+  /// What [`Self::announce_close`] stops.
+  tasks: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
   /// Active [`crate::secret_fill::ScopedSecretStore`] attached to this page's
   /// context, consulted lock-free by backend network trackers to scrub bound
   /// credential headers and secret values before recording requests.
@@ -147,6 +149,7 @@ impl SharedPageState {
       keyboard: Arc::default(),
       pointer: Arc::default(),
       closed: Arc::new(AtomicBool::new(false)),
+      tasks: Arc::default(),
       scoped_secrets: Arc::new(arc_swap::ArcSwapOption::empty()),
       internal_routes_installed: Arc::new(AtomicBool::new(false)),
       extensions: crate::extension::PageExtensions::default(),
@@ -175,6 +178,27 @@ impl SharedPageState {
   #[must_use]
   pub fn is_closed(&self) -> bool {
     self.closed.load(Ordering::Acquire)
+  }
+
+  /// Stop `task` when this page closes.
+  pub(crate) fn abort_task_on_close(&self, task: tokio::task::AbortHandle) {
+    let mut tasks = self.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if self.is_closed() {
+      task.abort();
+    } else {
+      tasks.retain(|task| !task.is_finished());
+      tasks.push(task);
+    }
+  }
+
+  /// Say that the page has closed, and stop what lasts as long as it does. For whoever turned
+  /// `closed`, which makes it happen once.
+  pub(crate) fn announce_close(&self) {
+    self.events.emit(PageEvent::Close);
+    let mut tasks = self.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for task in tasks.drain(..) {
+      task.abort();
+    }
   }
 
   /// Register the broadcast emitter bridges for dialog, file chooser, and
@@ -325,6 +349,21 @@ mod tests {
       "AnyPage grew to {} bytes; backend pages must stay Arc-wrapped",
       std::mem::size_of::<super::super::AnyPage>(),
     );
+  }
+
+  #[tokio::test]
+  async fn a_task_ends_with_the_page_or_at_once_if_that_is_closed() {
+    let state = SharedPageState::new("main-1");
+    let task = || tokio::spawn(std::future::pending::<()>());
+    let [early, late] = [task(), task()];
+    state.abort_task_on_close(early.abort_handle());
+    tokio::task::yield_now().await;
+    assert!(!early.is_finished());
+    state.closed.store(true, Ordering::SeqCst);
+    state.announce_close();
+    state.abort_task_on_close(late.abort_handle());
+    assert!(early.await.unwrap_err().is_cancelled());
+    assert!(late.await.unwrap_err().is_cancelled());
   }
 
   #[tokio::test]

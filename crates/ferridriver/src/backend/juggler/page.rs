@@ -45,7 +45,7 @@ pub struct Inner {
   pub(super) workers: super::worker::Workers,
   pub(super) world: super::world::OpenWorld,
   /// Whether the page has a size other than its context's.
-  pub(super) sized: std::sync::atomic::AtomicBool,
+  pub(super) viewport: std::sync::Mutex<Option<crate::options::ViewportConfig>>,
   /// Whether anyone is there to hear what the page tells.
   pub(super) heard: tokio::sync::watch::Sender<bool>,
   pub(crate) screencast_hub: crate::backend::screencast::ScreencastHub,
@@ -101,7 +101,7 @@ impl JugglerPage {
       bindings_installed: tokio::sync::Mutex::default(),
       workers: super::worker::Workers::default(),
       world: super::world::OpenWorld::default(),
-      sized: std::sync::atomic::AtomicBool::default(),
+      viewport: std::sync::Mutex::default(),
       heard: tokio::sync::watch::Sender::default(),
       screencast_hub: crate::backend::screencast::ScreencastHub::default(),
       network_idle: Arc::default(),

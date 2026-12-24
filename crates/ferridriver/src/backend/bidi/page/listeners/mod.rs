@@ -146,7 +146,7 @@ impl PageEventLoop {
         // `Close` (it can't rely on this event still being
         // routed once the listener is aborted).
         if !self.page.closed.swap(true, Ordering::SeqCst) {
-          self.page.events.emit(PageEvent::Close);
+          self.page.announce_close();
         }
         // This page is gone — stop consuming session-wide events.
         return ControlFlow::Break(());

@@ -333,7 +333,7 @@ impl WebDriverPage {
 
   pub(crate) fn dispose_local(&self) {
     if !self.closed.swap(true, Ordering::AcqRel) {
-      self.events.emit(crate::events::PageEvent::Close);
+      self.announce_close();
     }
   }
 

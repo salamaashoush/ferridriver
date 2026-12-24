@@ -613,7 +613,7 @@ impl CdpPage {
   /// # Errors
   ///
   /// Returns an error if Chrome rejects `Emulation.setDeviceMetricsOverride`.
-  pub async fn override_viewport_briefly(&self, width: i64, height: i64) -> Result<()> {
+  pub(crate) async fn override_viewport_briefly(&self, width: i64, height: i64) -> Result<()> {
     let own = self
       .last_metrics
       .lock()
@@ -633,7 +633,7 @@ impl CdpPage {
   /// # Errors
   ///
   /// Returns an error if Chrome rejects the command restoring the page's emulation.
-  pub async fn restore_viewport_override(&self) -> Result<()> {
+  pub(crate) async fn restore_viewport_override(&self) -> Result<()> {
     let own = self
       .last_metrics
       .lock()

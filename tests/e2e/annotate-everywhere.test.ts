@@ -277,3 +277,26 @@ test.describe('annotation in every browser', () => {
     expect(JSON.stringify(batch)).not.toContain('er2secret');
   });
 });
+
+test.describe('the phone check', () => {
+  test.use({ viewport: { width: 1000, height: 700 }, deviceScaleFactor: 2 });
+
+  test('sees the page at 390px and gives it back its size and scale', async ({ page }) => {
+    await page.setContent(`${DOCUMENT}<script>
+      globalThis.widths = [];
+      addEventListener('resize', () => widths.push(innerWidth));
+    </script>`);
+    await page.enableAnnotations();
+    const hand = new Hand(page);
+    await hand.drop(CTA, 'Wider');
+    const batch = await hand.send();
+    const report = await page.verifyAnnotations(batch, { checkMobileOverflow: true, settleTimeoutMs: 200 });
+    expect(report.guardrails.mobileHorizontalOverflow).toBe(true);
+    const shown = await page.evaluate(() => ({
+      widths: (globalThis as unknown as { widths: number[] }).widths,
+      size: [innerWidth, innerHeight, devicePixelRatio],
+    }));
+    expect(shown.widths).toContain(390);
+    expect(shown.size).toEqual([1000, 700, 2]);
+  });
+});

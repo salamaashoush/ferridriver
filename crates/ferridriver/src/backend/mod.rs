@@ -19,6 +19,7 @@ mod binding;
 pub mod cdp;
 #[cfg(any(feature = "firefox", feature = "webdriver"))]
 pub(crate) mod firefox_profile;
+mod hold;
 pub(crate) mod http;
 #[cfg(feature = "firefox")]
 pub mod juggler;
@@ -53,6 +54,7 @@ pub use ferridriver_process::reaper;
 pub use ferridriver_process::windows_spawn;
 
 pub use common::js_escape;
+pub use hold::HeldHover;
 pub(crate) use shared_page::ErasedWeakPage;
 pub use shared_page::SharedPageState;
 

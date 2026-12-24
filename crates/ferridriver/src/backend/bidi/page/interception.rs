@@ -337,7 +337,7 @@ impl BidiPage {
     // branch, which also emits `Close` when Firefox tears the context
     // down on its own.
     if !self.closed.swap(true, Ordering::SeqCst) {
-      self.events.emit(crate::events::PageEvent::Close);
+      self.announce_close();
     }
     // The listeners subscribe to the session-wide event channel, which
     // outlives this page — abort them so a closed page stops waking on
@@ -357,7 +357,7 @@ impl BidiPage {
     if self.closed.swap(true, std::sync::atomic::Ordering::SeqCst) {
       return;
     }
-    self.events.emit(crate::events::PageEvent::Close);
+    self.announce_close();
     if let Ok(mut guard) = self.listener_tasks.lock() {
       for handle in guard.drain(..) {
         handle.abort();

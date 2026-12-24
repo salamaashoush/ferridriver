@@ -11,6 +11,7 @@
 mod browser;
 mod connections;
 mod element;
+mod hover;
 pub(crate) mod lightpanda;
 mod network_tracker;
 mod page_capture;
@@ -357,6 +358,7 @@ pub(crate) use browser::DevToolsTracingHandle;
 use browser::{
   AttachedTargets, CreateLedger, FRONT_TAB_ATTEMPTS, FRONT_TAB_DRAWN, glob_to_cdp_url_pattern, window_insets,
 };
+pub(crate) use hover::HoverHold;
 use network_tracker::{NetworkTracker, PendingWebMcpInvocation, cookie_from_cdp, cookie_to_cdp};
 
 /// Map a CDP protocol error indicating an unimplemented command (`wasn't found`)
@@ -1233,19 +1235,6 @@ impl CdpPage {
   /// Returns the protocol error the browser answered with, or that the target closed.
   pub async fn send_cdp<C: ferridriver_cdp_proto::Command>(&self, command: &C) -> Result<C::Response> {
     self.send_typed(command).await
-  }
-
-  /// Stop `task` when this page closes, like the page's own listeners.
-  pub fn abort_task_on_close(&self, task: tokio::task::AbortHandle) {
-    let mut tasks = self
-      .listener_tasks
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if self.is_closed() {
-      task.abort();
-    } else {
-      tasks.push(task);
-    }
   }
 
   /// Unpause a popup target parked by `Target.setAutoAttach`'s

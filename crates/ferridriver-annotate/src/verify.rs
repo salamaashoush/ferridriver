@@ -610,7 +610,7 @@ pub async fn verify_batch(page: &Page, batch: &AnnotationBatch, options: &Verify
 
   scroll_to(page, (initial.scroll_x, initial.scroll_y)).await;
   let mobile_horizontal_overflow = if options.check_mobile_overflow {
-    let overflow = check_mobile_overflow(page).await?;
+    let overflow = Box::pin(check_mobile_overflow(page)).await?;
     apply_mobile_overflow(&mut pin_results, overflow);
     Some(overflow)
   } else {
@@ -1879,26 +1879,13 @@ pub(crate) fn is_ignorable_favicon_error(text: &str, location_url: &str) -> bool
 /// Load the page at a phone's width and report whether the document overflows, then restore the
 /// page's own viewport and scale factor.
 async fn check_mobile_overflow(page: &Page) -> Result<bool> {
-  let own = page.viewport_size();
-  if let Some(cdp) = page.inner().as_cdp() {
-    cdp
-      .override_viewport_briefly(MOBILE_VIEWPORT_WIDTH, MOBILE_VIEWPORT_HEIGHT)
-      .await?;
-  } else {
-    page
-      .set_viewport_size(MOBILE_VIEWPORT_WIDTH, MOBILE_VIEWPORT_HEIGHT)
-      .await?;
-  }
-  let overflow = async {
-    wait_one_frame(page).await?;
-    page.evaluate::<bool>(CHECK_DOC_OVERFLOW_JS).await
-  }
-  .await;
-  if let Some(cdp) = page.inner().as_cdp() {
-    cdp.restore_viewport_override().await?;
-  } else if let Some((width, height)) = own {
-    page.set_viewport_size(width, height).await?;
-  }
+  let overflow = page
+    .inner()
+    .at_viewport((MOBILE_VIEWPORT_WIDTH, MOBILE_VIEWPORT_HEIGHT), async {
+      wait_one_frame(page).await?;
+      page.evaluate::<bool>(CHECK_DOC_OVERFLOW_JS).await
+    })
+    .await;
   wait_one_frame(page).await?;
   overflow
 }

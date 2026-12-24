@@ -54,6 +54,18 @@ impl WebDriverPage {
     Ok(())
   }
 
+  /// The size of the page area, which is all there is to a viewport here.
+  pub(crate) async fn viewport_config(&self) -> Result<ViewportConfig> {
+    let page: PageArea = self
+      .ask("return {width:innerWidth,height:innerHeight};", vec![])
+      .await?;
+    Ok(ViewportConfig {
+      width: page.width,
+      height: page.height,
+      ..ViewportConfig::default()
+    })
+  }
+
   /// # Errors
   ///
   /// Returns `FerriError::Unsupported` when the viewport asks for mobile, touch, landscape or a
@@ -89,6 +101,12 @@ impl WebDriverPage {
       .await
       .map(|_| ())
   }
+}
+
+#[derive(serde::Deserialize)]
+struct PageArea {
+  width: i64,
+  height: i64,
 }
 
 /// What a window has around its page.

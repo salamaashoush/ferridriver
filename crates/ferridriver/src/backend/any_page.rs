@@ -90,7 +90,7 @@ macro_rules! page_dispatch_field {
   };
 }
 
-fn chromium_only(what: &str) -> FerriError {
+pub(super) fn chromium_only(what: &str) -> FerriError {
   FerriError::unsupported(format!("{what} needs Chromium: only the DevTools protocol has it"))
 }
 
@@ -107,6 +107,11 @@ impl AnyPage {
   #[must_use]
   pub fn events(&self) -> &EventEmitter {
     &self.shared().events
+  }
+
+  /// Stop `task` when this page closes.
+  pub fn abort_task_on_close(&self, task: tokio::task::AbortHandle) {
+    self.shared().abort_task_on_close(task);
   }
 
   /// Per-page dialog handler registry. Mirrors Playwright's server-side
