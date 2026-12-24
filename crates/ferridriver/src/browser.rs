@@ -528,7 +528,7 @@ impl Browser {
 
   /// Create a new isolated browser context.
   /// Mirrors Playwright's `browser.newContext(options?)` —
-  /// `/tmp/playwright/packages/playwright-core/types/types.d.ts:22229`.
+  /// `packages/playwright-core/types/types.d.ts`.
   ///
   /// Options are stored on the shared
   /// [`crate::state::BrowserState::context_options`] registry keyed by
@@ -1249,7 +1249,7 @@ impl Browser {
 
   /// Attach a raw CDP session to the browser target. Playwright:
   /// `browser.newBrowserCDPSession()` —
-  /// `/tmp/playwright/packages/playwright-core/src/client/browser.ts:157`.
+  /// `packages/playwright-core/src/client/browser.ts`.
   /// Chromium-only.
   ///
   /// # Errors

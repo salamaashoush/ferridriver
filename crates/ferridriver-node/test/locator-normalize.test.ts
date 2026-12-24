@@ -2,12 +2,12 @@
  * Locator.normalize() parity with Playwright.
  *
  * Playwright: `locator.normalize(): Promise<Locator>`
- * (packages/playwright-core/src/client/locator.ts:269) calls
+ * (packages/playwright-core/src/client/locator.ts) calls
  * `frame.resolveSelector` -> `injected.generateSelectorSimple(node)` and
  * returns a NEW Locator built from the canonical recorder selector for
  * the matched element.
  *
- * Observable effect (Rule 9): a text locator normalizes to the generated
+ * Observable effect: a text locator normalizes to the generated
  * `internal:testid` form (clearly different from the input selector) and
  * still resolves to the same single element, so an action through the
  * normalized locator hits the same node.

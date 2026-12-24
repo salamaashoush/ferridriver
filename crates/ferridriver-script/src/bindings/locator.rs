@@ -1035,7 +1035,7 @@ crate::bindings::macros::qjs_impl! {
 
   /// Drag this element to `target`. Mirrors Playwright's
   /// `locator.dragTo(target, options?)` per
-  /// `/tmp/playwright/packages/playwright-core/types/types.d.ts:13293`.
+  /// `packages/playwright-core/types/types.d.ts`.
   ///
   /// Accepts `{ force?, noWaitAfter?, sourcePosition?, targetPosition?,
   /// steps?, timeout?, trial? }`. `strict` is omitted here (present on

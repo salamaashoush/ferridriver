@@ -17,7 +17,7 @@ use crate::backend::{CookieData, SameSite};
 /// (`server/network.ts::kMaxCookieExpiresDateInSeconds`).
 const MAX_COOKIE_EXPIRES_SECONDS: f64 = 253_402_300_799.0;
 
-/// RFC 6265 §5.1.4 default-path algorithm (`#44353`):
+/// RFC 6265 §5.1.4 default-path algorithm:
 /// directory of `uri_path` excluding the final slash, except `"/"` for root
 /// or paths with at most one leading slash.
 #[must_use]

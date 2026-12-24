@@ -2,9 +2,9 @@
 //! `prompt`, `beforeunload`).
 //!
 //! Mirrors Playwright's client-side `Dialog` from
-//! `/tmp/playwright/packages/playwright-core/src/client/dialog.ts` and
+//! `packages/playwright-core/src/client/dialog.ts` and
 //! its server-side lifecycle from
-//! `/tmp/playwright/packages/playwright-core/src/server/dialog.ts`.
+//! `packages/playwright-core/src/server/dialog.ts`.
 //!
 //! Usage:
 //!
@@ -36,7 +36,7 @@ use crate::error::{FerriError, Result};
 use crate::page::Page;
 
 /// Playwright-compatible dialog type. Mirrors the `DialogType` union
-/// from `/tmp/playwright/packages/playwright-core/src/server/dialog.ts`.
+/// from `packages/playwright-core/src/server/dialog.ts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialogType {
   Alert,
@@ -322,7 +322,7 @@ pub struct DialogHandlerId(pub u64);
 
 /// Synchronous dialog-ownership predicate. Mirrors the server-side
 /// handler signature from
-/// `/tmp/playwright/packages/playwright-core/src/server/dialog.ts:121`
+/// `packages/playwright-core/src/server/dialog.ts`
 /// (`addDialogHandler(handler: (dialog: Dialog) => boolean)`). The
 /// handler is called with the freshly-opened dialog and returns
 /// `true` if it is going to handle the dialog (i.e. will call
@@ -337,7 +337,7 @@ struct DialogHandlerEntry {
 
 /// Per-page (in Playwright: per-browser-context) dialog handler
 /// registry. Mirrors
-/// `/tmp/playwright/packages/playwright-core/src/server/dialog.ts::DialogManager`
+/// `packages/playwright-core/src/server/dialog.ts::DialogManager`
 /// down to method names and semantics.
 ///
 /// The backend's dialog listener constructs a [`Dialog`] when a

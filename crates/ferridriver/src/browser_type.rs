@@ -1,7 +1,7 @@
 //! `BrowserType` — Playwright-shaped factory for launching and
 //! connecting to browsers.
 //!
-//! Mirrors `/tmp/playwright/packages/playwright-core/src/client/browserType.ts`.
+//! Mirrors `packages/playwright-core/src/client/browserType.ts`.
 //! Three top-level `BrowserType` instances are exposed via the
 //! [`chromium`], [`firefox`], and [`webkit`] free functions; each
 //! carries its own `name()` / `executable_path()` plus the shared
@@ -469,8 +469,7 @@ impl BrowserType {
     let default_ctx = browser.default_context();
     // Persist the options bag against the composite key for the
     // default context so subsequent `new_page()` calls in the
-    // persistent context honour every field. This mirrors §4.1's
-    // `apply_context_options` pathway.
+    // persistent context honour every field.
     let composite = default_ctx.key.to_composite();
     if let Some(rv) = context.record_video.clone() {
       browser.state().read().await.set_record_video(&composite, rv);
@@ -481,7 +480,7 @@ impl BrowserType {
 }
 
 /// Playwright top-level `chromium` accessor —
-/// `/tmp/playwright/packages/playwright-core/src/client/playwright.ts`.
+/// `packages/playwright-core/src/client/playwright.ts`.
 #[must_use]
 pub fn chromium() -> BrowserType {
   BrowserType::chromium()

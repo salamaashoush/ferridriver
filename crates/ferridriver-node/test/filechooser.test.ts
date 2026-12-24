@@ -9,10 +9,7 @@
  * with the browser's `Page.fileChooserOpened` event — no grace
  * window, no race.
  *
- * Gated to CDP backends here; the Rust integration suite
- * (`tests/backends_support/file_chooser.rs`) covers CDP + BiDi + the
- * documented WebKit gap (stock `WKWebView` exposes no public API for
- * intercepting `<input type=file>` clicks).
+ * Gated to CDP backends here; the specs in `tests/e2e` cover the others.
  */
 import { describe, it, expect, beforeAll, afterAll } from "bun:test";
 import { type Browser, type Page } from "../index.js";
@@ -101,7 +98,7 @@ async function pollTitle(page: Page, predicate: (t: string) => boolean, deadline
 }
 
 for (const backend of BACKENDS) {
-  describe(`[${backend}] FileChooser as first-class handle (§2.11)`, () => {
+  describe(`[${backend}] FileChooser as first-class handle`, () => {
     let browser: Browser;
     let page: Page;
     const tmpDir = mkdtempSync(join(tmpdir(), "ferridriver-fc-napi-"));

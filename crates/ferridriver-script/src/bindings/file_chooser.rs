@@ -2,7 +2,7 @@
 //! [`ferridriver::file_chooser::FileChooser`].
 //!
 //! Mirrors Playwright's client-side `FileChooser` class from
-//! `/tmp/playwright/packages/playwright-core/src/client/fileChooser.ts`:
+//! `packages/playwright-core/src/client/fileChooser.ts`:
 //! sync `element()` / `isMultiple()` accessors + async
 //! `setFiles(files, options?)`.
 
@@ -63,7 +63,7 @@ impl FileChooserJs {
   /// Playwright: `fileChooser.setFiles(files, options?): Promise<void>`.
   /// Accepts the full `string | string[] | FilePayload | FilePayload[]`
   /// union — delegates through the captured `ElementHandle`'s
-  /// `setInputFiles`, which reuses the §1.5 path/payload plumbing.
+  /// `setInputFiles`, which reuses the path/payload plumbing.
   ///
   /// # Errors
   ///

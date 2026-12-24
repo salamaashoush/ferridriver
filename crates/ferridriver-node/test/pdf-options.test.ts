@@ -1,8 +1,8 @@
 /**
- * Full Playwright PDFOptions surface — task #3.4.
+ * Full Playwright PDFOptions surface.
  *
- * Playwright signature (cloned at
- * /tmp/playwright/packages/playwright-core/src/client/page.ts):
+ * Playwright signature
+ * (packages/playwright-core/src/client/page.ts):
  *
  *   pdf(options?: PDFOptions): Promise<Buffer>
  *

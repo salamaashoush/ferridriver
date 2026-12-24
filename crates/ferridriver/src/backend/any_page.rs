@@ -1870,7 +1870,7 @@ impl AnyPage {
 
   /// ferridriver's equivalent of Playwright's
   /// `evaluateExpression(context, expr, { returnByValue, isFunction }, ...args)`
-  /// (`/tmp/playwright/packages/playwright-core/src/server/javascript.ts:248`).
+  /// (`packages/playwright-core/src/server/javascript.ts`).
   /// Dispatches to each backend's native `call_utility_evaluate`.
   ///
   /// # Errors

@@ -243,7 +243,7 @@ impl From<SetCookieParams> for CookieData {
 /// Playwright: `context.clearCookies(options?: { name?: string | RegExp,
 /// domain?: string | RegExp, path?: string | RegExp })` — a string filter
 /// is an exact match, a `RegExp` filter `.test()`s the field
-/// (`/tmp/playwright/packages/playwright-core/src/server/browserContext.ts::clearCookies`).
+/// (`packages/playwright-core/src/server/browserContext.ts::clearCookies`).
 #[derive(Debug, Clone, Default)]
 pub struct ClearCookieOptions {
   /// Filter by cookie name.

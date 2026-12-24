@@ -1,6 +1,6 @@
 //! `github` reporter — GitHub Actions workflow annotations for every
 //! failure, plus a run-summary notice and slow-file warnings. Mirrors
-//! `/tmp/playwright/packages/playwright/src/reporters/github.ts`.
+//! `packages/playwright/src/reporters/github.ts`.
 //!
 //! Annotations point at the line the error actually came from (parsed
 //! out of the stack), not at the test's declaration — a failure ten

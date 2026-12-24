@@ -1,9 +1,7 @@
-// Ported from crates/ferridriver-cli/tests/backends_support/
-// tracing_har.rs (plain-HAR half) — context.tracing.startHar/stopHar
-// and the routeFromHAR update-mode recorders. Test titles mirror the
-// original Rust fn names. The zip-packed HAR roundtrip and the v8
-// trace-format validation stay in the Rust harness: their payloads are
-// DEFLATE-compressed zip entries the QuickJS sandbox cannot inflate.
+// context.tracing.startHar/stopHar and the routeFromHAR update-mode recorders.
+// The zip-packed HAR roundtrip and the v8 trace-format validation stay in the
+// Rust harness: their payloads are DEFLATE-compressed zip entries the QuickJS
+// sandbox cannot inflate.
 
 import { test, describe, expect } from '@ferridriver/test';
 

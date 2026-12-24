@@ -295,7 +295,7 @@ for (const backend of BACKENDS) {
     it("filters locators", () => {
       // Playwright encoding: filter({hasText}) → ` >> internal:has-text="..."i`
       // (escapeForTextSelector with exact:false — see
-      // /tmp/playwright/packages/playwright-core/src/client/locator.ts:51).
+      // packages/playwright-core/src/client/locator.ts).
       const loc = page.locator("p").filter({ hasText: "information" });
       expect(loc.selector).toContain('internal:has-text="information"i');
     });
@@ -693,7 +693,7 @@ for (const backend of BACKENDS) {
       expect(text).toBe("clicked");
     });
 
-    // ── ClickOptions (task 1.5, full Playwright surface) ──────────────
+    // ── ClickOptions (full Playwright surface) ──────────────
 
     it("click with button:'right' fires contextmenu", async () => {
       await page.setContent(`
@@ -845,7 +845,7 @@ for (const backend of BACKENDS) {
       expect(String((caught as Error).message)).toContain("Unknown modifier");
     });
 
-    // Task 1.5 phase 4b: check/uncheck/setChecked verify final state
+    // check/uncheck/setChecked verify final state
     // matches target + reject uncheck-of-checked-radio, matching
     // Playwright's server/dom.ts::_setChecked.
     it("check: plain checkbox toggles; preventDefault throws did-not-change", async () => {
@@ -977,9 +977,8 @@ for (const backend of BACKENDS) {
       }
     });
 
-    // Task 1.5 phase 2: `opts.timeout` wins over the page default for every
-    // action that accepts it. Previously accepted-but-ignored; now threaded
-    // into the retry_resolve! macro's deadline.
+    // `opts.timeout` wins over the page default for every action that accepts
+    // it.
     it("action timeout fires before the page default (click/fill/hover/tap)", async () => {
       await page.setContent('<button id="b">b</button>');
       await page.waitForSelector("#b");
@@ -1363,7 +1362,7 @@ for (const backend of BACKENDS) {
 
     it("addInitScript accepts a function + JSON-serialised arg", async () => {
       // Mirrors Playwright docs example `page.addInitScript(mock => {...}, mock)`
-      // from /tmp/playwright/packages/playwright-core/types/types.d.ts:303.
+      // from packages/playwright-core/types/types.d.ts.
       const disposable = await page.addInitScript(
         (cfg: { answer: number; label: string }) => {
           (window as any).__fd_init_arg = cfg;
@@ -1635,7 +1634,7 @@ for (const backend of BACKENDS) {
       //   - #cancel — a <button> with only .action         → no match
       //   - #label  — a <span>  with only .primary         → no match
       // See crates/ferridriver-node/test/locator-and-or.test.ts for the
-      // canonical task-#10 semantics tests.
+      // semantics on their own.
       await page.setContent(
         '<button id="submit" class="primary action">Submit</button>' +
         '<button id="cancel" class="action">Cancel</button>' +
@@ -1708,7 +1707,7 @@ for (const backend of BACKENDS) {
       expect(title).toContain("Test Page");
     });
 
-    // ── action options – Playwright parity (§1.5) ─────────────────────
+    // ── action options – Playwright parity ─────────────────────
     // Per-option coverage for the four methods whose option bags had
     // signature-only support (dblclick, press, type, setInputFiles).
     // Timeout coverage for all methods lives in the earlier

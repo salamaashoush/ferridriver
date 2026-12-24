@@ -8,7 +8,7 @@
 //! the ambient `context` can continue to ignore it.
 //!
 //! Playwright reference:
-//! `/tmp/playwright/packages/playwright-core/types/types.d.ts:22229`
+//! `packages/playwright-core/types/types.d.ts`
 //! (`BrowserContextOptions`) and `:9851` (`browser.newContext`).
 
 use std::sync::Arc;
@@ -43,7 +43,7 @@ crate::bindings::macros::qjs_impl! {
   impl BrowserJs {
     @mixin event_emitter();
   /// Playwright: `browser.newContext(options?)` —
-  /// `/tmp/playwright/packages/playwright-core/types/types.d.ts:9851`.
+  /// `packages/playwright-core/types/types.d.ts`.
   /// Accepts the full `BrowserContextOptions` bag via the
   /// isomorphic serde lowering.
   ///
@@ -61,7 +61,7 @@ crate::bindings::macros::qjs_impl! {
   }
 
   /// Playwright: `browser.version()` —
-  /// `/tmp/playwright/packages/playwright-core/types/types.d.ts` on
+  /// `packages/playwright-core/types/types.d.ts` on
   /// `Browser`. Returns the product version string captured at launch.
   #[qjs(rename = "version")]
   #[must_use]
@@ -328,7 +328,7 @@ crate::bindings::macros::qjs_impl! {
   }
 
   /// Playwright: `browser.bind(title, options?): Promise<{ endpoint }>` —
-  /// `/tmp/playwright/packages/playwright-core/src/client/browser.ts:132`.
+  /// `packages/playwright-core/src/client/browser.ts`.
   /// Publishes this browser under session `title` and returns the endpoint
   /// clients connect to. `host`/`port` bind over TCP; otherwise a Unix socket.
   /// `token` is a ferridriver extension: what TCP clients must present.

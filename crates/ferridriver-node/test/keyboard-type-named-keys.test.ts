@@ -8,7 +8,7 @@
  * observe the DOM-side effect (newline, selection replacement, literal brace)
  * that only occurs when the option took effect.
  *
- * Mirrors /tmp/playwright/packages/playwright-core/src/server/input.ts
+ * Mirrors packages/playwright-core/src/server/input.ts
  * (parseNamedKeys + Keyboard.type).
  */
 import { describe, it, expect, beforeAll, afterAll } from "bun:test";

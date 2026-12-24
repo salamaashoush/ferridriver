@@ -597,9 +597,7 @@ pub struct BrowserState {
   /// without the tokio `RwLock` and `register_opened_page` can read
   /// without awaiting. Populated by `BrowserContext::set_record_video`;
   /// consumed by `register_opened_page` when attaching a
-  /// [`crate::video::Video`] handle to the new page. §4.1's
-  /// `BrowserContextOptions` bag will fold this into a single
-  /// options struct.
+  /// [`crate::video::Video`] handle to the new page.
   pub record_video: Arc<std::sync::Mutex<HashMap<String, crate::options::RecordVideoOptions>>>,
   /// Per-context `BrowserContextOptions` registry. Populated by
   /// [`Self::set_context_options`] when the caller constructs a
@@ -704,7 +702,7 @@ pub struct BrowserState {
   /// When the persistent default context closes, the whole browser
   /// must shut down — Playwright's contract:
   /// "Closing this context will automatically close the browser."
-  /// (`/tmp/playwright/packages/playwright-core/types/types.d.ts:15199`).
+  /// (`packages/playwright-core/types/types.d.ts`).
   pub persistent_context: bool,
 }
 

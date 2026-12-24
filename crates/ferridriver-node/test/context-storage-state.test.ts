@@ -1,5 +1,5 @@
-// NAPI Rule-9 coverage for `BrowserContext.storageState(options?)` —
-// `/tmp/playwright/packages/playwright-core/src/client/browserContext.ts:460`.
+// NAPI coverage for `BrowserContext.storageState(options?)` —
+// `packages/playwright-core/src/client/browserContext.ts`.
 //
 // We set a cookie + a localStorage entry on a real http origin, then call
 // `context.storageState()` and assert BOTH are present in the exported state,

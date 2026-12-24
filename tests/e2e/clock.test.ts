@@ -1,8 +1,6 @@
-// Ported from crates/ferridriver-cli/tests/backends_support/clock.rs —
-// context.clock fake-clock engine (protocol-agnostic: init script +
-// main-world evaluates), driven identically on all four backends. Test
-// titles mirror the original Rust fn names. The runner gives every test
-// a fresh context, so no post-test clock restore is needed.
+// context.clock fake-clock engine (protocol-agnostic: init script + main-world
+// evaluates), driven identically on all four backends. The runner gives every
+// test a fresh context, so no post-test clock restore is needed.
 
 import { test, describe, expect } from '@ferridriver/test';
 

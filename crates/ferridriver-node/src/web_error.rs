@@ -1,9 +1,9 @@
 //! NAPI binding for [`ferridriver::web_error::WebError`].
 //!
 //! Mirrors Playwright's client-side `WebError` from
-//! `/tmp/playwright/packages/playwright-core/src/client/webError.ts` and
+//! `packages/playwright-core/src/client/webError.ts` and
 //! the public type declaration in
-//! `/tmp/playwright/packages/playwright-core/types/types.d.ts:21658` —
+//! `packages/playwright-core/types/types.d.ts` —
 //! `page(): null|Page` plus `error(): Error` (the **native JS `Error`**,
 //! not a plain object). See [`JsErrorValue`] for the native-Error
 //! construction path.
@@ -146,7 +146,7 @@ impl JsErrorValue {
 /// tokio-to-napi boundary; on conversion, wraps it in the NAPI
 /// [`WebError`] class so callbacks receive the Playwright-shaped
 /// class instance (Playwright:
-/// `/tmp/playwright/packages/playwright-core/types/types.d.ts:8365`
+/// `packages/playwright-core/types/types.d.ts`
 /// `on(event: 'weberror', listener: (webError: WebError) => any)`).
 pub(crate) struct WebErrorArg(pub CoreWebError);
 

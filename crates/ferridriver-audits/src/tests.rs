@@ -607,7 +607,7 @@ fn robots_txt_sits_at_the_origin_root_or_nowhere() {
 // ── Bug fix regression tests (7 verified edge cases) ────────────────────
 
 #[test]
-fn bug1_link_text_case_insensitive_lang_and_whitespace_nofollow() {
+fn link_text_case_insensitive_lang_and_whitespace_nofollow() {
   // Uppercase & underscore language tags must still resolve to their table.
   let mut en_upper = anchor("/next", &["href"]);
   en_upper.href = "https://example.com/next".into();
@@ -636,7 +636,7 @@ fn bug1_link_text_case_insensitive_lang_and_whitespace_nofollow() {
 }
 
 #[test]
-fn bug2_is_crawlable_case_insensitive_bot_prefix_and_multiple_meta_tags() {
+fn is_crawlable_case_insensitive_bot_prefix_and_multiple_meta_tags() {
   // All 5 bots blocked using lowercase/mixed-case prefixes in X-Robots-Tag.
   let headers = vec![
     header("X-Robots-Tag", "noindex"),
@@ -675,7 +675,7 @@ fn bug2_is_crawlable_case_insensitive_bot_prefix_and_multiple_meta_tags() {
 }
 
 #[test]
-fn bug3_crawlable_anchors_case_insensitive_schemes() {
+fn crawlable_anchors_case_insensitive_schemes() {
   assert!(!anchor_is_uncrawlable(
     &anchor("MAILTO:info@example.com", &["href"]),
     "https://example.com/"
@@ -691,7 +691,7 @@ fn bug3_crawlable_anchors_case_insensitive_schemes() {
 }
 
 #[test]
-fn bug4_canonical_rel_tokens_http_link_query_root_and_not_applicable() {
+fn canonical_rel_tokens_http_link_query_root_and_not_applicable() {
   // Multi-token / whitespace-padded rel.
   let multi_rel = canonical(&Artifacts {
     links: vec![link(
@@ -752,7 +752,7 @@ fn bug4_canonical_rel_tokens_http_link_query_root_and_not_applicable() {
 }
 
 #[test]
-fn bug5_images_emit_selectors_and_gather_preserves_width_srcset() {
+fn images_emit_selectors_and_gather_preserves_width_srcset() {
   let stretched = image_aspect_ratio(&Artifacts {
     images: vec![Image {
       src: "https://example.com/a.png".into(),
@@ -814,7 +814,7 @@ fn bug5_images_emit_selectors_and_gather_preserves_width_srcset() {
 }
 
 #[test]
-fn bug6_gather_supports_shadow_dom_and_guards_clipboard_event() {
+fn gather_supports_shadow_dom_and_guards_clipboard_event() {
   let js = gather_source();
   assert!(js.contains("queryAllDeep"));
   assert!(js.contains("shadowRoot"));

@@ -397,7 +397,7 @@ impl BrowserContext {
   /// Playwright: `browserContext.route(url, handler)`. Routes every page
   /// in this context (current and future) — the core `BrowserContext::route`
   /// fans the handler out to each page.
-  /// `/tmp/playwright/packages/playwright-core/src/client/browserContext.ts:377`.
+  /// `packages/playwright-core/src/client/browserContext.ts`.
   #[napi(
     ts_args_type = "urlOrPredicate: string | RegExp | ((url: URL) => boolean), handler: (route: Route) => void, options?: { times?: number }",
     ts_return_type = "Promise<void>"
@@ -451,7 +451,7 @@ impl BrowserContext {
   }
 
   /// Playwright: `browserContext.unroute(url, handler?)`.
-  /// `/tmp/playwright/packages/playwright-core/src/client/browserContext.ts:411`.
+  /// `packages/playwright-core/src/client/browserContext.ts`.
   #[napi(
     ts_args_type = "urlOrPredicate: string | RegExp | ((url: URL) => boolean), handler?: (route: Route) => void",
     ts_return_type = "Promise<void>"
@@ -502,7 +502,7 @@ impl BrowserContext {
   /// Register a JS snippet to run on every new document on every page in
   /// this context. Mirrors Playwright's
   /// `browserContext.addInitScript(script, arg)` — see
-  /// `/tmp/playwright/packages/playwright-core/src/client/browserContext.ts:356`.
+  /// `packages/playwright-core/src/client/browserContext.ts`.
   /// See [`crate::page::Page::add_init_script`] for argument semantics.
   #[napi(
     ts_args_type = "script: Function | string | { path?: string, content?: string }, arg?: any, options?: ExposeFunctionsOptions",
@@ -531,13 +531,10 @@ impl BrowserContext {
   /// Enable `recordVideo` for every page opened in this context.
   /// Playwright:
   /// `browser.newContext({ recordVideo: { dir, size? } })` —
-  /// `/tmp/playwright/packages/playwright-core/types/types.d.ts:10150`.
+  /// `packages/playwright-core/types/types.d.ts`.
   ///
-  /// Transitional API: §4.1's `BrowserContextOptions` bag will fold
-  /// this into the full context-creation options struct. Until then,
-  /// call `context.setRecordVideo({ dir, size })` after
-  /// `browser.newContext()` and BEFORE `context.newPage()` — pages
-  /// already open do not retroactively record.
+  /// Call it after `browser.newContext()` and BEFORE `context.newPage()`:
+  /// pages already open do not retroactively record.
   #[napi(ts_args_type = "options: { dir: string, size?: { width: number, height: number }, fps?: number }")]
   pub async fn set_record_video(&self, options: RecordVideoOptionsJs) -> Result<()> {
     let opts = ferridriver::options::RecordVideoOptions {
@@ -580,7 +577,7 @@ impl BrowserContext {
   // ── Exposed bindings / functions ──
 
   /// Playwright: `browserContext.exposeBinding(name, callback)` —
-  /// `/tmp/playwright/packages/playwright-core/src/client/browserContext.ts:364`.
+  /// `packages/playwright-core/src/client/browserContext.ts`.
   ///
   /// Binds `window[name]` on every page in this context (current +
   /// future). A page-side call runs `callback(source, ...args)`, where
@@ -607,7 +604,7 @@ impl BrowserContext {
   }
 
   /// Playwright: `browserContext.exposeFunction(name, callback)` —
-  /// `/tmp/playwright/packages/playwright-core/src/client/browserContext.ts:370`.
+  /// `packages/playwright-core/src/client/browserContext.ts`.
   ///
   /// `exposeBinding` minus the `source` argument.
   #[napi(
@@ -632,7 +629,7 @@ impl BrowserContext {
   // ── Lifecycle ──
 
   /// Playwright: `browserContext.browser(): Browser | null` —
-  /// `/tmp/playwright/packages/playwright-core/src/client/browserContext.ts:290`.
+  /// `packages/playwright-core/src/client/browserContext.ts`.
   /// Returns the parent browser, or `null` for a context not created
   /// from a `Browser`.
   #[napi]
@@ -641,7 +638,7 @@ impl BrowserContext {
   }
 
   /// Playwright: `browserContext.isClosed(): boolean` —
-  /// `/tmp/playwright/packages/playwright-core/src/client/browserContext.ts:298`.
+  /// `packages/playwright-core/src/client/browserContext.ts`.
   #[napi]
   pub fn is_closed(&self) -> bool {
     self.inner.is_closed()

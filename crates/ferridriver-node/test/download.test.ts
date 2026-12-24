@@ -8,11 +8,7 @@
  * `DownloadManager::add_handler` path so the claim is synchronous with
  * the backend's `Browser.downloadWillBegin` event.
  *
- * Gated to CDP backends here; the Rust integration suite
- * (`tests/backends_support/download.rs`) covers CDP + BiDi + the
- * documented WebKit gap (stock `WKWebView` routes downloads through
- * `WKDownloadDelegate` in the host subprocess and those events don't
- * yet flow through our IPC).
+ * Gated to CDP backends here; the specs in `tests/e2e` cover the others.
  */
 import { describe, it, expect, beforeAll, afterAll } from "bun:test";
 import { type Browser, type Page } from "../index.js";
@@ -91,7 +87,7 @@ async function startDownloadServer(payload: Buffer): Promise<{ base: string; clo
 }
 
 for (const backend of BACKENDS) {
-  describe(`[${backend}] Download as first-class handle (§2.10)`, () => {
+  describe(`[${backend}] Download as first-class handle`, () => {
     let browser: Browser;
     let page: Page;
     const tmpDir = mkdtempSync(join(tmpdir(), "ferridriver-dl-napi-"));

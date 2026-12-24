@@ -1,7 +1,7 @@
 //! NAPI binding for [`ferridriver::download::Download`].
 //!
 //! Mirrors Playwright's client-side `Download` from
-//! `/tmp/playwright/packages/playwright-core/src/client/download.ts`:
+//! `packages/playwright-core/src/client/download.ts`:
 //! sync `url()` / `suggestedFilename()` + async `path()` / `saveAs()` /
 //! `createReadStream()` / `cancel()` / `delete()` / `failure()`.
 

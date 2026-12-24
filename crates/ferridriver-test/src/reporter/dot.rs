@@ -1,7 +1,7 @@
 //! Dot reporter — single-character status per test, line-wrapped at
 //! 80 columns, then the full failure epilogue. Mirrors Playwright's
 //! `dot` reporter at
-//! `/tmp/playwright/packages/playwright/src/reporters/dot.ts`.
+//! `packages/playwright/src/reporters/dot.ts`.
 
 use async_trait::async_trait;
 

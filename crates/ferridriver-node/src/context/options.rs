@@ -6,7 +6,7 @@ use napi_derive::napi;
 
 /// NAPI shape for Playwright's
 /// `recordVideo?: { dir: string, size?: { width, height } }` option —
-/// `/tmp/playwright/packages/playwright-core/types/types.d.ts:10150`.
+/// `packages/playwright-core/types/types.d.ts`.
 #[napi(object)]
 pub struct RecordVideoOptionsJs {
   pub dir: String,
@@ -41,7 +41,7 @@ pub struct VideoSizeJs {
 
 /// NAPI shape for Playwright's
 /// `BrowserContextOptions` —
-/// `/tmp/playwright/packages/playwright-core/types/types.d.ts:22229`.
+/// `packages/playwright-core/types/types.d.ts`.
 /// Every field is optional. Fields that must mirror Playwright's
 /// string unions use string passthrough here with the exact union
 /// rendered via `#[napi(ts_args_type = ...)]` on the consuming
@@ -116,7 +116,7 @@ pub struct NapiBrowserContextOptions {
   pub user_agent: Option<String>,
   /// Playwright allows `viewport: null` to opt out of viewport
   /// emulation and `viewport: 'maximized'` to maximize the window without
-  /// a fixed metrics override (#43363). NAPI inbound deserialisation treats
+  /// a fixed metrics override. NAPI inbound deserialisation treats
   /// `null` and `undefined` identically, so we expose an explicit boolean
   /// `disable_viewport` for the `null` case alongside `viewport` for
   /// a concrete size or `'maximized'`.

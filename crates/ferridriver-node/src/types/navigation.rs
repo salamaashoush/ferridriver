@@ -281,7 +281,7 @@ impl From<BrowserCloseOptions> for ferridriver::options::BrowserCloseOptions {
 }
 
 /// Playwright-parity `page.emulateMedia` options per
-/// `/tmp/playwright/packages/playwright-core/types/types.d.ts:2580`.
+/// `packages/playwright-core/types/types.d.ts`.
 ///
 /// Every field is `Option<Either<String, Null>>` so we can surface all
 /// three states Playwright's TS signature requires: absent (field not
@@ -352,7 +352,7 @@ impl From<FrameSelectorBag> for ferridriver::options::FrameSelector {
 }
 
 /// Launch options for the browser. Mirrors Playwright's `LaunchOptions`
-/// (`/tmp/playwright/packages/playwright-core/types/types.d.ts:15192`).
+/// (`packages/playwright-core/types/types.d.ts`).
 /// Browser selection happens via the `BrowserType` you call `.launch`
 /// on (`chromium()`, `firefox()`, `webkit()`); this bag carries only
 /// the per-launch knobs.

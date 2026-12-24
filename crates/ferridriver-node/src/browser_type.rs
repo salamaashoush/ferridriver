@@ -1,7 +1,7 @@
 //! `BrowserType` -- NAPI binding for `ferridriver::BrowserType`.
 //!
 //! Mirrors Playwright's `BrowserType` interface
-//! (`/tmp/playwright/packages/playwright-core/types/types.d.ts:15046`)
+//! (`packages/playwright-core/types/types.d.ts`)
 //! and the three top-level `chromium` / `firefox` / `webkit`
 //! singletons exposed by `import { chromium } from 'playwright'`.
 

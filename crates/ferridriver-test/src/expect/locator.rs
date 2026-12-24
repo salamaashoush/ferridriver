@@ -344,7 +344,7 @@ async fn match_aria_snapshot_impl(
   .await
 }
 
-// ── Screenshot capture wrapper (§7.17 capture-time options) ─────────────────
+// ── Screenshot capture wrapper (capture-time options) ─────────────────
 
 /// Capture a locator screenshot honoring the matcher's capture options
 /// (animations, caret, masks, clip, style). Public so the JS test

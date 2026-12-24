@@ -1,7 +1,5 @@
-// Ported from crates/ferridriver-cli/tests/backends_support/
-// {dialog,file_chooser,download}.rs — Dialog, FileChooser, and Download
-// as first-class event handles via page.waitForEvent. Test titles
-// mirror the original Rust fn names.
+// Dialog, FileChooser, and Download as first-class event handles via
+// page.waitForEvent.
 
 import { test, describe, expect } from '@ferridriver/test';
 import type { Dialog, Download, FileChooser, Page } from '@ferridriver/test';

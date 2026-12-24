@@ -8,10 +8,7 @@
  * `JSHandle`s from each arg and extracts the source location from
  * `stackTrace.callFrames[0]`.
  *
- * Gated to CDP backends here; the Rust integration suite
- * (`tests/backends_support/console_message.rs`) covers CDP + BiDi +
- * the documented WebKit gap (host interceptor only surfaces
- * `(level, text)` through our IPC).
+ * Gated to CDP backends here; the specs in `tests/e2e` cover the others.
  */
 import { describe, it, expect, beforeAll, afterAll } from "bun:test";
 import { type Browser, type Page } from "../index.js";
@@ -31,7 +28,7 @@ type ConsoleMessage = {
 };
 
 for (const backend of BACKENDS) {
-  describe(`[${backend}] ConsoleMessage as first-class handle (§2.12)`, () => {
+  describe(`[${backend}] ConsoleMessage as first-class handle`, () => {
     let browser: Browser;
     let page: Page;
 

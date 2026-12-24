@@ -1,7 +1,7 @@
 //! `ElementHandle` class -- NAPI binding for `ferridriver::ElementHandle`.
 //!
 //! Mirrors Playwright's `ElementHandle<T extends Node>` interface
-//! (`/tmp/playwright/packages/playwright-core/types/types.d.ts`).
+//! (`packages/playwright-core/types/types.d.ts`).
 
 use crate::error::IntoNapi;
 use napi::Result;

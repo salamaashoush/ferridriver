@@ -2,7 +2,7 @@
  * NAPI parity tests for the Video lifecycle handle.
  *
  * Playwright public API shapes (verified against
- * `/tmp/playwright/packages/playwright-core/types/types.d.ts:21621`):
+ * `packages/playwright-core/types/types.d.ts`):
  *
  * - `page.video(): null | Video` — null when `recordVideo` wasn't set
  *   on the context (`types.d.ts:4756`).
@@ -27,7 +27,7 @@ const BACKENDS = process.env.FERRIDRIVER_BACKEND
   : (["cdp-pipe", "cdp-raw"] as const);
 
 for (const backend of BACKENDS) {
-  describe(`[${backend}] Video as first-class handle (§2.14)`, () => {
+  describe(`[${backend}] Video as first-class handle`, () => {
     let browser: Browser;
     let recordDir: string;
 

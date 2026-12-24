@@ -2,7 +2,7 @@
  * NAPI parity tests for the WebError lifecycle handle.
  *
  * Playwright public API shapes (verified against
- * `/tmp/playwright/packages/playwright-core/types/types.d.ts`):
+ * `packages/playwright-core/types/types.d.ts`):
  *
  * - `page.on('pageerror', (error: Error) => any)` — native `Error`.
  * - `page.waitForEvent('pageerror'): Promise<Error>` — native `Error`.
@@ -15,8 +15,7 @@
  * All five shapes asserted here via `instanceof Error` + constructor
  * instance checks so divergences are caught loudly.
  *
- * Gated to CDP backends; the Rust integration suite
- * (`tests/backends_support/web_error.rs`) covers all four backends.
+ * Gated to CDP backends here; the specs in `tests/e2e` cover the others.
  */
 import { describe, it, expect, beforeAll, afterAll } from "bun:test";
 import { type Browser, type Page, type BrowserContext, WebError as WebErrorClass } from "../index.js";
@@ -27,7 +26,7 @@ const BACKENDS = process.env.FERRIDRIVER_BACKEND
   : (["cdp-pipe", "cdp-raw"] as const);
 
 for (const backend of BACKENDS) {
-  describe(`[${backend}] WebError as first-class handle (§2.13)`, () => {
+  describe(`[${backend}] WebError as first-class handle`, () => {
     let browser: Browser;
     let page: Page;
     let context: BrowserContext;

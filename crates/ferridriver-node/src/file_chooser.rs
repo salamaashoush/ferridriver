@@ -1,7 +1,7 @@
 //! NAPI binding for [`ferridriver::file_chooser::FileChooser`].
 //!
 //! Mirrors Playwright's client-side `FileChooser` from
-//! `/tmp/playwright/packages/playwright-core/src/client/fileChooser.ts`:
+//! `packages/playwright-core/src/client/fileChooser.ts`:
 //! sync `element()` / `isMultiple()` / `page()` accessors + async
 //! `setFiles(files, options?)`.
 

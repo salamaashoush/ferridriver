@@ -1,7 +1,7 @@
 // A target already inside the viewport but under a `position: sticky`
 // header is not scrolled by the precise reveal, so every try would hit
 // the header. Playwright's `_retryPointerAction`
-// (/tmp/playwright/packages/playwright-core/src/server/dom.ts) counts its
+// (packages/playwright-core/src/server/dom.ts) counts its
 // tries across the ones a covering element sends back and scrolls each
 // with the next alignment (end, center, start), which uncovers it.
 

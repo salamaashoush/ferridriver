@@ -1,5 +1,5 @@
 /**
- * §3.12 NAPI parity tests: `getBy*` matchers and `RoleOptions.name`
+ * NAPI parity tests: `getBy*` matchers and `RoleOptions.name`
  * accept a native JS `RegExp` in addition to literal strings.
  *
  * Proves the `#[napi(ts_type = "string | RegExp")]` + `JsRegExpLike`
@@ -9,8 +9,7 @@
  * literal) → injected engine regex matcher → DOM count.
  *
  * Runs on both CDP backends. WebKit uses the same verbatim Playwright
- * injected engine — the Rust-side integration suite
- * (`tests/backends_support/getby_regex.rs`) covers WebKit + BiDi.
+ * injected engine, and `tests/e2e/getby-regex.test.ts` covers it.
  */
 import { describe, it, expect, beforeAll, afterAll } from "bun:test";
 import { type Browser, type Page } from "../index.js";
@@ -21,7 +20,7 @@ const BACKENDS = process.env.FERRIDRIVER_BACKEND
   : (["cdp-pipe", "cdp-raw"] as const);
 
 for (const backend of BACKENDS) {
-  describe(`[${backend}] getBy* accept RegExp (§3.12)`, () => {
+  describe(`[${backend}] getBy* accept RegExp`, () => {
     let browser: Browser;
     let page: Page;
 

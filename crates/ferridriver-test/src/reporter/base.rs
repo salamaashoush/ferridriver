@@ -8,7 +8,7 @@
 //!   every format asks — did it pass, was it flaky, how long did it take.
 //! - **Terminal rendering.** The numbered failure list, the `───` headers,
 //!   the summary counts. Mirrors
-//!   `/tmp/playwright/packages/playwright/src/reporters/base.ts`, so a
+//!   `packages/playwright/src/reporters/base.ts`, so a
 //!   `list`, `line`, `dot` or `github` run all print the same failure
 //!   body.
 

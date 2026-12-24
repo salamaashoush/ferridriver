@@ -1,8 +1,8 @@
 /**
  * NAPI parity tests for `page.addLocatorHandler` / `page.removeLocatorHandler`.
  *
- * Mirrors Playwright `client/page.ts:397` addLocatorHandler(locator, handler,
- * { times?, noWaitAfter? }). Rule 9: each test observes a DOM effect that only
+ * Mirrors Playwright client/page.ts addLocatorHandler(locator, handler,
+ * { times?, noWaitAfter? }). Each test observes a DOM effect that only
  * occurs when the handler actually fired -- a fixed overlay covers the target
  * button so a click cannot land until the handler removes the overlay.
  */

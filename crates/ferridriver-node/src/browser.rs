@@ -183,7 +183,7 @@ impl Browser {
 
   /// Create a new isolated browser context.
   /// Mirrors Playwright's `browser.newContext(options?)` —
-  /// `/tmp/playwright/packages/playwright-core/types/types.d.ts:22229`.
+  /// `packages/playwright-core/types/types.d.ts`.
   /// Every option field is optional; pass `undefined` or `{}` for
   /// no-options.
   ///
@@ -323,7 +323,7 @@ impl Browser {
 
   /// Publish this browser under a named session. Mirrors Playwright's
   /// `browser.bind(title, options): Promise<{ endpoint }>`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/browser.ts:132`).
+  /// (`packages/playwright-core/src/client/browser.ts`).
   ///
   /// Not available from this binding. A session's whole protocol is "run this
   /// script", so a host has to carry a script engine — and this addon is the

@@ -1,20 +1,14 @@
 /**
- * §3.1 NAPI parity tests: `page.goto` / `reload` / `goBack` /
+ * NAPI parity tests: `page.goto` / `reload` / `goBack` /
  * `goForward` return a live `Response` object across supported
- * backends. Mirrors the per-backend QuickJS integration tests in
- * `crates/ferridriver-cli/tests/backends_support/navigation_response.rs`
- * from the JS side.
+ * backends.
  *
  * CDP backends observe the main-document response via CDP
  * `Network.responseReceived`, so every assertion runs end-to-end. The
  * generated `index.d.ts` declares the return type as `Promise<Response |
  * null>` exactly like Playwright's `page.goto`.
  *
- * WebKit's stock `WKWebView` has no public API for main-document
- * response headers/status (documented in the §1.4 gap matrix); the NAPI
- * tests gate to `cdp-pipe`/`cdp-raw`. WebKit honesty is verified by the
- * Rust-side integration suite which explicitly asserts `null` rather
- * than skipping.
+ * Gated to CDP backends here; the specs in `tests/e2e` cover the others.
  */
 import { describe, it, expect, beforeAll, afterAll } from "bun:test";
 import { type Browser, type Page } from "../index.js";
@@ -72,7 +66,7 @@ const BACKENDS = process.env.FERRIDRIVER_BACKEND
   : (["cdp-pipe", "cdp-raw"] as const);
 
 for (const backend of BACKENDS) {
-  describe(`[${backend}] Navigation returns Response (§3.1)`, () => {
+  describe(`[${backend}] Navigation returns Response`, () => {
     let browser: Browser;
     let page: Page;
 

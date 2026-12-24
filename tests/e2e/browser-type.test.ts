@@ -1,8 +1,5 @@
-// Ported from crates/ferridriver-cli/tests/backends_support/
-// browser_type.rs — per-method BrowserType factory probes
-// (types.d.ts:15046). Each test spins up SECONDARY browsers that live
-// for the duration of a single test. Test titles mirror the original
-// Rust fn names.
+// Per-method BrowserType factory probes. Each test spins up SECONDARY browsers
+// that live for the duration of a single test.
 
 import { test, describe, expect, safari as safariFactory } from '@ferridriver/test';
 import { runOnceAcrossProjects } from './helpers/projects';

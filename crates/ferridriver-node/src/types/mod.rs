@@ -315,7 +315,7 @@ impl From<ClipRect> for ferridriver::options::ClipRect {
 }
 
 /// Playwright-parity `PageScreenshotOptions`. Mirrors
-/// `/tmp/playwright/packages/playwright-core/types/types.d.ts:23280`.
+/// `packages/playwright-core/types/types.d.ts`.
 #[napi(object, object_to_js = false)]
 #[derive(Debug, Clone, Default)]
 pub struct ScreenshotOptions {
@@ -635,7 +635,7 @@ pub struct PdfMarginOptions {
 }
 
 /// Full Playwright `PDFOptions` surface (all 15 fields). Mirrors
-/// `/tmp/playwright/packages/playwright-core/src/client/page.ts::PDFOptions`.
+/// `packages/playwright-core/src/client/page.ts::PDFOptions`.
 #[napi(object)]
 #[derive(Debug, Clone, Default)]
 pub struct PdfOptions {
@@ -719,7 +719,7 @@ impl TryFrom<PdfOptions> for ferridriver::options::PdfOptions {
 /// Plain user objects that happen to carry a `source` string also match
 /// (intentional — Playwright itself treats any object with these fields
 /// as regex-shaped; see `isRegExp` in
-/// `/tmp/playwright/packages/isomorphic/urlMatch.ts`).
+/// `packages/isomorphic/urlMatch.ts`).
 #[napi(object)]
 #[derive(Debug, Clone)]
 pub struct JsRegExpLike {
@@ -795,7 +795,7 @@ pub(crate) fn highlight_style_to_rust(value: serde_json::Value) -> Option<ferrid
 /// `addInitScript` first-argument shape at the NAPI boundary.
 ///
 /// Mirrors Playwright's `Function | string | { path?: string, content?: string }`
-/// union from `/tmp/playwright/packages/playwright-core/src/client/page.ts:520`.
+/// union from `packages/playwright-core/src/client/page.ts`.
 /// We don't lower into [`ferridriver::options::InitScriptSource`] inline in a
 /// `#[napi]` async fn because `napi::Unknown<'_>` is `!Send` and the generated
 /// future would fail the runtime's `Send` bound. Instead the

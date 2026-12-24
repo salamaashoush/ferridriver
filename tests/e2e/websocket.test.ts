@@ -1,9 +1,7 @@
-// Ported from crates/ferridriver-cli/tests/backends_support/
-// {network,route_web_socket}.rs (WebSocket half) — live WebSocket frame
-// observation via page.waitForEvent('websocket') against the fixture
-// server's /fx/ws echo, and the fully-mocked routeWebSocket path
+// live WebSocket frame observation via page.waitForEvent('websocket') against
+// the fixture server's /fx/ws echo, and the fully-mocked routeWebSocket path
 // (page/context scope, iframe realm anchoring, future pages, scope
-// precedence). Test titles mirror the original Rust fn names.
+// precedence).
 
 import { test, describe, expect } from '@ferridriver/test';
 import type { WebSocket as WsInfo } from '@ferridriver/test';

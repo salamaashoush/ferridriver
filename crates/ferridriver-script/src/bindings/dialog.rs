@@ -1,7 +1,7 @@
 //! `DialogJs` — `QuickJS` binding for [`ferridriver::dialog::Dialog`].
 //!
 //! Mirrors Playwright's client-side `Dialog` class from
-//! `/tmp/playwright/packages/playwright-core/src/client/dialog.ts`:
+//! `packages/playwright-core/src/client/dialog.ts`:
 //! read-only accessors (`type()`, `message()`, `defaultValue()`) +
 //! async `accept(promptText?)` / `dismiss()`.
 

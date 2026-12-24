@@ -3,10 +3,10 @@
 //! `BiDi` `browsingContext.downloadWillBegin` + `browsingContext.downloadEnd`.
 //!
 //! Mirrors Playwright's client-side `Download` from
-//! `/tmp/playwright/packages/playwright-core/src/client/download.ts` and
+//! `packages/playwright-core/src/client/download.ts` and
 //! its server-side lifecycle from
-//! `/tmp/playwright/packages/playwright-core/src/server/download.ts` +
-//! `/tmp/playwright/packages/playwright-core/src/server/artifact.ts`.
+//! `packages/playwright-core/src/server/download.ts` +
+//! `packages/playwright-core/src/server/artifact.ts`.
 //!
 //! Usage:
 //!

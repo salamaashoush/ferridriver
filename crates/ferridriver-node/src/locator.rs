@@ -77,7 +77,7 @@ impl Locator {
   // ── Sub-locators ────────────────────────────────────────────────────────
 
   /// Playwright: `locator.locator(selectorOrLocator, options?: Omit<LocatorOptions, 'visible'>): Locator`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/locator.ts:164`).
+  /// (`packages/playwright-core/src/client/locator.ts`).
   /// Thin delegator to Rust core's `Locator::locator` — core does all
   /// encoding and option application; this binding only lowers JS types.
   #[napi(ts_args_type = "selectorOrLocator: string | Locator, options?: FilterOptions")]
@@ -189,7 +189,7 @@ impl Locator {
 
   /// Playwright: `highlight(options?: { style?: string | Record<string,
   /// string | number> }): Promise<Disposable>`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/locator.ts:158`).
+  /// (`packages/playwright-core/src/client/locator.ts`).
   #[napi(ts_args_type = "options?: { style?: string | Record<string, string | number> }")]
   pub async fn highlight(&self, options: Option<serde_json::Value>) -> Result<crate::disposable::Disposable> {
     let style = options
@@ -200,7 +200,7 @@ impl Locator {
   }
 
   /// Playwright: `hideHighlight(): Promise<void>`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/locator.ts:164`).
+  /// (`packages/playwright-core/src/client/locator.ts`).
   #[napi]
   pub async fn hide_highlight(&self) -> Result<()> {
     self.inner.hide_highlight().await.map_err(crate::error::to_napi)
@@ -432,7 +432,7 @@ impl Locator {
 
   /// Drag this element to `target`. Mirrors Playwright's
   /// `locator.dragTo(target, options?)` per
-  /// `/tmp/playwright/packages/playwright-core/types/types.d.ts:13293`.
+  /// `packages/playwright-core/types/types.d.ts`.
   #[napi(js_name = "dragTo")]
   pub async fn drag_to(&self, target: &Locator, options: Option<crate::types::DragAndDropOptions>) -> Result<()> {
     self.inner.drag_to(&target.inner).bag(options)?.await.into_napi()
@@ -488,7 +488,7 @@ impl Locator {
   }
 
   /// Playwright: `locator.evaluate(pageFunction, arg?, options?): Promise<R>`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/locator.ts:129`).
+  /// (`packages/playwright-core/src/client/locator.ts`).
   #[napi(
     ts_args_type = "pageFunction: string | Function, arg?: unknown, options?: { timeout?: number, signal?: AbortSignal, exposeFunctions?: boolean }",
     ts_return_type = "Promise<unknown>"
@@ -511,7 +511,7 @@ impl Locator {
   }
 
   /// Playwright: `locator.evaluateHandle(pageFunction, arg?, options?): Promise<JSHandle>`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/locator.ts:138`).
+  /// (`packages/playwright-core/src/client/locator.ts`).
   #[napi(
     ts_args_type = "pageFunction: string | Function, arg?: unknown, options?: { timeout?: number, signal?: AbortSignal, exposeFunctions?: boolean }"
   )]
@@ -533,7 +533,7 @@ impl Locator {
   }
 
   /// Playwright: `locator.evaluateAll(pageFunction, arg?): Promise<R>`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/locator.ts:133`).
+  /// (`packages/playwright-core/src/client/locator.ts`).
   #[napi(
     ts_args_type = "pageFunction: string | Function, arg?: unknown",
     ts_return_type = "Promise<unknown>"
@@ -553,7 +553,7 @@ impl Locator {
   }
 
   /// Playwright: `locator.waitForFunction(pageFunction, arg?, options?): Promise<void>`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/locator.ts:396`).
+  /// (`packages/playwright-core/src/client/locator.ts`).
   #[napi(
     ts_args_type = "pageFunction: string | Function, arg?: unknown, options?: { timeout?: number, signal?: AbortSignal }"
   )]

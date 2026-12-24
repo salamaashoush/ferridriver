@@ -3,9 +3,9 @@
 //! `input.fileDialogOpened` (`BiDi`).
 //!
 //! Mirrors Playwright's client-side `FileChooser` from
-//! `/tmp/playwright/packages/playwright-core/src/client/fileChooser.ts`
+//! `packages/playwright-core/src/client/fileChooser.ts`
 //! and its server-side lifecycle from
-//! `/tmp/playwright/packages/playwright-core/src/server/page.ts::_onFileChooserOpened`.
+//! `packages/playwright-core/src/server/page.ts::_onFileChooserOpened`.
 //!
 //! Usage:
 //!
@@ -93,7 +93,7 @@ impl FileChooser {
   /// Upload files through the captured `<input>`. Mirrors Playwright's
   /// `fileChooser.setFiles(files, options?)` — delegates to the
   /// element's [`ElementHandle::set_input_files`], which shares the
-  /// §1.5 path/payload handling with [`crate::locator::Locator::set_input_files`].
+  /// path/payload handling with [`crate::locator::Locator::set_input_files`].
   ///
   /// Accepts the full Playwright union of `string | string[] |
   /// FilePayload | FilePayload[]` via [`InputFiles`].
@@ -127,7 +127,7 @@ pub struct FileChooserHandlerId(pub u64);
 
 /// Synchronous file-chooser ownership predicate. Mirrors the
 /// server-side listener-count check in
-/// `/tmp/playwright/packages/playwright-core/src/server/page.ts::_onFileChooserOpened`:
+/// `packages/playwright-core/src/server/page.ts::_onFileChooserOpened`:
 /// the handler is called with the freshly-built chooser and returns
 /// `true` if it is going to handle it (the caller will eventually call
 /// `set_files` or is intentionally dropping the handle), or `false` to
@@ -198,7 +198,7 @@ impl FileChooserManager {
   /// this chooser?". If no handler returns `true`, spawns a task to
   /// dispose the underlying [`ElementHandle`] — matches Playwright's
   /// `handle.dispose(); return;` branch from
-  /// `/tmp/playwright/packages/playwright-core/src/server/page.ts:317-320`.
+  /// `packages/playwright-core/src/server/page.ts`.
   pub fn did_open(&self, chooser: &FileChooser) {
     let handlers: Vec<FileChooserHandlerFn> = match self.inner.handlers.lock() {
       Ok(g) => g.iter().map(|e| Arc::clone(&e.handler)).collect(),

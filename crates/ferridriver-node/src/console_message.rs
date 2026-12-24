@@ -1,7 +1,7 @@
 //! NAPI binding for [`ferridriver::console_message::ConsoleMessage`].
 //!
 //! Mirrors Playwright's client-side `ConsoleMessage` from
-//! `/tmp/playwright/packages/playwright-core/src/client/consoleMessage.ts`:
+//! `packages/playwright-core/src/client/consoleMessage.ts`:
 //! sync `url()`-style getters on `type()` / `text()` / `args()` /
 //! `location()` / `page()` / `timestamp()`.
 

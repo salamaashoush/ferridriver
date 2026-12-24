@@ -1,6 +1,4 @@
-// Ported from crates/ferridriver-cli/tests/backends_support/expect.rs —
-// web-first matchers, Jest value matchers, poll/toPass retry semantics.
-// Test titles mirror the original Rust fn names for grep-ability.
+// Web-first matchers, Jest value matchers, poll/toPass retry semantics.
 
 import { test, describe, expect } from '@ferridriver/test';
 import { dataUrl } from './helpers/html';

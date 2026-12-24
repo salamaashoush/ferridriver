@@ -1,14 +1,11 @@
 //! `ConsoleMessage` — live handle for page-side `console.*` calls.
 //!
 //! Mirrors Playwright's client-side `ConsoleMessage` from
-//! `/tmp/playwright/packages/playwright-core/src/client/consoleMessage.ts`
+//! `packages/playwright-core/src/client/consoleMessage.ts`
 //! and its server-side shape from
-//! `/tmp/playwright/packages/playwright-core/src/server/console.ts`.
+//! `packages/playwright-core/src/server/console.ts`.
 //!
-//! Replaces the wire-shaped `ConsoleMsg { type, text }` that previously
-//! rode through `PageEvent::Console`. That struct leaked the
-//! intermediate representation directly to user-facing API (Rule 3) —
-//! `ConsoleMessage` instead carries a live `Vec<JSHandle>` for `args()`,
+//! `ConsoleMessage` is not the wire shape of a console call: it carries a live `Vec<JSHandle>` for `args()`,
 //! a `{url, line, column}` `ConsoleMessageLocation`, the owning
 //! `Page` (weak), and a timestamp.
 //!
@@ -40,7 +37,7 @@ use crate::page::Page;
 
 /// `{ url, lineNumber, columnNumber }` source location of the
 /// `console.*` call. Matches Playwright's `ConsoleMessageLocation`
-/// (`/tmp/playwright/packages/playwright-core/src/server/types.ts:169`).
+/// (`packages/playwright-core/src/server/types.ts`).
 /// Defaults to `{ "", 0, 0 }` when the protocol doesn't surface a
 /// stack trace.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

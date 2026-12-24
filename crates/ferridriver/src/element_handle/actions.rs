@@ -9,7 +9,7 @@ impl ElementHandle {
   // ── Actions (Phase E) ─────────────────────────────────────────────────
 
   /// Playwright: `elementHandle.click(options?)`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts:122`).
+  /// (`packages/playwright-core/src/client/elementHandle.ts`).
   /// Delegates through the temp-tag Locator bridge so every option
   /// (button, clickCount, delay, modifiers, position, force, trial,
   /// timeout) is honored by the shared Locator click dispatch.
@@ -45,7 +45,7 @@ impl ElementHandle {
   }
 
   /// Playwright: `elementHandle.dblclick(options?)`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts:126`).
+  /// (`packages/playwright-core/src/client/elementHandle.ts`).
   /// Delegates through the temp-tag Locator bridge.
   ///
   /// # Errors
@@ -79,7 +79,7 @@ impl ElementHandle {
   }
 
   /// Playwright: `elementHandle.hover(options?)`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts:118`).
+  /// (`packages/playwright-core/src/client/elementHandle.ts`).
   /// Delegates through the temp-tag Locator bridge.
   ///
   /// # Errors
@@ -113,7 +113,7 @@ impl ElementHandle {
   }
 
   /// Playwright: `elementHandle.type(text, options?)`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts:159`).
+  /// (`packages/playwright-core/src/client/elementHandle.ts`).
   /// Delegates through the temp-tag Locator bridge so `delay` and
   /// `timeout` are honored by the shared `Locator::type` dispatch.
   ///
@@ -249,7 +249,7 @@ impl ElementHandle {
   // ── Action methods (Playwright parity — delegate via temp-tag) ─────────
 
   /// Playwright: `elementHandle.fill(value, options?)`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts:139`).
+  /// (`packages/playwright-core/src/client/elementHandle.ts`).
   ///
   /// # Errors
   ///
@@ -271,7 +271,7 @@ impl ElementHandle {
   }
 
   /// Playwright: `elementHandle.check(options?)`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts:167`).
+  /// (`packages/playwright-core/src/client/elementHandle.ts`).
   ///
   /// # Errors
   ///
@@ -292,7 +292,7 @@ impl ElementHandle {
   }
 
   /// Playwright: `elementHandle.uncheck(options?)`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts:171`).
+  /// (`packages/playwright-core/src/client/elementHandle.ts`).
   ///
   /// # Errors
   ///
@@ -313,7 +313,7 @@ impl ElementHandle {
   }
 
   /// Playwright: `elementHandle.setChecked(checked, options?)`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts:175`).
+  /// (`packages/playwright-core/src/client/elementHandle.ts`).
   ///
   /// # Errors
   ///
@@ -334,7 +334,7 @@ impl ElementHandle {
   }
 
   /// Playwright: `elementHandle.tap(options?)`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts:130`).
+  /// (`packages/playwright-core/src/client/elementHandle.ts`).
   ///
   /// # Errors
   ///
@@ -355,7 +355,7 @@ impl ElementHandle {
   }
 
   /// Playwright: `elementHandle.press(key, options?)`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts:163`).
+  /// (`packages/playwright-core/src/client/elementHandle.ts`).
   ///
   /// # Errors
   ///
@@ -377,7 +377,7 @@ impl ElementHandle {
   }
 
   /// Playwright: `elementHandle.dispatchEvent(type, eventInit)`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts:110`).
+  /// (`packages/playwright-core/src/client/elementHandle.ts`).
   /// `eventInit` mirrors Playwright's `EventInit` — a plain JS object
   /// merged into the event's `{bubbles, cancelable, composed}` defaults.
   ///
@@ -412,7 +412,7 @@ impl ElementHandle {
   }
 
   /// Playwright: `elementHandle.selectOption(values, options?)`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts:134`).
+  /// (`packages/playwright-core/src/client/elementHandle.ts`).
   ///
   /// # Errors
   ///
@@ -441,7 +441,7 @@ impl ElementHandle {
   }
 
   /// Playwright: `elementHandle.selectText(options?)`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts:143`).
+  /// (`packages/playwright-core/src/client/elementHandle.ts`).
   /// Focuses the element and selects all its text — `<input>` /
   /// `<textarea>` via `select()`, content-editable via a document
   /// range, anything else falls through without error.
@@ -474,7 +474,7 @@ impl ElementHandle {
   }
 
   /// Playwright: `elementHandle.setInputFiles(files, options?)`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts:147`).
+  /// (`packages/playwright-core/src/client/elementHandle.ts`).
   /// The input need not be in the document: pages make one, click it, and never attach it.
   ///
   /// # Errors

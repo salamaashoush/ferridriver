@@ -505,7 +505,7 @@ pub fn build_selone_js(selector: &str, fd: &str, strict: bool) -> Result<String>
 /// context and return the canonical selector Playwright's
 /// recorder/codegen would emit for it (`injected.generateSelectorSimple`).
 /// Mirrors `Frame.resolveSelector` in
-/// `/tmp/playwright/packages/playwright-core/src/server/frames.ts:1274`.
+/// `packages/playwright-core/src/server/frames.ts`.
 ///
 /// # Errors
 ///
@@ -541,7 +541,7 @@ fn decode_resolve_one(raw: Option<serde_json::Value>, selector: &str) -> Result<
 /// context and return the canonical selector Playwright's
 /// recorder/codegen would emit for it (`injected.generateSelectorSimple`).
 /// Mirrors `Frame.resolveSelector` in
-/// `/tmp/playwright/packages/playwright-core/src/server/frames.ts:1274`.
+/// `packages/playwright-core/src/server/frames.ts`.
 ///
 /// # Errors
 ///
@@ -601,7 +601,7 @@ pub async fn generate_locator(
 /// the separate `query_all` round-trip the previous implementation
 /// did up-front. Mirrors Playwright's exception flow from
 /// `injected.querySelector(parsed, root, strict)` —
-/// `/tmp/playwright/packages/injected/src/injectedScript.ts:278`.
+/// `packages/injected/src/injectedScript.ts`.
 #[must_use]
 pub fn parse_strict_violation_count<E: std::fmt::Display + ?Sized>(err: &E) -> Option<usize> {
   // Engine output (ferridriver's bundled selOne): `strict mode
@@ -646,7 +646,7 @@ pub async fn set_highlights(
 /// Hide the element highlight overlay in `frame_id`'s execution context.
 /// Mirrors Playwright's `frame._hideHighlight(selector)` ->
 /// `injected.hideHighlight()`
-/// (`/tmp/playwright/packages/playwright-core/src/server/frames.ts:1351`).
+/// (`packages/playwright-core/src/server/frames.ts`).
 /// Playwright's `removeHighlight` is per-selector, but its public
 /// `hideHighlight` tears the whole overlay down; `Locator.hideHighlight`
 /// uses the latter, so we mirror that and drop the entire overlay.

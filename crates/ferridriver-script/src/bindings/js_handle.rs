@@ -59,7 +59,7 @@ impl JSHandleJs {
   }
 
   /// Playwright: `jsHandle.asElement(): ElementHandle | null`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/jsHandle.ts:65`).
+  /// (`packages/playwright-core/src/client/jsHandle.ts`).
   /// Inspects the remote value and returns a fresh `ElementHandle`
   /// (sharing this handle's dispose flag) when the value is a DOM
   /// Node, otherwise `null`.
@@ -88,7 +88,7 @@ impl JSHandleJs {
   /// (`Date` / `RegExp` / `BigInt` / `URL` / `Error` / typed arrays /
   /// `NaN` / `±Infinity` / `undefined` / `-0`) arrive as native JS —
   /// matches Playwright's `parseSerializedValue` at
-  /// `/tmp/playwright/packages/playwright-core/src/protocol/serializers.ts:19`.
+  /// `packages/playwright-core/src/protocol/serializers.ts`.
   ///
   /// # Errors
   ///

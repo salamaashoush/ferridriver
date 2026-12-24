@@ -490,7 +490,7 @@ impl PageEventLoop {
     .await;
   }
 
-  /// Per `/tmp/playwright/packages/playwright-core/src/server/bidi/bidiPage.ts::_onFileDialogOpened`.
+  /// Per `packages/playwright-core/src/server/bidi/bidiPage.ts::_onFileDialogOpened`.
   fn on_file_dialog_opened(&self, opened: &FileDialogInfo) {
     let Some(shared_id) = opened.element.as_ref().map(|element| element.shared_id.clone()) else {
       return;

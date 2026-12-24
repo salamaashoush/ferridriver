@@ -1,7 +1,7 @@
 //! NAPI binding for the page-scoped `WebStorage` accessor.
 //!
 //! Mirrors Playwright's client-side `WebStorage`
-//! (`/tmp/playwright/packages/playwright-core/src/client/webStorage.ts`),
+//! (`packages/playwright-core/src/client/webStorage.ts`),
 //! exposed as the readonly `page.localStorage` / `page.sessionStorage`
 //! properties. Every method evaluates against the live storage object on
 //! the page's main frame in core.

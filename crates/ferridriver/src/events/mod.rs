@@ -816,7 +816,7 @@ impl<E: EmitterEvent> EventSubscription<E> {
 /// `drain_until` inside the spawned future. Playwright implements
 /// `helper.waitForEvent` with the same shape — listener registered
 /// before the Promise is returned to JS, see
-/// `/tmp/playwright/packages/playwright-core/src/server/helper.ts:58`.
+/// `packages/playwright-core/src/server/helper.ts`.
 ///
 /// # Errors
 ///

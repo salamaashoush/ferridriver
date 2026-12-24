@@ -1,11 +1,8 @@
-// Ported from crates/ferridriver-cli/tests/backends_support/
-// {handle_surface,script_handles_local}.rs (handle/evaluate half) —
 // JSHandle/ElementHandle lifecycle, jsonValue/getProperty/getProperties,
 // multi-arg evaluate, $eval/$$eval, scoped $/$$, ownerFrame/contentFrame,
-// element-scoped waits, the temp-tag action bridge, selectText, the
-// injected UtilityScript surface, rich-type round-trips, waitForFunction,
-// and handle materialisation. Test titles mirror the original Rust fn
-// names.
+// element-scoped waits, the temp-tag action bridge, selectText, the injected
+// UtilityScript surface, rich-type round-trips, waitForFunction, and handle
+// materialisation.
 
 import { test, describe, expect } from '@ferridriver/test';
 import type { ElementHandle, JSHandle } from '@ferridriver/test';
@@ -26,7 +23,7 @@ describe('handles', () => {
 
     // jsonValue rehydrates rich types (Date, NaN) into native JS —
     // matching Playwright's `parseResult` in
-    // `/tmp/playwright/packages/playwright-core/src/protocol/serializers.ts:19`.
+    // `packages/playwright-core/src/protocol/serializers.ts`.
     const rich = await page.evaluateHandle(() => ({ d: new Date(0), n: NaN }));
     const rv = (await rich.jsonValue()) as { d: Date; n: number };
     await rich.dispose();
@@ -440,7 +437,7 @@ describe('handles', () => {
     // Rich-type round-trip — Date / RegExp / NaN / Infinity / BigInt /
     // undefined arrive on the JS side as native values, matching
     // Playwright's `parseSerializedValue` at
-    // `/tmp/playwright/packages/playwright-core/src/protocol/serializers.ts:19`.
+    // `packages/playwright-core/src/protocol/serializers.ts`.
     await page.goto(dataUrl('<div></div>'));
 
     // Date: rehydrates to `Date` instance.

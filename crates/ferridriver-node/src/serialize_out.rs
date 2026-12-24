@@ -3,7 +3,7 @@
 //! `BigInt` / `URL` / `Error` / typed arrays / `-0` / `NaN` / `±Infinity`).
 //!
 //! Mirrors Playwright's `parseSerializedValue` at
-//! `/tmp/playwright/packages/playwright-core/src/protocol/serializers.ts:19`.
+//! `packages/playwright-core/src/protocol/serializers.ts`.
 
 use std::ptr;
 

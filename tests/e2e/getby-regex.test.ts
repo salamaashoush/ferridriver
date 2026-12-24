@@ -1,9 +1,8 @@
-// Ported from crates/ferridriver-cli/tests/backends_support/getby_regex.rs —
-// `getBy*` matchers accept a JS RegExp in addition to literal strings.
-// A real RegExp instance flows string_or_regex -> core StringOrRegex ->
-// selector build -> Playwright's injected engine regex matcher; the
-// final count() is the DOM truth — if any step drops the regex
-// semantics the count is wrong. Identical assertions on every backend.
+// `getBy*` matchers accept a JS RegExp in addition to literal strings. A real
+// RegExp instance flows string_or_regex -> core StringOrRegex -> selector
+// build -> Playwright's injected engine regex matcher; the final count() is
+// the DOM truth — if any step drops the regex semantics the count is wrong.
+// Identical assertions on every backend.
 
 import { test, describe, expect } from '@ferridriver/test';
 import { dataUrl } from './helpers/html';

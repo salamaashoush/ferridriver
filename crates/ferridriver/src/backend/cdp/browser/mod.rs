@@ -338,7 +338,7 @@ impl CdpBrowser {
   /// batch (for targets created with `waitForDebuggerOnStart`).
   ///
   /// Mirrors Playwright's `FrameSession._initialize()`
-  /// (`/tmp/playwright/packages/playwright-core/src/server/chromium/crPage.ts:495-549`):
+  /// (`packages/playwright-core/src/server/chromium/crPage.ts`):
   /// every per-page setup CDP command rides one `Promise.all` /
   /// `tokio::join!` so Chrome amortises ordering over a single
   /// receive-loop pass instead of paying one full RTT per command.
@@ -711,7 +711,7 @@ impl CdpBrowser {
   /// Matches Playwright's `browser.newContext()` → `Target.createBrowserContext`.
   /// Per-context `proxy` wires through `proxyServer` + `proxyBypassList`
   /// mirroring `crBrowser.ts::doCreateNewContext` at
-  /// `/tmp/playwright/packages/playwright-core/src/server/chromium/crBrowser.ts:121`.
+  /// `packages/playwright-core/src/server/chromium/crBrowser.ts`.
   ///
   /// # Errors
   ///

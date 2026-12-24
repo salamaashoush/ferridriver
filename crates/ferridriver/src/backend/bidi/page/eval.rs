@@ -125,7 +125,7 @@ impl BidiPage {
   /// `BiDi`: a "frame" is a browsing context. When `frame_id` is `Some`
   /// it overrides the page's default `context_id` so element resolution
   /// runs inside the iframe's realm. Mirrors Playwright's `BiDi` backend
-  /// (`/tmp/playwright/packages/playwright-core/src/server/bidi/bidiFrame.ts`).
+  /// (`packages/playwright-core/src/server/bidi/bidiFrame.ts`).
   ///
   /// # Errors
   ///

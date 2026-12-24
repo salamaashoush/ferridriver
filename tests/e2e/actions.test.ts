@@ -1,10 +1,7 @@
-// Ported from crates/ferridriver-cli/tests/backends_support/
-// {script_handles_local,action_options}.rs (action half) — coordinate
-// clicks, mouse/drag/wheel primitives, native HTML5 drag-and-drop,
-// locator.drop, emulateMedia, per-option click/dblclick/press/type
-// surfaces, check/fill semantics, native tap, action timeouts,
-// screenshot masking, addInitScript, and keyboard input. Test titles
-// mirror the original Rust fn names.
+// Coordinate clicks, mouse/drag/wheel primitives, native HTML5 drag-and-drop,
+// locator.drop, emulateMedia, per-option click/dblclick/press/type surfaces,
+// check/fill semantics, native tap, action timeouts, screenshot masking,
+// addInitScript, and keyboard input.
 
 import { test, describe, expect } from '@ferridriver/test';
 import { dataUrl } from './helpers/html';

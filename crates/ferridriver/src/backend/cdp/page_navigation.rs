@@ -127,7 +127,7 @@ impl CdpPage {
     let nav_loader_id = nav_result.loader_id.unwrap_or_default();
 
     // Mirrors Playwright's `Frame.gotoImpl`
-    // (`/tmp/playwright/packages/playwright-core/src/server/frames.ts:644`):
+    // (`packages/playwright-core/src/server/frames.ts`):
     // wait for the InternalNavigation whose `documentId === navigateResult.newDocumentId`,
     // then for the AddLifecycle event matching the wait target. Both
     // gates use the same loaderId, so a late `Page.loadEventFired`
@@ -330,7 +330,7 @@ impl CdpPage {
     // does not return the new loaderId, so we wait for any commit
     // whose loaderId differs from this snapshot (mirrors
     // Playwright's `Page.reload` calling `waitForNavigation(requiresNewDocument: true)`
-    // — `/tmp/playwright/packages/playwright-core/src/server/page.ts:447`).
+    // — `packages/playwright-core/src/server/page.ts`).
     let pre_loader_id = {
       let state = self.lifecycle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
       state.current_loader_id.clone()

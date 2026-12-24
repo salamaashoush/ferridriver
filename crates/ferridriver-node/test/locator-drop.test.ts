@@ -1,12 +1,12 @@
 /**
  * NAPI parity tests for `Locator.drop(payload, options?)`.
  *
- * Mirrors Playwright's `locator.drop` (client/locator.ts:129 ->
+ * Mirrors Playwright's `locator.drop` (client/locator.ts ->
  * frame._drop -> server dom.ts::_drop): build a DataTransfer carrying the
  * payload's File objects + data entries, dispatch dragenter/dragover/drop
  * on the target at its actionability point. Each test observes a
  * DOM-side effect that ONLY occurs when the payload actually reached the
- * page's drop handler (Rule 9), not just that the call resolved.
+ * page's drop handler, not just that the call resolved.
  *
  * Gated to CDP backends here; the logic is identical across backends
  * since the whole sequence runs page-side via call_js_fn_value.

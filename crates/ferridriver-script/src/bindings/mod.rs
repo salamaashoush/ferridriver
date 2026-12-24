@@ -248,8 +248,7 @@ pub fn install_browser_context_on<'js>(
 
 /// Install the `browser` global — exposes `browser.newContext(options?)`
 /// so scripts can construct fresh contexts with the full Playwright
-/// [`ferridriver::options::BrowserContextOptions`] bag. Rule-9 tests
-/// for §4.1 consume this entry point.
+/// [`ferridriver::options::BrowserContextOptions`] bag.
 ///
 /// # Errors
 ///

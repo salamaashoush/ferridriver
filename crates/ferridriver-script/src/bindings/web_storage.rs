@@ -2,7 +2,7 @@
 //! accessor.
 //!
 //! Mirrors Playwright's client-side `WebStorage`
-//! (`/tmp/playwright/packages/playwright-core/src/client/webStorage.ts`),
+//! (`packages/playwright-core/src/client/webStorage.ts`),
 //! exposed as the `page.localStorage` / `page.sessionStorage`
 //! properties. Each method evaluates against the live storage object on
 //! the page's main frame in core.

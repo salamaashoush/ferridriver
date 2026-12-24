@@ -632,7 +632,7 @@ impl CdpDispatcher {
   /// `Page.frameNavigated` carries a `parentId` (mirrors Playwright's
   /// `_eventBelongsToStaleFrame` filter — main-frame and subframe nav
   /// states have independent lifecycle in
-  /// `/tmp/playwright/packages/playwright-core/src/server/frames.ts`),
+  /// `packages/playwright-core/src/server/frames.ts`),
   /// and a subframe's `Page.lifecycleEvent` carries a `loaderId` that
   /// will not match the main frame's `current_loader_id`.
   ///

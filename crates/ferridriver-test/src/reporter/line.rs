@@ -1,6 +1,6 @@
 //! `line` reporter — one self-rewriting status line for the whole run,
 //! with failures printed above it as they happen. Mirrors Playwright's
-//! `/tmp/playwright/packages/playwright/src/reporters/line.ts`.
+//! `packages/playwright/src/reporters/line.ts`.
 //!
 //! On a TTY the status line is erased and redrawn in place, so a run of
 //! ten thousand tests scrolls nothing until something fails. Without a

@@ -1,9 +1,6 @@
-// Ported from crates/ferridriver-cli/tests/backends_support/
-// {script_emul_storage,storage_state,web_storage}.rs — context-level
-// emulation (userAgent, viewport, geolocation, offline), cookies,
-// localStorage, storageState export/import, the WebStorage accessors,
-// and the markdown snapshot. Test titles mirror the original Rust fn
-// names.
+// context-level emulation (userAgent, viewport, geolocation, offline),
+// cookies, localStorage, storageState export/import, the WebStorage accessors,
+// and the markdown snapshot.
 
 import { test, describe, expect } from '@ferridriver/test';
 import type { Cookie } from '@ferridriver/test';

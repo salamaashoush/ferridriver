@@ -1,11 +1,8 @@
-// Ported from crates/ferridriver-cli/tests/backends_support/
-// browser_context_options.rs — per-option BrowserContextOptions probes
-// (types.d.ts:22229). Each test creates a FRESH context, applies a
-// single option, opens a page, and asserts a page-visible side effect
-// produced ONLY when the option took effect. Test titles mirror the
-// original Rust fn names. Real-origin needs go through the fixture
-// server (baseURL); the observable proxy uses /fx/proxy-info +
-// /fx/proxy-log.
+// Per-option BrowserContextOptions probes. Each test creates a FRESH context,
+// applies a single option, opens a page, and asserts a page-visible side
+// effect produced ONLY when the option took effect. Real-origin needs go
+// through the fixture server (baseURL); the observable proxy uses
+// /fx/proxy-info + /fx/proxy-log.
 
 import { test, describe, expect } from '@ferridriver/test';
 import type { Browser, BrowserContextOptions, Page, Response } from '@ferridriver/test';

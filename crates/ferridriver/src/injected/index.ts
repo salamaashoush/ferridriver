@@ -313,7 +313,7 @@ function expectHitTarget(hitPoint: { x: number; y: number }, targetElement: Elem
  * `window.__fd._hitInterceptor` for the duration of one click.
  *
  * Mirrors `_performPointerAction` in
- * `/tmp/playwright/packages/playwright-core/src/server/dom.ts:393`:
+ * `packages/playwright-core/src/server/dom.ts`:
  * Playwright sets up the interceptor before the CDP mouse events,
  * dispatches the events, then calls `handle.stop()` to read the
  * captured hit target. We do the same — `installHitInterceptor`
@@ -1077,7 +1077,7 @@ if (!(window.__fd instanceof Object)) {
      * convert it to a typed `FerriError::StrictModeViolation` without a
      * separate `query_all` round-trip. Mirrors Playwright's
      * `injected.querySelector(selector, root, strict)` pattern in
-     * `/tmp/playwright/packages/injected/src/injectedScript.ts:276`.
+     * `packages/injected/src/injectedScript.ts`.
      */
     selOne(parts: SelectorPart[], strict?: boolean) {
       const r = executeSelector(parts, document);
@@ -1255,7 +1255,7 @@ if (!(window.__fd instanceof Object)) {
      * Resolve `parts` to a single element (strict) and return the
      * canonical selector Playwright's recorder/codegen would emit for
      * it. Mirrors `Frame.resolveSelector` in
-     * `/tmp/playwright/packages/playwright-core/src/server/frames.ts:1274`
+     * `packages/playwright-core/src/server/frames.ts`
      * which calls `injected.generateSelectorSimple(node)`. Throws
      * `strict mode violation: <count>` on >1 match and a plain error on
      * 0 matches so the Rust host can surface a typed error.

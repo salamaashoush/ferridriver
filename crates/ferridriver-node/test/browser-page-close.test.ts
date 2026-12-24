@@ -1,8 +1,8 @@
 /**
- * Browser/Page close options + version parity — tasks 3.19, 3.20, 3.21, 3.23.
+ * Browser/Page close options + version parity.
  *
- * Playwright signatures (cloned at
- * /tmp/playwright/packages/playwright-core/src/client/browser.ts and page.ts):
+ * Playwright signatures
+ * (packages/playwright-core/src/client/browser.ts and page.ts):
  *
  *   browser.version(): string
  *   browser.close({ reason? }): Promise<void>
@@ -10,7 +10,7 @@
  *   page.setDefaultNavigationTimeout(timeout: number): void
  *
  * Every backend ferridriver supports must expose these with real values
- * — no placeholder strings. See feedback_no_stubs_all_backends.md.
+ * — no placeholder strings.
  */
 import { describe, it, expect, beforeAll, afterAll } from "bun:test";
 import { type Browser } from "../index.js";

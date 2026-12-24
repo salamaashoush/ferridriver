@@ -8,7 +8,7 @@
 //! `launchPersistentContext()`.
 //!
 //! Playwright reference:
-//! `/tmp/playwright/packages/playwright-core/src/client/browserType.ts`.
+//! `packages/playwright-core/src/client/browserType.ts`.
 
 use std::sync::Arc;
 

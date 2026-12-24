@@ -1,9 +1,7 @@
-// Ported from crates/ferridriver-cli/tests/backends_support/binding_surface.rs —
-// every getBy* accessor on Frame and Locator, the FrameLocator class,
+// Every getBy* accessor on Frame and Locator, the FrameLocator class,
 // page.touchscreen / page.snapshotForAI / page.exposeFunction /
-// page.frameLocator, context-level expose, and
-// context.clearCookies({...}) filters. Test titles mirror the original
-// Rust fn names.
+// page.frameLocator, context-level expose, and context.clearCookies({...})
+// filters.
 
 import { test, describe, expect } from '@ferridriver/test';
 import type { BindingSource, Page } from '@ferridriver/test';

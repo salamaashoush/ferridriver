@@ -1,8 +1,6 @@
 /**
- * §1.4 Rule-9 NAPI tests for `Request` / `Response` / `WebSocket` lifecycle
- * objects. Mirrors the per-backend integration tests in
- * `crates/ferridriver-cli/tests/backends_support/network.rs` from the JS
- * side via the NAPI binding.
+ * NAPI tests for `Request` / `Response` / `WebSocket` lifecycle
+ * objects.
  *
  * Six buckets per supported backend:
  *   1. Redirect chain (`request.redirectedFrom().response().status()`)
@@ -107,7 +105,7 @@ const BACKENDS = process.env.FERRIDRIVER_BACKEND
   : (["cdp-pipe", "cdp-raw"] as const);
 
 for (const backend of BACKENDS) {
-  describe(`[${backend}] Request/Response lifecycle (§1.4)`, () => {
+  describe(`[${backend}] Request/Response lifecycle`, () => {
     let browser: Browser;
     let page: Page;
 

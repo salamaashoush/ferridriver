@@ -1,6 +1,4 @@
-// Ported from crates/ferridriver-cli/tests/backends_support/
-// api_response.rs — the browser-independent HTTP client (`request`
-// fixture). Test titles mirror the original Rust fn names.
+// The browser-independent HTTP client (`request` fixture).
 
 import { test, describe, expect } from '@ferridriver/test';
 import { runOnceAcrossProjects } from './helpers/projects';

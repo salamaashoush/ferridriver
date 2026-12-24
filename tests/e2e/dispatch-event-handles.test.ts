@@ -1,7 +1,7 @@
 // `dispatchEvent`'s `eventInit` is an evaluation argument: a JSHandle in
 // it reaches the page as the live object it names, as Playwright's
 // `serializeArgument(eventInit)` sends it
-// (/tmp/playwright/packages/playwright-core/src/client/frame.ts). Each
+// (packages/playwright-core/src/client/frame.ts). Each
 // assertion reads the object back off the event the page received, which
 // only the live handle can produce.
 

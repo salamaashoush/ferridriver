@@ -1,7 +1,7 @@
 //! NAPI binding for [`ferridriver::dialog::Dialog`].
 //!
 //! Mirrors Playwright's client-side `Dialog` from
-//! `/tmp/playwright/packages/playwright-core/src/client/dialog.ts`:
+//! `packages/playwright-core/src/client/dialog.ts`:
 //! sync read-only accessors + async `accept(promptText?)` / `dismiss()`.
 
 use ferridriver::dialog::Dialog as CoreDialog;

@@ -11,7 +11,7 @@ use crate::error::{FerriError, Result};
 
 /// Resolve the click dispatch point for an element, in top-level page
 /// (viewport) coordinates. Mirrors Playwright's
-/// `/tmp/playwright/packages/playwright-core/src/server/dom.ts` click-point
+/// `packages/playwright-core/src/server/dom.ts` click-point
 /// logic: scroll-into-view, then take the element's padding-box + an
 /// optional `position` offset, then walk the frame chain accumulating
 /// `window.frameElement.getBoundingClientRect()` offsets so an iframe
@@ -106,7 +106,7 @@ pub(crate) async fn restore_modifiers(page: &AnyPage, restore: Option<u32>) -> R
 }
 
 /// Dispatch a click with the full Playwright [`crate::options::ClickOptions`]
-/// surface. Mirrors Playwright's `/tmp/playwright/packages/playwright-core/
+/// surface. Mirrors Playwright's `packages/playwright-core/
 /// src/server/dom.ts::ElementHandle._click`:
 ///
 /// 1. If `!force`, run the actionability checks (visibility / attached /
@@ -138,7 +138,7 @@ pub async fn click_with_opts(element: &AnyElement, page: &AnyPage, opts: &crate:
   // Retry the entire pointer action when the hit-target interceptor
   // reports another element captured the click — mirrors Playwright's
   // `_retryAction` loop in
-  // `/tmp/playwright/packages/playwright-core/src/server/dom.ts:310`.
+  // `packages/playwright-core/src/server/dom.ts`.
   // The most common reason in headed-mode tests: the page mutates
   // (onload `setTimeout` fires, dynamic ad slot lays out) between
   // `clickPrep` resolving the point and Chrome dispatching the

@@ -243,7 +243,7 @@ pub async fn check_click_guard(element: &AnyElement, page: &AnyPage) -> std::res
 /// Outcome of [`click_prep`] — the merged `isActionable` +
 /// `scrollIntoView` + `clickPoint` pre-flight in one
 /// `Runtime.callFunctionOn`. Mirrors Playwright's `evaluateInUtility`
-/// pattern in `/tmp/playwright/packages/playwright-core/src/server/dom.ts`.
+/// pattern in `packages/playwright-core/src/server/dom.ts`.
 #[derive(Debug)]
 pub enum ClickPrep {
   /// Element is actionable; cursor target is `(x, y)`. `armed` is the
@@ -497,7 +497,7 @@ pub async fn fill(element: &AnyElement, page: &AnyPage, value: &str, force: bool
 /// [`crate::options::SelectOptionValue`] descriptor matches options by
 /// `value`, `label`, or `index` per Playwright's
 /// `injected/selectOptions` (see
-/// `/tmp/playwright/packages/injected/src/injectedScript.ts`); arrays
+/// `packages/injected/src/injectedScript.ts`); arrays
 /// select every matching option for multi-selects.
 ///
 /// Returns the final list of selected `option.value`s, matching

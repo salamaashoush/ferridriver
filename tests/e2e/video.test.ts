@@ -1,8 +1,6 @@
-// Ported from crates/ferridriver-cli/tests/backends_support/video.rs —
-// Video as a first-class handle via page.video() (types.d.ts:21621).
-// CDP records via the native screencast, BiDi via the poll-based
-// polyfill, WebKit via Screencast.startScreencast frames. Test titles
-// mirror the original Rust fn names.
+// Video as a first-class handle via page.video(). CDP records via the native
+// screencast, BiDi via the poll-based polyfill, WebKit via
+// Screencast.startScreencast frames.
 
 import { test, describe, expect } from '@ferridriver/test';
 

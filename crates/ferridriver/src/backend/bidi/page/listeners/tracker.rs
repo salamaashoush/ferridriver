@@ -19,7 +19,7 @@ use super::route_actions::{auth_attempt_key, forget_auth_attempts};
 /// W3C `BiDi` today does not expose `WebSocket` frame events — Playwright's
 /// own `BiDi` backend skips `WebSocket` handling for the same reason — so
 /// `WebSocket.body()` / `WebSocket` frame observation surface the typed
-/// `FerriError::Unsupported` per Rule 4 instead of dangling indefinitely.
+/// `FerriError::Unsupported` instead of dangling indefinitely.
 pub(super) struct BidiNetworkTracker {
   session: Arc<crate::backend::bidi::session::BidiSession>,
   /// Owning page's top-level browsing-context id — stamped on every

@@ -2,7 +2,7 @@
 //! [`ferridriver::download::Download`].
 //!
 //! Mirrors Playwright's client-side `Download` class from
-//! `/tmp/playwright/packages/playwright-core/src/client/download.ts`:
+//! `packages/playwright-core/src/client/download.ts`:
 //! sync `url()` / `suggestedFilename()` accessors + async `path()` /
 //! `saveAs(path)` / `cancel()` / `delete()` / `failure()`.
 

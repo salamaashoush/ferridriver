@@ -18,10 +18,10 @@
 //! already emitted, the pump sees the channel close and hands the stop
 //! time to the encoder, which drains and finishes. No abort, no hang.
 //!
-//! # Playwright-facing `Video` handle (§2.14)
+//! # Playwright-facing `Video` handle
 //!
 //! [`Video`] is the user-facing class matching Playwright's
-//! `/tmp/playwright/packages/playwright-core/src/client/video.ts` — sync
+//! `packages/playwright-core/src/client/video.ts` — sync
 //! construction, async `path()` / `save_as()` / `delete()` that all
 //! await the page-close-triggered recording finalise. Mirrors
 //! `types.d.ts:21621` byte-for-byte:
@@ -430,7 +430,7 @@ pub fn video_content_type_of(path: &Path) -> &'static str {
   }
 }
 
-// ── Public Video handle (§2.14) ─────────────────────────────────────────────
+// ── Public Video handle ─────────────────────────────────────────────
 
 /// Terminal state of a recording: either the finalised file path, or a
 /// typed error explaining why finalisation failed (backend does not
@@ -575,8 +575,7 @@ impl VideoSink {
   /// [`Video::path`] / [`Video::save_as`] / [`Video::delete`] observe
   /// the path and proceed. Uses `send_replace` so listeners that
   /// subscribe before the first publish see the terminal value on
-  /// their next poll — matches the §2.12 pattern for one-shot
-  /// terminal-state transitions on handles with lazy subscribers.
+  /// their next poll.
   pub fn finish_ok(self, path: PathBuf) {
     let _ = self.tx.send_replace(Some(Ok(path)));
   }

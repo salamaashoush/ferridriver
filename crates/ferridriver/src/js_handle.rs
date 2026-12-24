@@ -1,7 +1,7 @@
 //! `JSHandle` — lifecycle object for an arbitrary JavaScript value in the page.
 //!
 //! Mirrors Playwright's `JSHandle` class
-//! (`/tmp/playwright/packages/playwright-core/src/client/jsHandle.ts`). A handle
+//! (`packages/playwright-core/src/client/jsHandle.ts`). A handle
 //! holds a backend-agnostic reference to a value that lives in the page (CDP
 //! `Runtime.RemoteObjectId`, `BiDi` `sharedId`, or `WebKit` `window.__wr[id]`
 //! index), plus the `Page` the value was minted against. Callers can
@@ -72,7 +72,7 @@ pub enum HandleRemote {
 
 /// Backing of a [`JSHandle`] returned from `evaluateHandle`. Mirrors
 /// Playwright's two-shape `JSHandle` constructor
-/// (`/tmp/playwright/packages/playwright-core/src/server/javascript.ts:120-139`):
+/// (`packages/playwright-core/src/server/javascript.ts`):
 /// a retained remote reference OR a primitive `_value` for non-object
 /// results.
 ///
@@ -176,13 +176,11 @@ impl JSHandleBacking {
   /// [`HandleId`] in `handles[0]`; value-backed handles inline their
   /// primitive as the wire `value` with no entry in `handles`. Matches
   /// Playwright's `serializeArgument` behaviour in
-  /// `/tmp/playwright/packages/playwright-core/src/client/jsHandle.ts:91-102`
+  /// `packages/playwright-core/src/client/jsHandle.ts`
   /// where `JSHandle._value` bypasses the handle table.
   ///
   /// The canonical packaging lives on core so NAPI and `QuickJS`
-  /// bindings produce identical wire shapes for the same handle —
-  /// per the Rule-1 "Rust is source of truth; bindings are thin
-  /// mirrors" invariant.
+  /// bindings produce identical wire shapes for the same handle.
   #[must_use]
   pub fn to_serialized_argument(&self) -> crate::protocol::SerializedArgument {
     match self {
@@ -383,7 +381,7 @@ impl JSHandle {
   /// [`Self::evaluate`] for callers holding an already serialized argument
   /// and an explicit function-or-expression flag (the bindings).
   /// Matches Playwright's call site
-  /// (`/tmp/playwright/packages/playwright-core/src/server/javascript.ts:161`):
+  /// (`packages/playwright-core/src/server/javascript.ts`):
   /// `evaluate(ctx, true, pageFunction, this, arg)` — the handle and
   /// the user arg are the first two positional arguments to the user
   /// function, which receives `(handleValue, userArg) => ...`.
@@ -496,7 +494,7 @@ impl JSHandle {
   }
 
   /// Playwright: `jsHandle.jsonValue(): Promise<T>`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/jsHandle.ts:61`).
+  /// (`packages/playwright-core/src/client/jsHandle.ts`).
   /// Returns a JSON-like projection of the remote value — matches
   /// Playwright's server-side `_jsonValue` which short-circuits to the
   /// inline `_value` for primitive-backed handles and runs
@@ -510,7 +508,7 @@ impl JSHandle {
   pub async fn json_value(&self) -> Result<crate::protocol::SerializedValue> {
     // Playwright's `_jsonValue` short-circuits to the inline value
     // when the handle lacks an objectId
-    // (`/tmp/playwright/packages/playwright-core/src/server/javascript.ts:199-204`).
+    // (`packages/playwright-core/src/server/javascript.ts`).
     // We mirror that — value-backed handles return the stored value
     // without a page round-trip.
     if let Some(v) = self.value() {
@@ -522,7 +520,7 @@ impl JSHandle {
   }
 
   /// Playwright: `jsHandle.getProperty(propertyName): Promise<JSHandle>`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/jsHandle.ts:49`).
+  /// (`packages/playwright-core/src/client/jsHandle.ts`).
   /// Returns a [`JSHandle`] for the named own property. Matches
   /// Playwright's server-side `_getProperty` semantics by evaluating
   /// `h => h[propertyName]` with `propertyName` inlined as a
@@ -543,7 +541,7 @@ impl JSHandle {
   }
 
   /// Playwright: `jsHandle.getProperties(): Promise<Map<string, JSHandle>>`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/jsHandle.ts:54`).
+  /// (`packages/playwright-core/src/client/jsHandle.ts`).
   /// Returns every own enumerable string-keyed property as a
   /// `(name, handle)` pair. Uses a two-phase evaluate to stay backend-
   /// agnostic: first enumerate the keys, then mint a handle per key.
@@ -618,7 +616,7 @@ impl std::fmt::Debug for JSHandle {
 /// index 1 with its `{h: i}` references relocated to `{h: i+1}` to
 /// sit alongside the prepended handle. Mirrors Playwright's
 /// `JSHandle.evaluate`'s call site at
-/// `/tmp/playwright/packages/playwright-core/src/server/javascript.ts:161-163`
+/// `packages/playwright-core/src/server/javascript.ts`
 /// where the handle and user arg are passed as the first two variadic
 /// arguments.
 fn build_handle_evaluate_args(

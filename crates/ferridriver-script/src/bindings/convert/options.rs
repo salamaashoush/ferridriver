@@ -348,7 +348,7 @@ pub fn parse_click_options<'js>(
 /// [`ferridriver::options::InitScriptSource`] plus an optional JSON arg.
 /// Mirrors Playwright's
 /// `Function | string | { path?: string, content?: string }` union from
-/// `/tmp/playwright/packages/playwright-core/src/client/page.ts:520` — all
+/// `packages/playwright-core/src/client/page.ts` — all
 /// semantic lowering (function body via `.toString()`, path/content
 /// precedence, `null`-vs-`undefined` preservation for `arg`) happens here
 /// synchronously so the async binding method can immediately hand owned,

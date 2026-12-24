@@ -1,7 +1,7 @@
 //! `ElementHandle` — `JSHandle` specialisation for DOM elements.
 //!
 //! Mirrors Playwright's `ElementHandle extends JSHandle`
-//! (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts`).
+//! (`packages/playwright-core/src/client/elementHandle.ts`).
 //! We use composition instead of inheritance: an `ElementHandle` wraps
 //! both a [`JSHandle`] (for lifecycle + evaluate) and an `AnyElement`
 //! (for DOM-specific actions that already have per-backend impls
@@ -491,7 +491,7 @@ impl ElementHandle {
   // ── $eval / $$eval (Playwright: elementHandle.$eval / $$eval) ──────────
 
   /// Playwright: `elementHandle.$eval(selector, pageFunction, arg?): Promise<R>`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts:215`).
+  /// (`packages/playwright-core/src/client/elementHandle.ts`).
   /// Resolves `selector` inside this element's subtree, then calls the
   /// user function with the matched element as the first argument.
   /// Throws when no element matches the selector (same as Playwright).
@@ -548,7 +548,7 @@ impl ElementHandle {
   }
 
   /// Playwright: `elementHandle.$$eval(selector, pageFunction, arg?): Promise<R>`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts:220`).
+  /// (`packages/playwright-core/src/client/elementHandle.ts`).
   /// Resolves every descendant matching `selector` as an array, then
   /// calls the user function with that array as the first argument.
   /// Unlike `$eval`, an empty match is not an error — the user
@@ -601,7 +601,7 @@ impl ElementHandle {
   // ── $ / $$ (Playwright: elementHandle.$ / $$) ─────────────────────────
 
   /// Playwright: `elementHandle.$(selector): Promise<ElementHandle | null>`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts:206`).
+  /// (`packages/playwright-core/src/client/elementHandle.ts`).
   /// Resolves the first descendant matching `selector` inside this
   /// element's subtree, returning a pinned [`ElementHandle`] or `None`
   /// when nothing matches.
@@ -629,7 +629,7 @@ impl ElementHandle {
   }
 
   /// Playwright: `elementHandle.$$(selector): Promise<ElementHandle[]>`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts:210`).
+  /// (`packages/playwright-core/src/client/elementHandle.ts`).
   /// Resolves every descendant matching `selector` in document order,
   /// returning one pinned [`ElementHandle`] per match. An empty match
   /// is not an error.
@@ -668,7 +668,7 @@ impl ElementHandle {
   // ── Frame accessors (Playwright: elementHandle.ownerFrame / contentFrame) ──
 
   /// Playwright: `elementHandle.ownerFrame(): Promise<Frame | null>`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts:56`).
+  /// (`packages/playwright-core/src/client/elementHandle.ts`).
   /// Returns the [`crate::frame::Frame`] this element belongs to, or
   /// `None` if the element is detached.
   ///
@@ -708,7 +708,7 @@ impl ElementHandle {
   }
 
   /// Playwright: `elementHandle.contentFrame(): Promise<Frame | null>`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts:60`).
+  /// (`packages/playwright-core/src/client/elementHandle.ts`).
   /// Returns the child [`crate::frame::Frame`] hosted inside this
   /// element when it is an `<iframe>` / `<frame>`; `None` otherwise.
   ///
@@ -808,7 +808,7 @@ impl ElementHandle {
   // ── wait_for_element_state / wait_for_selector (Playwright parity) ─────
 
   /// Playwright: `elementHandle.waitForElementState(state, options?)`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts:225`).
+  /// (`packages/playwright-core/src/client/elementHandle.ts`).
   /// Polls the element's state via the injected engine's
   /// `checkElementStates` helper until it matches `state` or the
   /// timeout fires. `None` timeout means the page's default.
@@ -892,7 +892,7 @@ impl ElementHandle {
   }
 
   /// Playwright: `elementHandle.waitForSelector(selector, options?)`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts:229`).
+  /// (`packages/playwright-core/src/client/elementHandle.ts`).
   /// Polls `el.querySelector(selector)` within this element's subtree
   /// until it returns a non-null result or the timeout fires. Returns
   /// `None` only for the `state: 'detached' | 'hidden'` variants; our

@@ -12,7 +12,7 @@
 //! loaderId, so a late-arriving `loadEventFired` from a previous
 //! document can resolve a fresh wait before the new document has even
 //! committed (see `Frame.gotoImpl` in
-//! `/tmp/playwright/packages/playwright-core/src/server/frames.ts` —
+//! `packages/playwright-core/src/server/frames.ts` —
 //! Playwright likewise drives navigation off `Page.lifecycleEvent` only).
 
 use dashmap::DashMap;

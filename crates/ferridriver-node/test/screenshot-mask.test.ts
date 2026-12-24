@@ -1,13 +1,11 @@
 /**
  * Page.screenshot({ mask: Locator[] }) parity with Playwright.
  *
- * Issue #10: `mask` previously took selector strings (a wire-shape leak).
- * Playwright's signature is `mask?: Locator[]`. After the fix the NAPI
- * binding accepts real `Locator` instances (lowered to their `.selector`
- * via the prototype-chain read) and the generated `.d.ts` shows
- * `mask?: Array<Locator>`.
+ * The NAPI binding accepts real `Locator` instances (lowered to their
+ * `.selector` via the prototype-chain read), never selector strings, and
+ * the generated `.d.ts` shows `mask?: Array<Locator>`.
  *
- * Rule 9 observable effect: a masked element's pixels are overpainted
+ * Observable effect: a masked element's pixels are overpainted
  * with `maskColor`. We capture once with no mask and once masking a
  * solid green box with magenta, then decode the PNG and assert the
  * masked pixel changed from green to the exact mask color. Passing a

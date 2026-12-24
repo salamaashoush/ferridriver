@@ -1,8 +1,8 @@
 /**
- * Fix #14 — Frame.waitForSelector overload + state return type.
+ * Frame.waitForSelector overload + state return type.
  *
- * Playwright signature (cloned at
- * /tmp/playwright/packages/playwright-core/src/client/frame.ts:217):
+ * Playwright signature
+ * (packages/playwright-core/src/client/frame.ts):
  *
  *   waitForSelector(selector, options & { state: 'attached' | 'visible' }):
  *     Promise<ElementHandle>

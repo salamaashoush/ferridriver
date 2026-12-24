@@ -2,9 +2,9 @@
 //! [`ferridriver::web_error::WebError`].
 //!
 //! Mirrors Playwright's client-side `WebError` class from
-//! `/tmp/playwright/packages/playwright-core/src/client/webError.ts`
+//! `packages/playwright-core/src/client/webError.ts`
 //! and the public-type contract in
-//! `/tmp/playwright/packages/playwright-core/types/types.d.ts:21658` —
+//! `packages/playwright-core/types/types.d.ts` —
 //! `error(): Error` returning a **native JS `Error`** instance (not a
 //! plain object) so `instanceof Error` holds in script-land. `page()`
 //! is omitted (symmetric with `DownloadJs` / `FileChooserJs` /

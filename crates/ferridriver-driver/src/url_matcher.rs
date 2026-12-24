@@ -5,7 +5,7 @@
 //! * **Glob** — a string with `*` / `**` / `{a,b}` / `?` — the default for
 //!   `page.route("**/api/*", ...)`. Converted to a regex at construction using
 //!   the exact algorithm from
-//!   `/tmp/playwright/packages/isomorphic/urlMatch.ts::globToRegexPattern`.
+//!   `packages/isomorphic/urlMatch.ts::globToRegexPattern`.
 //! * **Regex** — a pre-compiled [`regex::Regex`]. Accepts the JS `RegExp`
 //!   source/flags pair from the NAPI layer via [`UrlMatcher::regex_from_source`].
 //! * **Predicate** — an arbitrary `Fn(&str) -> bool` closure. Not serializable;
@@ -441,7 +441,7 @@ impl fmt::Debug for UrlMatcher {
 
 /// Byte-for-byte port of Playwright's glob-to-regex conversion.
 ///
-/// Source: `/tmp/playwright/packages/isomorphic/urlMatch.ts::globToRegexPattern`.
+/// Source: `packages/isomorphic/urlMatch.ts::globToRegexPattern`.
 ///
 /// The algorithm:
 /// 1. Prepend `^` anchor.

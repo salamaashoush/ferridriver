@@ -5,7 +5,7 @@
  * and `locator.describe()`.
  *
  * Playwright sources:
- * `/tmp/playwright/packages/playwright-core/src/client/page.ts`
+ * `packages/playwright-core/src/client/page.ts`
  * (consoleMessages / pageErrors / requestGC) and `client/locator.ts`
  * (describe). The default filter is `since-navigation`; `'all'` spans
  * the page lifetime.

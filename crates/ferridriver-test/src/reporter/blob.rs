@@ -1,6 +1,6 @@
 //! `blob` reporter — emits a `report.zip` containing every
 //! `ReporterEvent` as a JSON-lines stream. Mirrors Playwright's
-//! `/tmp/playwright/packages/playwright/src/reporters/blob.ts`.
+//! `packages/playwright/src/reporters/blob.ts`.
 //!
 //! The blob is the input to `ferridriver merge-reports <dir>`, which
 //! replays the merged event stream through whatever reporters the merge

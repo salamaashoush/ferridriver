@@ -1,8 +1,6 @@
-// Ported from crates/ferridriver-cli/tests/backends_support/script_input.rs —
-// page-level interaction: click/fill/type/press/hover/dblclick,
-// selectOption, check/uncheck, scrolling, auto-scroll clicks, dialog
-// survival, and fill's event dispatch. Test titles mirror the original
-// Rust fn names.
+// Page-level interaction: click/fill/type/press/hover/dblclick, selectOption,
+// check/uncheck, scrolling, auto-scroll clicks, dialog survival, and fill's
+// event dispatch.
 
 import { test, describe, expect } from '@ferridriver/test';
 import { dataUrl } from './helpers/html';

@@ -232,7 +232,7 @@ crate::bindings::macros::qjs_impl! {
   }
 
   /// Playwright: `page.video(): null | Video` —
-  /// `/tmp/playwright/packages/playwright-core/types/types.d.ts:4756`.
+  /// `packages/playwright-core/types/types.d.ts`.
   /// Returns a live `Video` handle when the owning context was
   /// created with `recordVideo`, or `null` otherwise.
   ///
@@ -255,7 +255,7 @@ crate::bindings::macros::qjs_impl! {
   /// Register a JS snippet to run on every new document before any page
   /// script executes. Mirrors Playwright's
   /// `page.addInitScript(script, arg)` — see
-  /// `/tmp/playwright/packages/playwright-core/src/client/page.ts:520`.
+  /// `packages/playwright-core/src/client/page.ts`.
   /// Accepts `Function | string | { path?, content? }` + optional `arg`
   /// exactly like the NAPI binding; all lowering runs in Rust core via
   /// [`ferridriver::options::evaluation_script`].
@@ -1731,9 +1731,9 @@ crate::bindings::macros::qjs_impl! {
     self.wait_for_event_impl(call_site, ctx, event, options_or_predicate)
   }
 
-  // ── Frames (sync, Playwright parity — task 3.8) ─────────────────────
+  // ── Frames (sync, Playwright parity) ─────────────────────
   //
-  // Mirrors `/tmp/playwright/packages/playwright-core/src/client/page.ts:258-275`
+  // Mirrors `packages/playwright-core/src/client/page.ts`
   // — `mainFrame`, `frames`, `frame(selector)` are all sync and read
   // from the page-owned [`ferridriver::frame_cache::FrameCache`].
 
@@ -1953,7 +1953,7 @@ crate::bindings::macros::qjs_impl! {
   }
 
   /// Playwright: `page.exposeBinding(name, callback)`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/page.ts:371`).
+  /// (`packages/playwright-core/src/client/page.ts`).
   /// Like [`Self::expose_function`], but the callback receives a
   /// `BindingSource` object (the live `{ context, page, frame }`) as its
   /// first argument, then the spread page-side call arguments.

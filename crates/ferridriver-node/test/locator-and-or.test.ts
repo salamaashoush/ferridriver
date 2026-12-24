@@ -1,13 +1,9 @@
 /**
  * Locator.and() / .or() semantic parity with Playwright.
  *
- * Before task #10:
- *   - `and` emitted `>>` which is descendant-chain, not intersection.
- *   - `or` emitted `css=:is(...)` (fine for pure CSS) or `|` (unsupported
- *     by the injected engine), breaking cross-engine unions like
- *     `getByRole('button').or(getByText('Click'))`.
- *
- * After:
+ * `>>` would be a descendant chain rather than an intersection, and
+ * `css=:is(...)` cannot unite engines, as in
+ * `getByRole('button').or(getByText('Click'))`. So:
  *   - `and` emits `>> internal:and=<json>`; both locators must match the
  *     SAME element.
  *   - `or` emits `>> internal:or=<json>`; matches elements resolved by

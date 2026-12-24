@@ -1,7 +1,5 @@
-// Ported from crates/ferridriver-cli/tests/backends_support/
-// {console_message,web_error,context_events}.rs — ConsoleMessage,
-// pageerror/WebError, and the context/browser lifecycle mirror events.
-// Test titles mirror the original Rust fn names.
+// ConsoleMessage, pageerror/WebError, and the context/browser lifecycle mirror
+// events.
 
 import { test, describe, expect } from '@ferridriver/test';
 import type { BrowserContext, ConsoleMessage, Frame, Page, WebError } from '@ferridriver/test';

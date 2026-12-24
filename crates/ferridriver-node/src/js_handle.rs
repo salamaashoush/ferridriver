@@ -1,7 +1,7 @@
 //! `JSHandle` class -- NAPI binding for `ferridriver::JSHandle`.
 //!
 //! Mirrors Playwright's `JSHandle<T>` interface
-//! (`/tmp/playwright/packages/playwright-core/types/types.d.ts`). The phase-C
+//! (`packages/playwright-core/types/types.d.ts`). The phase-C
 //! surface covers lifecycle — `dispose`, `isDisposed`, `asElement` — which
 //! is enough to prove the per-backend `Runtime.releaseObject` /
 //! `script.disown` / `Op::ReleaseRef` paths end-to-end. Phase D extends this
@@ -45,7 +45,7 @@ impl JSHandle {
 
   /// Release the underlying remote object. Playwright:
   /// `jsHandle.dispose(): Promise<void>`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/jsHandle.ts`).
+  /// (`packages/playwright-core/src/client/jsHandle.ts`).
   ///
   /// Idempotent — calling dispose twice returns successfully the second
   /// time without a second backend round-trip. On protocol failure the
@@ -67,7 +67,7 @@ impl JSHandle {
   /// remote value as a native JS value — `Date`, `RegExp`, `BigInt`,
   /// typed arrays, `NaN` / `±Infinity` / `undefined` / `-0` are
   /// rehydrated to their native forms, matching Playwright's
-  /// `parseResult` (`/tmp/playwright/packages/playwright-core/src/protocol/serializers.ts`).
+  /// `parseResult` (`packages/playwright-core/src/protocol/serializers.ts`).
   #[napi(ts_return_type = "Promise<unknown>")]
   pub async fn json_value(&self) -> Result<crate::serialize_out::Evaluated> {
     let v = self.inner.json_value().await.into_napi()?;

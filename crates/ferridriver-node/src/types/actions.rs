@@ -6,7 +6,7 @@ use super::{Point, f64_to_u64, parse_option};
 
 /// Playwright-parity options for `page.click` / `locator.click` /
 /// `frame.click`. Mirrors `LocatorClickOptions` at
-/// `/tmp/playwright/packages/playwright-core/types/types.d.ts:12986`.
+/// `packages/playwright-core/types/types.d.ts`.
 /// All fields are the Playwright public surface; `noWaitAfter` is
 /// accepted for signature parity but has no effect in ferridriver.
 #[napi(object, object_to_js = false)]
@@ -62,7 +62,7 @@ impl TryFrom<ClickOptions> for ferridriver::options::ClickOptions {
 
 /// Playwright-parity options for `page.dblclick` / `locator.dblclick` /
 /// `frame.dblclick`. Mirrors `LocatorDblClickOptions` at
-/// `/tmp/playwright/packages/playwright-core/types/types.d.ts:13116`.
+/// `packages/playwright-core/types/types.d.ts`.
 /// Identical shape to [`ClickOptions`] minus `clickCount` (forced to 2
 /// at dispatch).
 #[napi(object, object_to_js = false)]
@@ -422,7 +422,7 @@ impl napi::bindgen_prelude::FromNapiValue for NapiSelectOptionInput {
 /// class instances at the NAPI boundary so a handle passed as the
 /// argument surfaces inside the user function as a native page-side
 /// object, mirroring Playwright's `serializeArgument` at
-/// `/tmp/playwright/packages/playwright-core/src/client/jsHandle.ts:91`.
+/// `packages/playwright-core/src/client/jsHandle.ts`.
 ///
 /// Nested handles (inside arrays / plain objects) are not detected in
 /// this pass — top-level handles cover every shipped Playwright test
@@ -431,7 +431,7 @@ impl napi::bindgen_prelude::FromNapiValue for NapiSelectOptionInput {
 /// User-visible `pageFunction` arg on every evaluate method. Accepts
 /// either a JS string or a JS function — matches Playwright's
 /// `String(pageFunction)` + `typeof pageFunction === 'function'` check
-/// (`/tmp/playwright/packages/playwright-core/src/client/frame.ts:196`).
+/// (`packages/playwright-core/src/client/frame.ts`).
 /// The binding extracts the function source via the engine's own
 /// `ToString` (`Function.prototype.toString` for functions), plus an
 /// `is_function` hint so the backend knows whether to invoke-or-evaluate.
@@ -613,7 +613,7 @@ impl From<DispatchEventOptions> for ferridriver::options::DispatchEventOptions {
 
 /// Playwright-parity options for `page.hover` / `locator.hover` /
 /// `frame.hover`. Mirrors `LocatorHoverOptions` at
-/// `/tmp/playwright/packages/playwright-core/types/types.d.ts` under
+/// `packages/playwright-core/types/types.d.ts` under
 /// `hover(options?)`. No `steps` — hover always moves in a single step
 /// in Playwright (steps is a click/dblclick-only field).
 #[napi(object, object_to_js = false)]
@@ -658,7 +658,7 @@ impl TryFrom<HoverOptions> for ferridriver::options::HoverOptions {
 
 /// Playwright-parity options for `page.tap` / `locator.tap` /
 /// `frame.tap`. Mirrors `LocatorTapOptions` at
-/// `/tmp/playwright/packages/playwright-core/types/types.d.ts` under
+/// `packages/playwright-core/types/types.d.ts` under
 /// `tap(options?)`. Explicit struct — distinct from `HoverOptions` so
 /// future tap-only divergence has a home.
 #[napi(object, object_to_js = false)]
@@ -703,7 +703,7 @@ impl TryFrom<TapOptions> for ferridriver::options::TapOptions {
 
 /// Playwright-parity options for `page.dragAndDrop` and `locator.dragTo`.
 /// Mirrors `FrameDragAndDropOptions & TimeoutOptions` at
-/// `/tmp/playwright/packages/playwright-core/types/types.d.ts:2486` (for
+/// `packages/playwright-core/types/types.d.ts` (for
 /// `page.dragAndDrop`) and `:13293` (for `locator.dragTo`). `strict` has
 /// no effect on `locator.dragTo` (the locator already carries strict);
 /// it is meaningful only on `page.dragAndDrop`.

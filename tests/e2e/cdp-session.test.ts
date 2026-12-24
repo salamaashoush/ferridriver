@@ -1,7 +1,5 @@
-// Ported from crates/ferridriver-cli/tests/backends_support/
-// cdp_session.rs — the raw CDPSession surface. Chromium gets a live
-// session (send + events + detach); Firefox/WebKit reject with the
-// typed Unsupported. Test titles mirror the original Rust fn names.
+// The raw CDPSession surface. Chromium gets a live session (send + events +
+// detach); Firefox/WebKit reject with the typed Unsupported.
 
 import { test, describe, expect } from '@ferridriver/test';
 

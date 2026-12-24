@@ -582,7 +582,7 @@ fn serialized_argument_carries_handle_list() {
 // ── Playwright-wire-exact parity spot checks ────────────────────────────
 //
 // Each case mirrors a value Playwright's own `serializeAsCallArgument` in
-// `/tmp/playwright/packages/injected/src/utilityScriptSerializers.ts`
+// `packages/injected/src/utilityScriptSerializers.ts`
 // would produce for the corresponding JS value. If we ever drift from
 // these strings the page-side `parseEvaluationResultValue` would
 // misinterpret the CDP arguments.

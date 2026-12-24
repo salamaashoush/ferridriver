@@ -1,5 +1,5 @@
 /**
- * §2.9 NAPI parity tests for the Dialog lifecycle handle.
+ * NAPI parity tests for the Dialog lifecycle handle.
  *
  * `page.waitForEvent('dialog')` returns a live `Dialog` class instance
  * — `type()`, `message()`, `defaultValue()`, and async
@@ -9,8 +9,7 @@
  * the browser's `javascriptDialogOpening` event — no grace window,
  * no race.
  *
- * Gated to CDP backends here; the Rust integration suite
- * (`tests/backends_support/dialog.rs`) covers CDP + BiDi + WebKit.
+ * Gated to CDP backends here; the specs in `tests/e2e` cover the others.
  */
 import { describe, it, expect, beforeAll, afterAll } from "bun:test";
 import { type Browser, type Page } from "../index.js";
@@ -31,7 +30,7 @@ async function navigateAndDialog(page: Page, html: string) {
 }
 
 for (const backend of BACKENDS) {
-  describe(`[${backend}] Dialog as first-class handle (§2.9)`, () => {
+  describe(`[${backend}] Dialog as first-class handle`, () => {
     let browser: Browser;
     let page: Page;
 

@@ -1,10 +1,9 @@
-// NAPI Rule-9 coverage for `Browser.newContext(options)` —
-// `/tmp/playwright/packages/playwright-core/types/types.d.ts:22229`.
+// NAPI coverage for `Browser.newContext(options)` —
+// `packages/playwright-core/types/types.d.ts`.
 //
 // Each option opens a fresh context, navigates a page, and observes a
-// page-side effect produced ONLY when the option took effect. We
-// follow the same skip matrix as the Rust integration tests:
-// `webkit` skipped because its single-context limitation rejects
+// page-side effect produced ONLY when the option took effect.
+// `webkit` is skipped because its single-context limitation rejects
 // `browser.newContext()` outright.
 
 import { describe, it, expect, beforeAll, afterAll } from "bun:test";

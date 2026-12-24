@@ -96,8 +96,7 @@ fn context_option_errors(
 }
 
 /// Explicit unsupported fields — Firefox `BiDi` lacks these primitives.
-/// Surfacing the gap to the caller (vs. silently dropping) matches
-/// Playwright's Rule-4 "typed Unsupported for real protocol gaps".
+/// The gap is surfaced to the caller rather than silently dropped.
 ///
 /// Each is refused only when it asks for the behaviour the backend
 /// cannot produce.

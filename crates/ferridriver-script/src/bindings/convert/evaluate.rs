@@ -438,7 +438,7 @@ fn handle_backing_to_serialized(
 /// `QuickJS` JS value — `Date` / `RegExp` / `BigInt` / `URL` / `Error` /
 /// typed arrays / `NaN` / `±Infinity` / `undefined` / `-0` all round-trip
 /// as their native JS form. Mirrors Playwright's `parseSerializedValue`
-/// at `/tmp/playwright/packages/playwright-core/src/protocol/serializers.ts:19`.
+/// at `packages/playwright-core/src/protocol/serializers.ts`.
 ///
 /// # Errors
 ///

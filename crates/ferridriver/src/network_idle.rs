@@ -1,5 +1,5 @@
 //! Playwright's `networkidle` lifecycle event
-//! (`/tmp/playwright/packages/playwright-core/src/server/frames.ts`): a
+//! (`packages/playwright-core/src/server/frames.ts`): a
 //! frame goes network-idle once 500ms pass with none of its requests in
 //! flight, and counts as idle when it and every frame under it have. It
 //! fires once per document and stays fired, so

@@ -1075,7 +1075,7 @@ impl InjectedScriptManager {
     // `evaluate_to_element(js, Some(iframe_id))` against an execution
     // context where `window.__fd` is undefined, and every action would
     // fail to resolve. Mirrors Playwright's
-    // `/tmp/playwright/packages/playwright-core/src/server/chromium/crPage.ts`
+    // `packages/playwright-core/src/server/chromium/crPage.ts`
     // injection pattern.
     let src = crate::selectors::lazy_inject_js();
     let engine = prepared_engine(&src, true);

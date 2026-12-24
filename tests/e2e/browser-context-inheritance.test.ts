@@ -1,7 +1,7 @@
 // A context a test makes with `browser.newContext()` starts from the
 // test's own `use` options, key by key, where the call names nothing:
 // Playwright's `runBeforeCreateBrowserContext`
-// (/tmp/playwright/packages/playwright/src/index.ts). Each assertion reads
+// (packages/playwright/src/index.ts). Each assertion reads
 // a page-visible effect that only the inherited option produces.
 
 import { test, describe, expect } from '@ferridriver/test';

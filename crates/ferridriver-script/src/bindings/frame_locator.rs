@@ -2,7 +2,7 @@
 //! [`ferridriver::locator::FrameLocator`].
 //!
 //! Mirrors Playwright's `FrameLocator` interface
-//! (`/tmp/playwright/packages/playwright-core/types/types.d.ts` —
+//! (`packages/playwright-core/types/types.d.ts` —
 //! search `interface FrameLocator`). Construct via `page.frameLocator`,
 //! `frame.frameLocator`, `locator.contentFrame`, or
 //! `locator.frameLocator`.

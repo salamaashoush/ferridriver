@@ -1,8 +1,5 @@
-// Ported from crates/ferridriver-cli/tests/backends_support/
-// {script_locators,accessible_description,aria_snapshot}.rs — locator
-// chains, getBy* engines, frame accessors, waits, uploads, filter(has),
-// normalize/highlight and the accessible-description surface. Test
-// titles mirror the original Rust fn names.
+// Locator chains, getBy* engines, frame accessors, waits, uploads,
+// filter(has), normalize/highlight and the accessible-description surface.
 
 import { test, describe, expect } from '@ferridriver/test';
 import { dataUrl } from './helpers/html';

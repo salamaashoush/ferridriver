@@ -55,7 +55,7 @@ impl CdpPage {
 
   /// Idempotently fire `Page.setInterceptFileChooserDialog({enabled:true})`.
   /// Mirrors Playwright's `_updateFileChooserInterception`
-  /// (`/tmp/playwright/packages/playwright-core/src/server/chromium/crPage.ts:1009`):
+  /// (`packages/playwright-core/src/server/chromium/crPage.ts`):
   /// the CDP command is a no-op until any test path needs file
   /// chooser events, at which point this method is called and the
   /// command fires once. Subsequent calls are no-ops.
@@ -82,7 +82,7 @@ impl CdpPage {
 
   /// Idempotently fire `Browser.setDownloadBehavior` so download
   /// events flow. Mirrors Playwright's per-context download config
-  /// (`/tmp/playwright/packages/playwright-core/src/server/chromium/crBrowser.ts:354`)
+  /// (`packages/playwright-core/src/server/chromium/crBrowser.ts`)
   /// but lazy: not fired until a test path actually needs downloads.
   ///
   /// # Errors
@@ -274,7 +274,7 @@ impl CdpPage {
 
   /// ferridriver's equivalent of Playwright's
   /// `evaluateExpression(context, expr, { returnByValue, isFunction }, ...args)`
-  /// (`/tmp/playwright/packages/playwright-core/src/server/javascript.ts:248`).
+  /// (`packages/playwright-core/src/server/javascript.ts`).
   /// `args` are the variadic positional arguments passed to the user
   /// function after isomorphic serialization — for `page.evaluate(fn, arg)`
   /// that's `[arg]`; for `handle.evaluate(fn, arg)` it's `[handle, arg]`
@@ -553,7 +553,7 @@ impl CdpPage {
     // network. Mirrors Playwright's `frameManager._frameTree` which
     // is seeded from the `Page.getFrameTree` it fires inside
     // `FrameSession._initialize` and then maintained via events
-    // (`/tmp/playwright/packages/playwright-core/src/server/chromium/crPage.ts:495-549`).
+    // (`packages/playwright-core/src/server/chromium/crPage.ts`).
     {
       let mut guard = match self.seeded_frame_tree.lock() {
         Ok(g) => g,

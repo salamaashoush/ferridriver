@@ -1,6 +1,6 @@
 //! `QuickJS` bindings for `ferridriver::network::{Request, Response, WebSocket}`.
 //!
-//! Each wrapper is a thin pass-through to the core type per Rule 1.
+//! Each wrapper is a thin pass-through to the core type.
 //! Method names mirror Playwright's `client/network.ts` exactly so
 //! scripts use the same `request.url()`, `response.body()`,
 //! `webSocket.waitForEvent()` shapes as Playwright tests.

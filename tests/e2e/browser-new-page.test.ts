@@ -1,7 +1,7 @@
 // `browser.newPage()` opens a page in a context of its own, made from
 // the options it is given over the test's `use` options, and closes that
 // context with the page: Playwright's `Browser.newPage`
-// (/tmp/playwright/packages/playwright-core/src/client/browser.ts), whose
+// (packages/playwright-core/src/client/browser.ts), whose
 // page carries `_ownedContext`. Two such pages therefore share no
 // cookies, which is what a spec signing in two people at once relies on.
 

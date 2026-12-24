@@ -1,8 +1,7 @@
 //! NAPI bindings for `ferridriver::network::{Request, Response, WebSocket}`.
 //!
-//! Each class wraps the live core type and forwards every method directly
-//! — Rule 1 (Rust core is the source of truth, NAPI is a thin
-//! delegator). Sync core getters become NAPI getters so JS sees
+//! Each class wraps the live core type and forwards every method to it.
+//! Sync core getters become NAPI getters so JS sees
 //! `request.url` (no parens) only where Playwright also exposes a
 //! getter; everywhere Playwright exposes a method we keep the method
 //! shape so `request.url()` matches the canonical `test.d.ts`.
@@ -325,9 +324,7 @@ impl Request {
   }
 
   /// Mirrors Playwright `request.serviceWorker(): Worker | null`.
-  /// Service-worker request observability is a Tier-2 subsystem
-  /// (`§2.7`); for now we always return `null` (no SW requests are
-  /// surfaced as the originating worker yet).
+  /// Always `null`: no request is surfaced as coming from a service worker.
   #[napi(ts_return_type = "null")]
   pub fn service_worker(&self) -> Null {
     Null

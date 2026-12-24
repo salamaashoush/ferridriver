@@ -1,7 +1,7 @@
 //! `FrameLocator` -- NAPI binding for `ferridriver::locator::FrameLocator`.
 //!
 //! Mirrors Playwright's `FrameLocator` interface
-//! (`/tmp/playwright/packages/playwright-core/types/types.d.ts` —
+//! (`packages/playwright-core/types/types.d.ts` —
 //! search `interface FrameLocator`). A `FrameLocator` is the
 //! `<iframe>` analogue of `Locator`: every getter scoped through a
 //! `FrameLocator` resolves inside the iframe's document.

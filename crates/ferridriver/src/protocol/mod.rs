@@ -1,7 +1,7 @@
 //! Wire-level protocol types shared with Playwright.
 //!
-//! The sub-modules mirror `/tmp/playwright/packages/playwright-core/src/protocol/`
-//! and `/tmp/playwright/packages/protocol/src/channels.d.ts` on the Rust side so
+//! The sub-modules mirror `packages/playwright-core/src/protocol/`
+//! and `packages/protocol/src/channels.d.ts` on the Rust side so
 //! that `page.evaluate(fn, arg)`, `JSHandle`, and `ElementHandle` can round-trip
 //! rich JS values (`NaN` / ±`Infinity` / `Date` / `RegExp` / `URL` / `BigInt` /
 //! `Map` / `Set` / `Error` / typed arrays) across the CDP / `BiDi` / `WebKit`

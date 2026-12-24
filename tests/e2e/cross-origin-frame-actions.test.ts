@@ -3,7 +3,7 @@
 // `frameElement` up to the top document, and a cross-origin frame's
 // `frameElement` cannot be read, so each such boundary adds its
 // `<iframe>`'s content box as Playwright's `crPage._framePosition` does
-// (/tmp/playwright/packages/playwright-core/src/server/chromium/crPage.ts).
+// (packages/playwright-core/src/server/chromium/crPage.ts).
 // `localhost` and `127.0.0.1` are different origins, so the inner
 // documents below are cross-origin to the page.
 

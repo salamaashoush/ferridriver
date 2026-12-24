@@ -52,7 +52,7 @@ pub(crate) fn parse_wait_timeout<'js>(
 ///
 /// serde-based deserialization conflates `undefined` and `null` into a
 /// single `Option::None`, which breaks the Playwright null-disables-the-
-/// override contract. See `/tmp/playwright/packages/playwright-core/types/types.d.ts:2580`
+/// override contract. See `packages/playwright-core/types/types.d.ts`
 /// for the `T | null | undefined` shape we're mirroring.
 pub(crate) fn parse_emulate_media_field<'js>(
   obj: &rquickjs::Object<'js>,
@@ -519,7 +519,7 @@ pub(super) fn parse_audit_options<'js>(
 }
 
 /// `PageScreenshotOptions` surface per
-/// `/tmp/playwright/packages/playwright-core/types/types.d.ts:23280`.
+/// `packages/playwright-core/types/types.d.ts`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct JsScreenshotOptions {

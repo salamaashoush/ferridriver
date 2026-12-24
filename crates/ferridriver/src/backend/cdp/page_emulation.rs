@@ -152,7 +152,7 @@ impl CdpPage {
   /// page. Every protocol command is inlined here — there are no
   /// per-field helper methods. Mirrors Playwright's
   /// `crPage._updateXxx()` family in
-  /// `/tmp/playwright/packages/playwright-core/src/server/chromium/crPage.ts:520`
+  /// `packages/playwright-core/src/server/chromium/crPage.ts`
   /// but folded into one call so `BrowserContext::new_page` dispatches
   /// once and every command ships in parallel via
   /// [`futures::future::join_all`].

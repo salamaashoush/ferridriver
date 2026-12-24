@@ -129,7 +129,7 @@ pub fn is_rich_selector(s: &str) -> bool {
 
 /// Parse a selector string into a Selector AST. Mirrors Playwright's
 /// `parseSelectorString`
-/// (`/tmp/playwright/packages/isomorphic/selectorParser.ts:154`):
+/// (`packages/isomorphic/selectorParser.ts`):
 /// same tokenizer, engine-name detection, `*` capture modifier, and
 /// text/xpath/css auto-detection.
 ///
@@ -252,7 +252,7 @@ pub(super) fn split_by_chain(s: &str) -> Vec<&str> {
 /// `internal:has-not-text` are aliases Playwright emits from
 /// `client/locator.ts` (`filter({ hasText, has, ... })`). They are the
 /// same semantics as the non-prefixed engines on the server side —
-/// see `/tmp/playwright/packages/playwright-core/src/server/selectors.ts:42-43`.
+/// see `packages/playwright-core/src/server/selectors.ts`.
 ///
 /// Names without a dedicated variant that Playwright's injected registry
 /// knows (`injectedScript.ts:214-244`: the `:light` variants,
@@ -312,7 +312,7 @@ fn is_engine_name(name: &str) -> bool {
 
 fn parse_part(selector: &str, s: &str) -> Result<SelectorPart> {
   // Mirrors the `append()` closure of Playwright's `parseSelectorString`
-  // (`/tmp/playwright/packages/isomorphic/selectorParser.ts:160-193`):
+  // (`packages/isomorphic/selectorParser.ts`):
   // an engine-name prefix before `=` wins; then a fully quoted part is
   // the text engine (quotes kept in the body); then `//` (optionally
   // behind opening parentheses) or a leading `..` is xpath; everything

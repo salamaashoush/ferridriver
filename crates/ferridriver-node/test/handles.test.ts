@@ -1,5 +1,5 @@
-// Phase-C JSHandle + ElementHandle lifecycle tests. Rule 9: prove on every
-// backend (cdp-pipe, cdp-raw, webkit) that:
+// JSHandle + ElementHandle lifecycle tests. On every backend (cdp-pipe,
+// cdp-raw, webkit):
 //   - page.querySelector(sel) mints an ElementHandle (or null when the
 //     selector matches no element),
 //   - handle.dispose() latches handle.isDisposed → true,
@@ -13,10 +13,8 @@
 //     protocol-side effect that proves Op::ReleaseRef ran end-to-end.
 //
 // CDP's `Runtime.releaseObject` and BiDi's `script.disown` don't expose
-// a page-side effect the test can observe directly; phase-D will add the
-// use-after-dispose path that fails with "No object with id ..." on CDP
-// and "invalid argument" on BiDi. For now we verify the dispose call
-// completes without error on every backend (the backend error would
+// a page-side effect the test can observe directly, so there the dispose
+// call completing without error is the proof (the backend error would
 // surface synchronously via our `release_handle` dispatch).
 import { describe, it, expect, beforeAll, afterAll } from "bun:test";
 import { type Browser, type Page } from "../index.js";
@@ -194,7 +192,7 @@ for (const backend of BACKENDS) {
       await jh.dispose();
     });
 
-    // ── Phase D: evaluate(fn, arg) + evaluateHandle ──
+    // ── evaluate(fn, arg) + evaluateHandle ──
 
     it("page.evaluate runs fn with primitive arg", async () => {
       const result = await page.evaluate((x: number) => x + 1, 41);
@@ -254,7 +252,7 @@ for (const backend of BACKENDS) {
       await eh!.dispose();
     });
 
-    // ── Phase E: ElementHandle action methods ──
+    // ── ElementHandle action methods ──
 
     it("ElementHandle reads: innerHTML / innerText / textContent / getAttribute", async () => {
       await page.goto(
@@ -416,10 +414,10 @@ for (const backend of BACKENDS) {
       await i!.dispose();
     });
 
-    // ── Disposed-handle error path (kept at the end of E) ──
+    // ── Disposed-handle error path (last, as it disposes handles) ──
 
     it("evaluate on a disposed handle raises", async () => {
-      // Navigate back to the baseline URL — earlier Phase E tests
+      // Navigate back to the baseline URL — the action tests above
       // took the page to various data: URLs without a #primary button.
       await page.goto(testUrl);
       const eh = await page.querySelector("button#primary");

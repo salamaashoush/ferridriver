@@ -1,14 +1,12 @@
-// Ported from crates/ferridriver-cli/tests/backends_support/page_api.rs —
-// the page event emitter (on/once/off/removeAllListeners), retained
+// The page event emitter (on/once/off/removeAllListeners), retained
 // console/pageerror history, waitForTimeout, addScriptTag/addStyleTag,
-// setExtraHTTPHeaders, isEditable, viewportSize, the context()
-// accessor, $eval/$$eval, pause, requestGC, locator.describe, and the
-// TimeoutError shape. Test titles mirror the original Rust fn names.
+// setExtraHTTPHeaders, isEditable, viewportSize, the context() accessor,
+// $eval/$$eval, pause, requestGC, locator.describe, and the TimeoutError
+// shape.
 //
-// Event listeners fire cross-task (a backend tokio task re-enters the
-// script VM), so the event tests yield via real page round-trips
-// (`page.title()`) to let the dispatch task deliver — a synchronous
-// busy-loop would starve it.
+// Event listeners fire cross-task (a backend tokio task re-enters the script
+// VM), so the event tests yield via real page round-trips (`page.title()`) to
+// let the dispatch task deliver — a synchronous busy-loop would starve it.
 
 import { test, describe, expect } from '@ferridriver/test';
 import type { ConsoleMessage, Page } from '@ferridriver/test';

@@ -1,15 +1,15 @@
 /**
- * Tasks 3.15 + 3.16 — locator.getAttribute raw return + locator.waitFor
+ * locator.getAttribute raw return + locator.waitFor
  * attached-vs-visible state split.
  *
- * Playwright signatures (cloned at
- * /tmp/playwright/packages/playwright-core/src/client/locator.ts):
+ * Playwright signatures
+ * (packages/playwright-core/src/client/locator.ts):
  *
  *   locator.getAttribute(name): Promise<null | string>
  *   locator.waitFor({ state?: 'attached' | 'detached' | 'visible' | 'hidden', timeout? }): Promise<void>
  *
  * `attached` resolves on DOM presence alone, `visible` additionally
- * requires computed style to render. Previously the two were conflated.
+ * requires computed style to render.
  */
 import { describe, it, expect, beforeAll, afterAll } from "bun:test";
 import { type Browser, type Page } from "../index.js";

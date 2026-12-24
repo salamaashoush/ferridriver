@@ -433,7 +433,7 @@ impl Page {
   /// parallel load (bun's parallel runner) can land after the
   /// triggering event has already flown. Mirrors
   /// `helper.waitForEvent` in
-  /// `/tmp/playwright/packages/playwright-core/src/server/helper.ts:58`.
+  /// `packages/playwright-core/src/server/helper.ts`.
   #[napi(
     ts_args_type = "urlOrPredicate: string | RegExp | ((response: Response) => boolean | Promise<boolean>), timeoutMs?: number",
     ts_return_type = "Promise<Response>"

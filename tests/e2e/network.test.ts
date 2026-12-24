@@ -1,11 +1,9 @@
-// Ported from crates/ferridriver-cli/tests/backends_support/
-// {network,navigation_response}.rs — Request/Response lifecycle objects
-// (redirect chain, abort/requestfailed, response body, post data,
-// headers, httpVersion), route registration semantics (disposable,
-// times budget, per-page handlers, unroute from sibling wrappers,
-// routeFromHAR, fallback), and navigation responses (goto/reload/
-// history traversal). Test titles mirror the original Rust fn names.
-// All real-origin traffic goes through the fixture server (baseURL).
+// Request/Response lifecycle objects (redirect chain, abort/requestfailed,
+// response body, post data, headers, httpVersion), route registration
+// semantics (disposable, times budget, per-page handlers, unroute from sibling
+// wrappers, routeFromHAR, fallback), and navigation responses (goto/reload/
+// history traversal). All real-origin traffic goes through the fixture server
+// (baseURL).
 
 import { test, describe, expect } from '@ferridriver/test';
 import type { Request, Response } from '@ferridriver/test';

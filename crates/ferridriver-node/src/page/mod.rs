@@ -250,7 +250,7 @@ impl Page {
   }
 
   /// Playwright: `page.video(): null | Video` —
-  /// `/tmp/playwright/packages/playwright-core/types/types.d.ts:4756`.
+  /// `packages/playwright-core/types/types.d.ts`.
   /// Returns a live [`crate::video::Video`] handle when the owning
   /// context was created with `recordVideo`, or `null` otherwise. If a
   /// backend cannot produce the recording, a handle is still returned
@@ -264,7 +264,7 @@ impl Page {
   // ── Element handles ─────────────────────────────────────────────────────
 
   /// Playwright: `page.querySelector(selector): Promise<ElementHandle | null>`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/page.ts`).
+  /// (`packages/playwright-core/src/client/page.ts`).
   #[napi]
   pub async fn query_selector(
     &self,
@@ -280,7 +280,7 @@ impl Page {
     self.dollar_dollar(selector).await
   }
 
-  // ── Frames (sync, Playwright parity — task 3.8) ─────────────────────
+  // ── Frames (sync, Playwright parity) ─────────────────────
 
   /// Main frame of this page. Playwright: `page.mainFrame(): Frame`
   /// (non-null). The frame cache is seeded inside `Page::new` /
@@ -304,8 +304,7 @@ impl Page {
 
   /// Find a frame by name or URL. Mirrors Playwright's
   /// `page.frame(string | { name?, url? }): Frame | null` (sync).
-  /// The URL field is an exact-match string for now; task 3.12 extends
-  /// it to the full `string | RegExp` union.
+  /// The URL field is an exact-match string.
   #[napi(
     ts_args_type = "selector: string | { name?: string | null | undefined; url?: string | null | undefined }",
     ts_return_type = "Frame | null"
@@ -623,7 +622,7 @@ impl Page {
 
   /// Emulate media features. Mirrors Playwright's
   /// `page.emulateMedia(options?: { media, colorScheme, reducedMotion, forcedColors, contrast })`
-  /// per `/tmp/playwright/packages/playwright-core/types/types.d.ts:2580`.
+  /// per `packages/playwright-core/types/types.d.ts`.
   ///
   /// Every field accepts the enum values documented by Playwright, plus
   /// `null` to disable that specific emulation (mirrored in the JS binding
@@ -807,7 +806,7 @@ impl Page {
 
   /// Playwright: `page.viewportSize(): null | { width: number, height:
   /// number }` — a synchronous accessor over the tracked emulated
-  /// viewport (`/tmp/playwright/packages/playwright-core/src/client/page.ts`);
+  /// viewport (`packages/playwright-core/src/client/page.ts`);
   /// `null` when no viewport emulation is applied.
   #[napi(ts_return_type = "{ width: number, height: number } | null")]
   pub fn viewport_size(&self) -> Option<crate::context::NapiViewportSize> {
@@ -828,7 +827,7 @@ impl Page {
   /// Register a JS snippet to run on every new document (main frame and
   /// iframes) before any page script executes. Mirrors Playwright's
   /// `page.addInitScript(script, arg)` — see
-  /// `/tmp/playwright/packages/playwright-core/src/client/page.ts:520`.
+  /// `packages/playwright-core/src/client/page.ts`.
   ///
   /// `script` is one of:
   /// - a `Function` — `.toString()`'d and wrapped as `(fn)(arg)` where `arg`
@@ -895,7 +894,7 @@ impl Page {
   }
 
   /// Playwright: `page.exposeBinding(name, callback)`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/page.ts:371`).
+  /// (`packages/playwright-core/src/client/page.ts`).
   /// Like [`Self::expose_function`], but the callback first receives a
   /// `BindingSource` (the live `{ context, page, frame }`).
   #[napi(

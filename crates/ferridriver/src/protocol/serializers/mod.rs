@@ -1,7 +1,7 @@
 //! Playwright's utility-script tagged-union wire serializer (isomorphic variant).
 //!
 //! Exact Rust mirror of
-//! `/tmp/playwright/packages/injected/src/utilityScriptSerializers.ts`
+//! `packages/injected/src/utilityScriptSerializers.ts`
 //! (which our injected engine ships verbatim under
 //! `crates/ferridriver/src/injected/isomorphic/utilityScriptSerializers.ts`).
 //! Every variant, tag letter, and wire shape matches Playwright byte-for-byte
@@ -127,7 +127,7 @@ pub struct ErrorValue {
 /// Enumeration of the `TypedArray` subclasses the serializer supports.
 /// Encoded as the short string Playwright uses on the wire (e.g. `"i8"`
 /// for `Int8Array`). Matches
-/// `/tmp/playwright/packages/injected/src/utilityScriptSerializers.ts:90`.
+/// `packages/injected/src/utilityScriptSerializers.ts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TypedArrayKind {
   #[serde(rename = "i8")]

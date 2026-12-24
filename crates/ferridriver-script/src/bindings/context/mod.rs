@@ -536,7 +536,7 @@ crate::bindings::macros::qjs_impl! {
   // ── Routing ─────────────────────────────────────────────────────────────
 
   /// Playwright: `browserContext.route(url, handler)` —
-  /// `/tmp/playwright/packages/playwright-core/src/client/browserContext.ts:377`.
+  /// `packages/playwright-core/src/client/browserContext.ts`.
   /// Routes every page in this context (current and future). Mirrors the
   /// `PageJs::route` dispatch: predicate functions register an always-true
   /// core matcher and are evaluated in the JS runtime via the session's
@@ -712,7 +712,7 @@ crate::bindings::macros::qjs_impl! {
   }
 
   /// Playwright: `browserContext.unroute(url, handler?)` —
-  /// `/tmp/playwright/packages/playwright-core/src/client/browserContext.ts:411`.
+  /// `packages/playwright-core/src/client/browserContext.ts`.
   /// A predicate is matched by `===` against the function passed to `route`.
   ///
   /// # Errors
@@ -777,7 +777,7 @@ crate::bindings::macros::qjs_impl! {
   /// Register a JS snippet to run on every new page in this context before
   /// page scripts execute. Mirrors Playwright's
   /// `browserContext.addInitScript(script, arg)` — see
-  /// `/tmp/playwright/packages/playwright-core/src/client/browserContext.ts:356`.
+  /// `packages/playwright-core/src/client/browserContext.ts`.
   /// Accepts `Function | string | { path?, content? }` + optional `arg`
   /// exactly like the NAPI binding.
   ///
@@ -818,7 +818,7 @@ crate::bindings::macros::qjs_impl! {
   // ── Timeouts ──────────────────────────────────────────────────────────────
 
   /// Playwright: `browserContext.setDefaultTimeout(timeout)` —
-  /// `/tmp/playwright/packages/playwright-core/src/client/browserContext.ts:286`.
+  /// `packages/playwright-core/src/client/browserContext.ts`.
   /// Core stores the value behind an `Arc<AtomicU64>` so the setter works
   /// through this shared `&self` handle.
   #[qjs(rename = "setDefaultTimeout")]
@@ -829,7 +829,7 @@ crate::bindings::macros::qjs_impl! {
   }
 
   /// Playwright: `browserContext.setDefaultNavigationTimeout(timeout)` —
-  /// `/tmp/playwright/packages/playwright-core/src/client/browserContext.ts:282`.
+  /// `packages/playwright-core/src/client/browserContext.ts`.
   #[qjs(rename = "setDefaultNavigationTimeout")]
   pub fn set_default_navigation_timeout(&self, timeout: f64) {
     self
@@ -847,7 +847,7 @@ crate::bindings::macros::qjs_impl! {
   }
 
   /// Playwright: `browserContext.browser(): Browser | null` —
-  /// `/tmp/playwright/packages/playwright-core/src/client/browserContext.ts:290`.
+  /// `packages/playwright-core/src/client/browserContext.ts`.
   /// Returns the parent browser, or `null` if the context was not created
   /// from a `Browser`.
   ///
@@ -868,7 +868,7 @@ crate::bindings::macros::qjs_impl! {
   }
 
   /// Playwright: `browserContext.isClosed(): boolean` —
-  /// `/tmp/playwright/packages/playwright-core/src/client/browserContext.ts:298`.
+  /// `packages/playwright-core/src/client/browserContext.ts`.
   #[qjs(rename = "isClosed")]
   #[must_use]
   pub fn is_closed(&self) -> bool {
@@ -906,7 +906,7 @@ crate::bindings::macros::qjs_impl! {
   // ── Page creation ──────────────────────────────────────────────────────
 
   /// Playwright: `browserContext.newPage(options?: { background?: boolean }): Promise<Page>` —
-  /// `/tmp/playwright/packages/playwright-core/types/types.d.ts` (on
+  /// `packages/playwright-core/types/types.d.ts` (on
   /// `BrowserContext`). Opens a new tab in this context; the returned
   /// [`crate::bindings::page::PageJs`] inherits the context's
   /// `recordVideo` configuration (if any) and every other per-context
@@ -937,7 +937,7 @@ crate::bindings::macros::qjs_impl! {
   }
 
   /// Playwright: `browserContext.pages(): Page[]` —
-  /// `/tmp/playwright/packages/playwright-core/src/client/browserContext.ts`.
+  /// `packages/playwright-core/src/client/browserContext.ts`.
   /// The pages open in this context, in the order they were opened.
   ///
   /// # Errors
@@ -998,9 +998,9 @@ crate::bindings::macros::qjs_impl! {
 
   /// Playwright:
   /// `browser.newContext({ recordVideo: { dir, size? } })` —
-  /// `/tmp/playwright/packages/playwright-core/types/types.d.ts:10150`.
-  /// Transitional API: §4.1's `BrowserContextOptions` bag will fold
-  /// this into the full options struct.
+  /// `packages/playwright-core/types/types.d.ts`.
+  /// Call it after `browser.newContext()` and BEFORE `context.newPage()`:
+  /// pages already open do not retroactively record.
   ///
   /// # Errors
   ///
@@ -1037,7 +1037,7 @@ crate::bindings::macros::qjs_impl! {
   // ── Exposed bindings / functions ───────────────────────────────────────
 
   /// Playwright: `browserContext.exposeBinding(name, callback)` —
-  /// `/tmp/playwright/packages/playwright-core/src/client/browserContext.ts:364`.
+  /// `packages/playwright-core/src/client/browserContext.ts`.
   ///
   /// Binds `window[name]` on every page in this context (current +
   /// future). The page-side call routes back into `callback`, invoked
@@ -1074,7 +1074,7 @@ crate::bindings::macros::qjs_impl! {
   }
 
   /// Playwright: `browserContext.exposeFunction(name, callback)` —
-  /// `/tmp/playwright/packages/playwright-core/src/client/browserContext.ts:370`.
+  /// `packages/playwright-core/src/client/browserContext.ts`.
   ///
   /// `exposeFunction` is `exposeBinding` minus the `source` argument:
   /// the callback receives only the spread page-side call args.

@@ -1,5 +1,5 @@
 //! JSON reporter — Playwright's `JSONReport` shape, byte-compatible
-//! with `/tmp/playwright/packages/playwright/src/reporters/json.ts`.
+//! with `packages/playwright/src/reporters/json.ts`.
 //!
 //! `{ config, suites, errors, stats }`, where a suite is a file, a spec
 //! is a test title within it, a test is that spec under one project, and

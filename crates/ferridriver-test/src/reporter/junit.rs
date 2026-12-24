@@ -1,6 +1,6 @@
 //! `JUnit` XML reporter for CI integration.
 //!
-//! Mirrors `/tmp/playwright/packages/playwright/src/reporters/junit.ts`:
+//! Mirrors `packages/playwright/src/reporters/junit.ts`:
 //! one `<testsuite>` per file per project, `<properties>` carrying the
 //! test's annotations (the Xray convention), errors classified into
 //! `<failure>` (an assertion) vs `<error>` (a thrown exception), and

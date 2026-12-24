@@ -1,15 +1,14 @@
 //! `WebError` — live handle for page-side unhandled errors and unhandled promise rejections.
 //!
 //! Mirrors Playwright's client-side `WebError` from
-//! `/tmp/playwright/packages/playwright-core/src/client/webError.ts` and
+//! `packages/playwright-core/src/client/webError.ts` and
 //! the server-side `addPageError` fan-out from
-//! `/tmp/playwright/packages/playwright-core/src/server/page.ts:425`
+//! `packages/playwright-core/src/server/page.ts`
 //! (page-scoped `'pageerror'`) plus
-//! `/tmp/playwright/packages/playwright-core/src/server/browserContext.ts:54`
+//! `packages/playwright-core/src/server/browserContext.ts`
 //! (context-scoped `'weberror'`).
 //!
-//! Replaces the previous `PageEvent::PageError(String)` variant that
-//! leaked a flat message string — Rule 3 violation. A live `WebError`
+//! A live `WebError`
 //! carries `{ name, message, stack }` matching JS `Error`'s shape plus a
 //! weak back-reference to the owning page.
 //!

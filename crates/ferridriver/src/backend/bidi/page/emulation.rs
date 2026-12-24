@@ -182,7 +182,7 @@ impl BidiPage {
   /// Apply a [`crate::options::BrowserContextOptions`] bag to this
   /// page. Every `BiDi` command is inlined — no per-field helpers
   /// remain. Mirrors Playwright's
-  /// `/tmp/playwright/packages/playwright-core/src/server/bidi/bidiBrowser.ts::initialize`
+  /// `packages/playwright-core/src/server/bidi/bidiBrowser.ts::initialize`
   /// sequence. Unsupported fields return a typed error per field
   /// which is aggregated and surfaced to the caller.
   ///

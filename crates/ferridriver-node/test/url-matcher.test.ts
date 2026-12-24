@@ -1,10 +1,10 @@
 /**
- * URL matcher parity (task #6): page.route / page.unroute /
+ * URL matcher parity: page.route / page.unroute /
  * page.waitForUrl / page.waitForRequest / page.waitForResponse all accept
  * the unified UrlMatcher shape — glob string OR { regexSource, regexFlags }.
  *
- * Playwright signature (cloned at
- * /tmp/playwright/packages/playwright-core/src/client/page.ts):
+ * Playwright signature
+ * (packages/playwright-core/src/client/page.ts):
  *
  *   route(url: URLMatch, handler, options?)
  *   waitForURL(url: URLMatch, options?)

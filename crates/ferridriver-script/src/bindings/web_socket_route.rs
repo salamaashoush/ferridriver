@@ -34,7 +34,7 @@ enum WsPumpEvent {
 type WsPumpMsg = (u64, WsPumpEvent);
 
 /// Per-context sender feeding the single WS-callback pump. Sibling of
-/// `PageEventPumpUd`; same rule-1 rationale (a long-lived loop resolving
+/// `PageEventPumpUd`; same rationale (a long-lived loop resolving
 /// plain JS callbacks must stay on the interpreter thread).
 #[derive(JsLifetime)]
 struct WsEventPumpUd(tokio::sync::mpsc::Sender<WsPumpMsg>);
@@ -82,7 +82,7 @@ fn ensure_ws_pump(ctx: &Ctx<'_>) -> tokio::sync::mpsc::Sender<WsPumpMsg> {
 /// under `handler_id`. Shared by `page.routeWebSocket` and
 /// `context.routeWebSocket`.
 ///
-/// The dispatch is a VM-loop job (rule 2 of the re-entry discipline): the
+/// The dispatch is a VM-loop job (see the re-entry discipline on `PageEventPumpUd`): the
 /// loop is always alive, so this works while the VM idles between executes
 /// AND while a script is parked on a host await, and the awaited job blocks
 /// the returned future until the JS handler (where `connectToServer()` /
@@ -162,7 +162,7 @@ fn parse_close(options: &Opt<Value<'_>>) -> (Option<u32>, Option<String>) {
 
 /// Stash a JS message callback and return a core handler that forwards
 /// each message to the interpreter-thread pump (never touches the VM from
-/// the backend thread — rule 3 of the re-entry discipline).
+/// the backend thread — see the re-entry discipline on `PageEventPumpUd`).
 fn make_msg_cb<'js>(
   ctx: &Ctx<'js>,
   cb: Function<'js>,

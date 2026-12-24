@@ -113,7 +113,7 @@ impl CdpPage {
     // but the RTT itself still costs ~1 CDP RTT. Skip it on the
     // common bench shape (back-to-back clicks at the same button).
     // Mirrors Playwright's `_lastPosition` short-circuit in
-    // `/tmp/playwright/packages/playwright-core/src/server/chromium/crInput.ts`
+    // `packages/playwright-core/src/server/chromium/crInput.ts`
     // (Mouse class). The short-circuit is bypassed when `steps > 1`
     // (caller asked for an animated move) or when no prior position
     // is known (first click — must seed cursor in the renderer).
@@ -190,7 +190,7 @@ impl CdpPage {
   /// `touchStart` with a single `TouchPoint { x, y }` immediately followed
   /// by `touchEnd` with an empty `touchPoints` array. Matches Playwright's
   /// `server/chromium/crInput.ts::RawTouchscreenImpl::tap` (commit
-  /// reference: `/tmp/playwright/packages/playwright-core/src/server/chromium/crInput.ts:174`).
+  /// reference: `packages/playwright-core/src/server/chromium/crInput.ts`).
   /// The held modifiers ride on each event so the page sees
   /// `event.shiftKey` etc. as expected.
   ///

@@ -140,7 +140,7 @@ impl BidiPage {
 
     // WebDriver BiDi `browsingContext.navigate` has no `referrer` param —
     // Playwright's own BiDi backend drops it too
-    // (`/tmp/playwright/packages/playwright-core/src/server/bidi/bidiPage.ts::navigateFrame`
+    // (`packages/playwright-core/src/server/bidi/bidiPage.ts::navigateFrame`
     // takes a `referrer` arg and never uses it). The honest BiDi analogue
     // is `network.setExtraHeaders` which we set for the duration of this
     // navigation and reset afterwards so it doesn't leak into subsequent
