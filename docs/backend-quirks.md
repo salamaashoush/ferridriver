@@ -146,10 +146,12 @@ the layer you are about to change.
 - **The VM is single-threaded and is entered only from its own thread.**
   `tokio::spawn` plus `async_with!` from an event callback drives the
   interpreter concurrently with the script's own execution and dies with a
-  silent SIGSEGV (the MCP child exits; tests see a broken pipe). Buffer events
-  through an unbounded mpsc and drain them with a `ctx.spawn` pump on the
-  interpreter thread: `ensure_event_pump` in `bindings/page/callbacks.rs`, and the pump in
-  `bindings/sidecars.rs`.
+  silent SIGSEGV (the MCP child exits; tests see a broken pipe). Send events
+  through a channel to a `ctx.spawn` pump on the interpreter thread. JS
+  listeners have one, in `bindings/listeners.rs`: add an emitter there rather
+  than a pump. `bindings/sidecars.rs` has its own.
+- **A pump never waits for a listener.** One that awaits the next event would
+  keep that event from coming.
 
 ## Event plumbing
 

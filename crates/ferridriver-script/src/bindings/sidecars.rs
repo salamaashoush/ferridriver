@@ -14,8 +14,7 @@
 //! [`rquickjs::Ctx::spawn`] (the same mechanism `setInterval` uses), so it
 //! is only polled by whichever future holds the runtime lock — a long-lived
 //! `tokio::spawn` + per-event `async_with` loop is the shape that crashed
-//! here historically (see the canonical re-entry discipline on
-//! `bindings::page::PageEventPumpUd`). The pump owns a
+//! here historically (see `bindings::listeners`). The pump owns a
 //! `broadcast::Receiver`; for each event it restores the matching listeners
 //! (`Persistent<Function>` in context userdata, keyed by handle/event) and
 //! calls them. The channel is bounded (1024); if a listener falls far enough
