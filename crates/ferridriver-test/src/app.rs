@@ -19,8 +19,10 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use rustc_hash::FxHashMap;
 
+use crate::config::{CliOverrides, ListFormat, TestConfig};
 use crate::exit;
-use crate::model::TestFailure;
+use crate::model::{TestFailure, TestHooks};
+use crate::runner::TestRunner;
 
 type SharedShutdown = Shared<BoxFuture<'static, ()>>;
 
@@ -279,10 +281,77 @@ impl Drop for AppServer {
 ///     Ok::<_, TestFailure>(code)
 /// });
 /// ```
-#[derive(Default)]
 pub struct Harness {
   base_url: Option<String>,
   seeded_fixtures: FxHashMap<String, Arc<dyn Any + Send + Sync>>,
+  suite: Suite,
+}
+
+/// Plans and runs the tests a harness binary holds; answers the exit status.
+type Suite = Box<dyn FnOnce(Box<HarnessRun>) -> BoxFuture<'static, i32> + Send>;
+
+/// What a harness binary's command line and config resolved to.
+pub struct HarnessRun {
+  pub config: TestConfig,
+  pub overrides: CliOverrides,
+  pub list_format: ListFormat,
+  /// `--ignored`.
+  pub ignored_only: bool,
+  /// `--include-ignored`.
+  pub include_ignored: bool,
+  seeded_fixtures: FxHashMap<String, Arc<dyn Any + Send + Sync>>,
+}
+
+impl HarnessRun {
+  /// A run of everything `config` and `overrides` select.
+  #[must_use]
+  pub fn new(config: TestConfig, overrides: CliOverrides) -> Self {
+    Self {
+      list_format: if overrides.list_json {
+        ListFormat::Json
+      } else {
+        ListFormat::Default
+      },
+      config,
+      overrides,
+      ignored_only: false,
+      include_ignored: false,
+      seeded_fixtures: FxHashMap::default(),
+    }
+  }
+
+  /// The runner for this run, with the suite's own global `hooks`.
+  #[must_use]
+  pub fn into_runner(self, hooks: TestHooks) -> TestRunner {
+    let mut runner =
+      TestRunner::with_hooks(self.config, hooks, self.overrides).with_global_fixtures(self.seeded_fixtures);
+    runner.set_list_format(self.list_format);
+    runner.set_ignored_filter(self.ignored_only, self.include_ignored);
+    runner
+  }
+}
+
+impl Default for Harness {
+  fn default() -> Self {
+    Self::for_suite(|run| Box::pin(run_registered_tests(run)))
+  }
+}
+
+/// Run every `#[ferritest]` in this binary.
+async fn run_registered_tests(run: Box<HarnessRun>) -> i32 {
+  // Spawned by `ferridriver test --ui`: stream the plan + reporter
+  // events back to the CLI's UI server over its unix socket.
+  if let Some(sock_path) = std::env::var_os(crate::ui_wire::UI_SOCK_ENV).filter(|v| !v.is_empty()) {
+    return Box::pin(crate::ui_wire::run_harness_ui(
+      sock_path.into(),
+      run.config,
+      run.overrides,
+    ))
+    .await;
+  }
+  let plan = crate::discovery::collect_rust_tests(&run.config);
+  let mut runner = run.into_runner(TestHooks::default());
+  Box::pin(runner.run_with_signals(plan)).await
 }
 
 impl Harness {
@@ -290,6 +359,17 @@ impl Harness {
   #[must_use]
   pub fn new() -> Self {
     Self::default()
+  }
+
+  /// A harness for tests other than the binary's `#[ferritest]` functions,
+  /// as `bdd_main!` has for feature files.
+  #[must_use]
+  pub fn for_suite(suite: impl FnOnce(Box<HarnessRun>) -> BoxFuture<'static, i32> + Send + 'static) -> Self {
+    Self {
+      base_url: None,
+      seeded_fixtures: FxHashMap::default(),
+      suite: Box::new(suite),
+    }
   }
 
   /// Set the default `base_url` for all tests in this run (CLI `--base-url`
@@ -316,8 +396,8 @@ impl Harness {
     self
   }
 
-  /// Parse CLI arguments, resolve configuration, discover all `#[ferritest]`
-  /// tests in this binary, and execute them.
+  /// Parse CLI arguments, resolve configuration, discover this binary's
+  /// tests, and execute them.
   pub async fn run(self) -> std::process::ExitCode {
     crate::logging::init_from_env();
 
@@ -367,19 +447,15 @@ impl Harness {
       crate::config::publish_run_base_url(&url);
     }
 
-    // Spawned by `ferridriver test --ui`: stream the plan + reporter
-    // events back to the CLI's UI server over its unix socket.
-    if let Some(sock_path) = std::env::var_os(crate::ui_wire::UI_SOCK_ENV).filter(|v| !v.is_empty()) {
-      let code = Box::pin(crate::ui_wire::run_harness_ui(sock_path.into(), config, overrides)).await;
-      return to_exit_code(code);
-    }
-
-    let plan = crate::discovery::collect_rust_tests(&config);
-    let mut runner = crate::runner::TestRunner::new(config, overrides).with_global_fixtures(self.seeded_fixtures);
-    runner.set_list_format(parsed.list_format);
-    runner.set_ignored_filter(parsed.ignored_only, parsed.include_ignored);
-    let code = Box::pin(runner.run_with_signals(plan)).await;
-    to_exit_code(code)
+    let run = Box::new(HarnessRun {
+      config,
+      overrides,
+      list_format: parsed.list_format,
+      ignored_only: parsed.ignored_only,
+      include_ignored: parsed.include_ignored,
+      seeded_fixtures: self.seeded_fixtures,
+    });
+    to_exit_code((self.suite)(run).await)
   }
 }
 

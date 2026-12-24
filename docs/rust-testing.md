@@ -65,6 +65,28 @@ binaries run in the same invocation:
 ferridriver rust-test --test e2e --headed --backend cdp-pipe --grep login
 ```
 
+## cargo nextest
+
+`cargo nextest run` works on `main!()` and `bdd_main!()` binaries: each
+test, or scenario, is listed under its own name and gets a process of its
+own. That changes what tests share:
+
+- A serial suite (`#[ferritest_suite(mode = "serial")]`, or a feature
+  tagged `@serial`) is one entry, `checkout_flow (serial)`, and runs whole
+  in one process. Filter by the suite's name, not by a test inside it.
+- Every process launches its own browser and sets up its own `worker` and
+  `global` fixtures and `#[before_all]` hooks. A suite that is mostly
+  short tests on one browser finishes sooner under `cargo test`.
+- `lock` and `serial` hold across the processes, through lock files in
+  `.ferridriver/locks`.
+- A test whose `skip` or `fixme` applies to the configured browser is
+  listed as ignored; `--run-ignored all` runs it.
+- A `[[test.webServer]]` would be started once per test. Start the server
+  outside the run (a nextest setup script) with `reuseExistingServer`, or
+  in the harness on a port of its own.
+- Reporters that write one file, and `--last-failed`, cover one process.
+  Use nextest's own JUnit output.
+
 ## Tests, return types, and fixture parameters
 
 Tests run in the order they are written: a file's tests by source position,
@@ -535,9 +557,9 @@ harnesses, and their browsers).
 
 Notes:
 
-- Cycles always use `cargo test`, never nextest — nextest enumerates
-  binaries via libtest's `--list` protocol, which ferritest harness
-  binaries do not speak (`--runner nextest` is rejected with `--ui`).
+- Cycles always use `cargo test`, never nextest: a cycle follows one
+  connection per harness binary, and nextest starts one process per test
+  (`--runner nextest` is rejected with `--ui`).
 - `--grep` and positional filters conflict with `--ui`; filter in-app.
 - Compile errors show in the terminal that launched `--ui`, not in the
   app; the sidebar keeps its last good state until a cycle compiles.

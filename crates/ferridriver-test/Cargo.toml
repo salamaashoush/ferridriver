@@ -88,8 +88,13 @@ console-subscriber = { workspace = true, optional = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
+ferridriver = { workspace = true, features = ["all-browsers"] }
 axum = { workspace = true }
 tempfile = "3"
+
+[[test]]
+name = "harness"
+harness = false
 
 [[bin]]
 name = "bench-profile"

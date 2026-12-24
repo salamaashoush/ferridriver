@@ -108,6 +108,8 @@ cargo test --test bdd -- -j 4 --tags '@smoke and not @wip'
 
 Tests run headless by default; pass `--headed` to watch execution in a visible browser window.
 
+`cargo nextest run --test bdd` works too: each scenario is a test named `<Feature>::<Scenario>` with a process and a browser of its own, and a `@serial` feature is one test, `<Feature> (serial)`. See [cargo nextest](/test-runner/rust#cargo-nextest) for what separate processes change.
+
 ## Reporters
 
 Ferridriver supports all core test-runner reporters alongside BDD-specific formatters:

@@ -271,10 +271,9 @@ struct CycleSpawner {
 
 impl CycleSpawner {
   fn spawn(&mut self, kind: CycleKind, scope: Option<RunScope>) -> anyhow::Result<Cycle> {
-    // Both cycle kinds run through `cargo test`, never nextest: nextest
-    // enumerates binaries via libtest's `--list --format terse`
-    // protocol, which ferritest harness binaries do not speak — it sees
-    // zero tests and runs nothing.
+    // Both cycle kinds run through `cargo test`, never nextest: a cycle
+    // follows one connection per harness binary, and nextest starts one
+    // process per test.
     let mut cmd = match kind {
       // List cycles pass `-- --list`: libtest binaries in scope print
       // their list instead of running, and harness binaries take the
@@ -502,8 +501,8 @@ fn handle_ui_command(command: UiCommand, cycle: &mut Option<Cycle>, queued: &mut
 pub(crate) async fn run(config: FerridriverConfig, args: cli::RustTestArgs) -> anyhow::Result<()> {
   if matches!(args.runner, Some(cli::TestRunner::Nextest)) {
     anyhow::bail!(
-      "--ui drives ferritest harness binaries through `cargo test`; nextest cannot enumerate \
-       them (it sees zero tests via libtest --list). Drop --runner nextest."
+      "--ui follows one process per harness binary, and nextest starts one per test. \
+       Drop --runner nextest."
     );
   }
   let overrides = super::cli_overrides(&args, cli::TestRunner::Cargo);

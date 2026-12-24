@@ -700,19 +700,7 @@ impl TestRunner {
     }
     if self.overrides.list_only {
       return match self.list_format {
-        crate::config::ListFormat::Terse => match self.list(&plan) {
-          Ok(listed) => match crate::listing::print_terse(&listed, &[]) {
-            Ok(()) => exit::PASSED,
-            Err(e) => {
-              eprintln!("Error: could not write the listing: {e}");
-              exit::INFRASTRUCTURE
-            },
-          },
-          Err(message) => {
-            eprintln!("Error: {message}");
-            exit::USAGE
-          },
-        },
+        crate::config::ListFormat::Terse => self.print_terse_list(&plan),
         _ => self.print_list(&plan),
       };
     }
@@ -882,7 +870,7 @@ impl TestRunner {
       crate::discovery::filter_by_tag(plan, tag);
     }
     if self.ignored_mode == IgnoredMode::OnlyIgnored {
-      crate::discovery::filter_by_ignored(plan);
+      crate::discovery::filter_by_ignored(plan, &self.config.browser);
     }
   }
 
@@ -940,6 +928,15 @@ impl TestRunner {
       Ok(matched) => matched,
       Err(summary) => return summary,
     };
+    // Only the outermost runner: projects run concurrently and share one
+    // output directory, which their orchestrator holds for all of them.
+    let scratch = (!self.suppress_run_boundary).then(|| {
+      crate::scratch::Scratch::enter(
+        &crate::identity::root(&self.config),
+        &self.config.output_dir,
+        self.config.preserve_output == "never",
+      )
+    });
 
     let total_tests = plan.total_tests;
     tracing::debug!(
@@ -1026,11 +1023,8 @@ impl TestRunner {
 
     // The loose trace files were only interesting while their tests were
     // running; the ones worth keeping are zipped into each test's own
-    // output directory by now. Outermost runner only, for the reason
-    // above.
-    if !self.suppress_run_boundary {
-      crate::artifacts::sweep(&self.config.output_dir);
-    }
+    // output directory by now.
+    drop(scratch);
 
     let infrastructure_failed = workers.infrastructure_failed || global_cleanup_failed;
     if emit_boundary {
@@ -1168,7 +1162,7 @@ impl TestRunner {
   }
 
   /// Narrow `plan` to what this run executes, after the `--forbid-only`
-  /// check, and clear what a fresh run starts without.
+  /// check.
   ///
   /// # Errors
   ///
@@ -1199,20 +1193,6 @@ impl TestRunner {
         return Err(refused(exit::USAGE));
       },
     };
-
-    // ── preserve_output: "never" — wipe output_dir at run start ──
-    if self.config.preserve_output == "never" && !self.suppress_run_boundary {
-      let _ = std::fs::remove_dir_all(&self.config.output_dir);
-    }
-
-    // Worker scratch directories are per-run: whatever is left is from a
-    // run that was killed before it could zip its traces. Only the
-    // outermost runner may do this — projects run concurrently and share
-    // one output directory, so a project sweeping here would delete the
-    // trace another project is still writing.
-    if !self.suppress_run_boundary {
-      crate::artifacts::sweep(&self.config.output_dir);
-    }
     Ok(matched_before_shard)
   }
 

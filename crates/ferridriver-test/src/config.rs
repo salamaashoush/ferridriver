@@ -90,7 +90,16 @@ Ferridriver test options:
       --ignore-snapshots   Skip snapshot comparisons
       --video <MODE>       Video mode (off, on, retain-on-failure, on-first-retry)
       --trace <MODE>       Trace mode (off, on, retain-on-failure, on-first-retry)
-      --debug [start|fail] Pause test execution for debugging"
+      --debug [start|fail] Pause test execution for debugging
+
+Feature file options (bdd_main!):
+  -t, --tags <EXPR>        Run scenarios matching a tag expression
+      --dry-run            Match steps without running them
+      --strict, --no-strict Fail (or not) on undefined and pending steps
+      --fail-fast          Stop a scenario run at the first failure
+      --step-timeout <MS>  Per-step timeout in milliseconds
+      --order <ORDER>      Scenario order: defined, random, random:SEED
+      --language <CODE>    Default Gherkin language"
 }
 
 /// `--debug`, `--debug start`, `--debug fail`, or `--debug=start|fail` from a

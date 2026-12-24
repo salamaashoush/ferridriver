@@ -364,7 +364,7 @@ impl Worker {
       }
       repetition = Some(index);
       let locks = item.lock_names();
-      let _held = crate::locks::acquire(locks.iter().map(String::as_str)).await;
+      let _held = crate::locks::acquire(&locks, &crate::identity::root(&self.config)).await;
       match item {
         WorkItem::Single(assignment) => {
           self
@@ -463,7 +463,7 @@ impl Worker {
     let locks: Vec<String> = crate::locks::names(&assignment.test.annotations)
       .map(str::to_string)
       .collect();
-    let _held = crate::locks::acquire(locks.iter().map(String::as_str)).await;
+    let _held = crate::locks::acquire(&locks, &crate::identity::root(&self.config)).await;
 
     let worker_defs = Self::worker_fixture_defs(browser_handle);
     let worker_pool = custom_fixture_pool.child_with_defs(worker_defs, FixtureScope::Worker);
@@ -2040,7 +2040,7 @@ fn hook_title(kind: &str, index: usize, count: usize) -> String {
 }
 
 /// Whether a `skip` or `fixme` annotation applies to this run.
-fn should_skip(test: &crate::model::TestCase, browser_config: &crate::config::BrowserConfig) -> bool {
+pub(crate) fn should_skip(test: &crate::model::TestCase, browser_config: &crate::config::BrowserConfig) -> bool {
   test.annotations.iter().any(|a| match a {
     TestAnnotation::Skip { condition: None, .. } | TestAnnotation::Fixme { condition: None, .. } => true,
     TestAnnotation::Skip {
@@ -2250,7 +2250,7 @@ impl WarmWorker {
     let locks: Vec<String> = crate::locks::names(&assignment.test.annotations)
       .map(str::to_string)
       .collect();
-    let _held = crate::locks::acquire(locks.iter().map(String::as_str)).await;
+    let _held = crate::locks::acquire(&locks, &crate::identity::root(&self.worker.config)).await;
 
     let suite_key = assignment.suite_key.clone();
 

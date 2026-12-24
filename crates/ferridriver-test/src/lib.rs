@@ -57,6 +57,7 @@ pub mod model;
 pub mod reporter;
 pub mod retries;
 pub mod runner;
+pub(crate) mod scratch;
 pub mod server;
 pub mod shard;
 pub mod snapshot;
@@ -90,7 +91,7 @@ pub mod worker;
 pub use ferrijs_test::{artifacts, exit, fixture_graph, git_info, retry, snapshot_path, snapshot_record};
 
 // -- Re-exports --
-pub use app::{AppServer, Harness, ShutdownSignal};
+pub use app::{AppServer, Harness, HarnessRun, ShutdownSignal};
 pub use config::{CliOverrides, ListFormat, ParsedCliArgs, TestConfig, parse_cli_args, parse_common_cli_args};
 pub use context::TestContext;
 pub use discovery::{
@@ -322,11 +323,21 @@ pub fn run_harness() -> std::process::ExitCode {
   run_harness_with(app::Harness::run)
 }
 
-/// Entry point called by `main!(|harness| async move { ... })`. Builds a
-/// multi-threaded Tokio runtime, runs `setup` with a fresh [`Harness`], and
+/// Entry point called by `main!(|harness| async move { ... })`: `setup` with
+/// a harness for the binary's `#[ferritest]` functions.
+pub fn run_harness_with<F, Fut, R>(setup: F) -> std::process::ExitCode
+where
+  F: FnOnce(app::Harness) -> Fut,
+  Fut: std::future::Future<Output = R>,
+  R: IntoExitCode,
+{
+  run_harness_on(app::Harness::new(), setup)
+}
+
+/// Builds a multi-threaded Tokio runtime, runs `setup` with `harness`, and
 /// drains the runtime cleanly before exiting so child browser processes are
 /// reaped.
-pub fn run_harness_with<F, Fut, R>(setup: F) -> std::process::ExitCode
+pub fn run_harness_on<F, Fut, R>(harness: app::Harness, setup: F) -> std::process::ExitCode
 where
   F: FnOnce(app::Harness) -> Fut,
   Fut: std::future::Future<Output = R>,
@@ -342,7 +353,7 @@ where
     },
   };
 
-  let exit_code = rt.block_on(setup(app::Harness::new())).into_exit_code();
+  let exit_code = rt.block_on(setup(harness)).into_exit_code();
 
   // Drain any still-running tasks so that child processes spawned via
   // `tokio::process::Command::kill_on_drop(true)` actually get their `Drop`

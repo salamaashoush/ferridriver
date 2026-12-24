@@ -270,7 +270,11 @@ impl TestRunner {
     // dir before this long-lived server starts producing its own, and
     // scratch directories a killed run left in the output dir.
     ferridriver::trace::sweep_stale_spools();
-    crate::artifacts::sweep(&self.config.output_dir);
+    drop(crate::scratch::Scratch::enter(
+      &crate::identity::root(&self.config),
+      &self.config.output_dir,
+      false,
+    ));
 
     if self.config.trace == crate::tracing::TraceMode::Off {
       Arc::make_mut(&mut self.config).trace = crate::tracing::TraceMode::On;
@@ -395,7 +399,11 @@ impl TestRunner {
       Arc::make_mut(&mut self.config).trace = crate::tracing::TraceMode::On;
     }
     ferridriver::trace::sweep_stale_spools();
-    crate::artifacts::sweep(&self.config.output_dir);
+    drop(crate::scratch::Scratch::enter(
+      &crate::identity::root(&self.config),
+      &self.config.output_dir,
+      false,
+    ));
 
     let root = std::path::absolute(&root).unwrap_or(root);
     let output_dir = std::path::absolute(&self.config.output_dir).unwrap_or_else(|_| self.config.output_dir.clone());

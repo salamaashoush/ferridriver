@@ -15,6 +15,30 @@ use ferridriver_config::FerridriverConfig;
 use crate::cli;
 use crate::ui as term;
 
+/// `cargo test` or `cargo nextest`, with the arguments only one of them has.
+fn runner_command(args: &cli::RustTestArgs, runner: cli::TestRunner) -> std::process::Command {
+  let mut cmd = std::process::Command::new("cargo");
+  match runner {
+    cli::TestRunner::Nextest => {
+      cmd.arg("nextest");
+      cmd.arg(if args.list { "list" } else { "run" });
+      if let Some(profile) = args.profile.as_deref() {
+        cmd.arg("--profile").arg(profile);
+      }
+      if let Some(workers) = args.workers.filter(|_| !args.list) {
+        cmd.arg("--test-threads").arg(workers.to_string());
+      }
+    },
+    cli::TestRunner::Cargo => {
+      cmd.arg("test");
+      if let Some(profile) = args.profile.as_deref() {
+        cmd.env("FERRITEST_PROFILE", profile);
+      }
+    },
+  }
+  cmd
+}
+
 /// Build the underlying cargo command shared by the plain `rust-test` path,
 /// watch mode, and the `--ui` cycle spawner: runner selection, `FERRITEST_*` /
 /// `FERRIDRIVER_*` env exports, and Cargo package/build filters.
@@ -28,22 +52,7 @@ pub(crate) fn build_base_test_command(
   runner: cli::TestRunner,
   include_target_filters: bool,
 ) -> std::process::Command {
-  let mut cmd = std::process::Command::new("cargo");
-  match runner {
-    cli::TestRunner::Nextest => {
-      cmd.arg("nextest");
-      cmd.arg(if args.list { "list" } else { "run" });
-      if let Some(profile) = args.profile.as_deref() {
-        cmd.arg("--profile").arg(profile);
-      }
-    },
-    cli::TestRunner::Cargo => {
-      cmd.arg("test");
-      if let Some(profile) = args.profile.as_deref() {
-        cmd.env("FERRITEST_PROFILE", profile);
-      }
-    },
-  }
+  let mut cmd = runner_command(args, runner);
 
   // Config forwarding so harness binaries resolve the same config file even
   // when Cargo sets their cwd to a workspace member directory.
@@ -148,10 +157,8 @@ fn full_test_command(args: &cli::RustTestArgs, chosen_runner: cli::TestRunner) -
   use std::process::Stdio;
   let mut cmd = base_test_command(args, chosen_runner);
   if let Some(filter) = args.filter.as_deref() {
-    // Under explicit `--runner nextest`, nextest matches positional filters
-    // against binary names for `harness = false` targets; also seed
-    // `FERRITEST_GREP` when `--grep` was not supplied so any matched harness
-    // binary filters individual `#[ferritest]` cases.
+    // nextest lists every binary before it applies the filter; handing the
+    // filter to the harnesses as well keeps those listings short.
     if chosen_runner == cli::TestRunner::Nextest && args.grep.is_none() {
       cmd.env("FERRITEST_GREP", filter);
     }
@@ -265,13 +272,15 @@ fn resolve_test_runner(args: &cli::RustTestArgs, nextest_available: bool) -> cli
   if !nextest_available {
     return cli::TestRunner::Cargo;
   }
-  // `cargo nextest run <filter>` filters `harness = false` targets by binary
-  // name (not individual `#[ferritest]` names), and `cargo nextest list` does
-  // not enumerate individual `#[ferritest]` cases inside `harness = false`
-  // binaries. Prefer `cargo test` when filtering or listing non-lib/bin
-  // targets so `ferridriver rust-test my_test` and
-  // `ferridriver rust-test --test e2e my_test` actually run `my_test`.
+  // nextest starts a process, and so a browser, per test. A filter picks a
+  // few tests out of one harness, which `cargo test` runs on one browser,
+  // and its `--list` prints the harness's own listing.
   if (args.filter.is_some() || args.list) && !args.lib && !args.bins {
+    return cli::TestRunner::Cargo;
+  }
+  // These read or write one file (or terminal) for the whole run, which
+  // the many processes of a nextest run would each replace.
+  if args.last_failed || args.debug.is_some() || !args.reporter.is_empty() {
     return cli::TestRunner::Cargo;
   }
   cli::TestRunner::Nextest
@@ -279,17 +288,7 @@ fn resolve_test_runner(args: &cli::RustTestArgs, nextest_available: bool) -> cli
 
 fn choose_test_runner(args: &cli::RustTestArgs) -> cli::TestRunner {
   let nextest_available = args.runner.is_none() && detect_nextest_available();
-  let chosen = resolve_test_runner(args, nextest_available);
-  if args.runner == Some(cli::TestRunner::Nextest) && args.filter.is_some() && !args.lib && !args.bins {
-    term::stderrln!(
-      "{}",
-      term::warning(
-        "`cargo nextest` matches positional filters against binary names for `harness = false` targets; \
-         use `-g <PATTERN>` or `--runner cargo` to filter individual `#[ferritest]` functions"
-      )
-    );
-  }
-  chosen
+  resolve_test_runner(args, nextest_available)
 }
 
 pub(crate) fn run(args: &cli::RustTestArgs) -> anyhow::Result<()> {
@@ -672,7 +671,7 @@ mod tests {
       Some("my_test")
     );
 
-    // Explicit `--runner nextest` is always respected and also seeds `FERRITEST_GREP`.
+    // Explicit `--runner nextest` is always respected.
     let explicit_nextest = parse_rust_test(&["--runner", "nextest", "--test", "e2e", "my_test"]);
     assert_eq!(resolve_test_runner(&explicit_nextest, true), cli::TestRunner::Nextest);
     let cmd = full_test_command(&explicit_nextest, cli::TestRunner::Nextest);
@@ -681,6 +680,24 @@ mod tests {
       cmd_envs(&cmd).get("FERRITEST_GREP").and_then(Option::as_deref),
       Some("my_test")
     );
+  }
+
+  #[test]
+  fn what_one_process_writes_for_the_whole_run_stays_on_cargo_test() {
+    for flags in [&["--last-failed"][..], &["--debug"], &["--reporter", "html"]] {
+      let args = parse_rust_test(flags);
+      assert_eq!(resolve_test_runner(&args, true), cli::TestRunner::Cargo, "{flags:?}");
+    }
+  }
+
+  #[test]
+  fn workers_bound_the_processes_nextest_starts() {
+    let args = parse_rust_test(&["-j", "2"]);
+    let command = base_test_command(&args, cli::TestRunner::Nextest);
+    assert_eq!(cmd_args(&command), ["nextest", "run", "--test-threads", "2"]);
+    let listing = parse_rust_test(&["-j", "2", "--list"]);
+    let command = base_test_command(&listing, cli::TestRunner::Nextest);
+    assert_eq!(cmd_args(&command), ["nextest", "list"]);
   }
 
   #[test]

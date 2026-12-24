@@ -339,10 +339,16 @@ fn apply_filters(mut plan: TestPlan, _config: &TestConfig) -> TestPlan {
 /// followed by the tags (`common/test.ts::_grepTitleWithTags`),
 /// the libtest/nextest terse name (`suite::name`), and the bare test name
 /// (`name`), so both `--grep` regexes and `cargo test` / `cargo-nextest`
-/// `--exact suite::name` selectors work identically.
+/// `--exact suite::name` selectors work identically. The name a serial suite
+/// is listed under for nextest (`suite (serial)`) selects all of its tests.
 pub fn filter_by_grep(plan: &mut TestPlan, pattern: &str, invert: bool) {
   let is_match = grep_matcher(pattern);
   for suite in &mut plan.suites {
+    let in_group = suite
+      .tests
+      .first()
+      .and_then(|test| crate::listing::serial_group_name(suite.mode, &test.id))
+      .is_some_and(|name| is_match(&name));
     suite.tests.retain(|test| {
       let full = test.id.full_name();
       let mut tagged = full.clone();
@@ -353,7 +359,7 @@ pub fn filter_by_grep(plan: &mut TestPlan, pattern: &str, invert: bool) {
           tagged.push_str(tag);
         }
       }
-      let matched = is_match(&full) || is_match(&tagged) || is_match(&terse) || is_match(&test.id.name);
+      let matched = is_match(&full) || is_match(&tagged) || is_match(&terse) || is_match(&test.id.name) || in_group;
       matched != invert
     });
   }
@@ -361,16 +367,11 @@ pub fn filter_by_grep(plan: &mut TestPlan, pattern: &str, invert: bool) {
   plan.total_tests = plan.suites.iter().map(|s| s.tests.len()).sum();
 }
 
-/// Keep only tests marked as ignored/skipped (`Skip` or `Fixme` annotation),
-/// matching libtest's `--ignored` filter.
-pub fn filter_by_ignored(plan: &mut TestPlan) {
+/// Keep only the tests a run on `browser` skips (`Skip` or `Fixme`, with the
+/// condition, if any, holding), matching libtest's `--ignored` filter.
+pub fn filter_by_ignored(plan: &mut TestPlan, browser: &crate::config::BrowserConfig) {
   for suite in &mut plan.suites {
-    suite.tests.retain(|test| {
-      test
-        .annotations
-        .iter()
-        .any(|a| matches!(a, TestAnnotation::Skip { .. } | TestAnnotation::Fixme { .. }))
-    });
+    suite.tests.retain(|test| crate::worker::should_skip(test, browser));
   }
   plan.suites.retain(|s| !s.tests.is_empty());
   plan.total_tests = plan.suites.iter().map(|s| s.tests.len()).sum();
@@ -753,6 +754,47 @@ mod tests {
     assert!(module_applies_to_suite("my_e2e::auth", "auth::login"));
     assert!(!module_applies_to_suite("my_e2e::auth", "auth_other"));
     assert!(!module_applies_to_suite("my_e2e::auth", "billing::checkout"));
+  }
+
+  #[test]
+  fn a_conditional_skip_is_ignored_only_where_its_condition_holds() {
+    let skip = |condition: Option<&str>| TestAnnotation::Skip {
+      reason: None,
+      condition: condition.map(str::to_string),
+    };
+    let names_on = |browser: &str| {
+      let mut plan = make_plan(
+        vec![
+          dummy_test("runs", vec![]),
+          dummy_test("never", vec![skip(None)]),
+          dummy_test("not_on_webkit", vec![skip(Some("webkit"))]),
+        ],
+        vec![],
+      );
+      let browser = crate::config::BrowserConfig {
+        browser: browser.into(),
+        ..Default::default()
+      };
+      filter_by_ignored(&mut plan, &browser);
+      plan.suites[0]
+        .tests
+        .iter()
+        .map(|t| t.id.name.clone())
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(names_on("chromium"), ["never"]);
+    assert_eq!(names_on("webkit"), ["never", "not_on_webkit"]);
+  }
+
+  #[test]
+  fn a_serial_suites_name_selects_all_of_its_tests() {
+    let mut plan = make_plan(vec![dummy_test("adds", vec![]), dummy_test("pays", vec![])], vec![]);
+    let mut parallel = plan.clone();
+    plan.suites[0].mode = crate::model::SuiteMode::Serial;
+    filter_by_grep(&mut plan, r"^(?:suite \(serial\))$", false);
+    assert_eq!(plan.total_tests, 2);
+    filter_by_grep(&mut parallel, r"^(?:suite \(serial\))$", false);
+    assert_eq!(parallel.total_tests, 0);
   }
 
   #[test]

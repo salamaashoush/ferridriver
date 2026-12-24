@@ -203,11 +203,6 @@ impl TestRunner {
     }
     let projects = self.config.projects.clone();
 
-    // Projects share one output directory and run concurrently, so the
-    // scratch directories are swept here, around all of them, rather than
-    // by each project's own run.
-    crate::artifacts::sweep(&self.config.output_dir);
-
     let (scheduled, cli_teardown_idx) = match self.scheduled_projects() {
       Ok(scheduled) => scheduled,
       Err(e) => {
@@ -241,6 +236,7 @@ impl TestRunner {
         };
       },
     };
+    let scratch = self.enter_scratch(planning.merged.values());
     let total_tests = planning.total_tests;
     if total_tests == 0 && planning.matched_before_shard == 0 && !self.pass_with_no_tests() {
       if let Some(mgr) = web_server_manager {
@@ -310,7 +306,7 @@ impl TestRunner {
     }
 
     // Every project is finished with its scratch directory now.
-    crate::artifacts::sweep(&self.config.output_dir);
+    drop(scratch);
 
     if self.run_stop.is_requested() {
       agg.exit_code = exit::worst(agg.exit_code, exit::INTERRUPTED);
@@ -672,14 +668,6 @@ impl TestRunner {
       plans.insert(idx, p);
     }
 
-    let output_dirs: std::collections::BTreeSet<_> = merged
-      .values()
-      .filter(|config| config.preserve_output == "never")
-      .map(|config| &config.output_dir)
-      .collect();
-    for output_dir in output_dirs {
-      let _ = std::fs::remove_dir_all(output_dir);
-    }
     Ok((
       ProjectPlanning {
         merged,
@@ -860,6 +848,48 @@ impl TestRunner {
           eprintln!("Error: could not write the listing: {e}");
           exit::INFRASTRUCTURE
         },
+      },
+      Err(message) => {
+        eprintln!("Error: {message}");
+        exit::USAGE
+      },
+    }
+  }
+
+  /// Claim every output directory the run writes into, for all of its
+  /// projects: they run concurrently, so none of them may sweep.
+  fn enter_scratch<'a>(&self, projects: impl Iterator<Item = &'a Arc<TestConfig>>) -> Vec<crate::scratch::Scratch> {
+    let mut dirs = std::collections::BTreeMap::from([(&self.config.output_dir, false)]);
+    for project in projects {
+      *dirs.entry(&project.output_dir).or_default() |= project.preserve_output == "never";
+    }
+    let root = crate::identity::root(&self.config);
+    dirs
+      .into_iter()
+      .map(|(dir, wipe)| crate::scratch::Scratch::enter(&root, dir, wipe))
+      .collect()
+  }
+
+  /// `--list --format terse`: the libtest listing `cargo nextest` reads.
+  ///
+  /// Under `--ignored` a name is printed only when a plain run would run
+  /// nothing under it: nextest skips a name listed there altogether, and
+  /// one name can stand for a test in several projects or a serial suite.
+  #[must_use]
+  pub fn print_terse_list(&self, plan: &TestPlan) -> i32 {
+    let mut everything = self.with_run_options(Arc::clone(&self.config), self.overrides.clone());
+    everything.ignored_mode = super::IgnoredMode::IncludeIgnored;
+    let listed = self.list(plan).and_then(|listed| Ok((listed, everything.list(plan)?)));
+    match listed {
+      Ok((listed, all)) => {
+        let names = crate::listing::terse_names(&listed, &all, crate::locks::under_nextest());
+        match crate::listing::print_terse(&names) {
+          Ok(()) => exit::PASSED,
+          Err(e) => {
+            eprintln!("Error: could not write the listing: {e}");
+            exit::INFRASTRUCTURE
+          },
+        }
       },
       Err(message) => {
         eprintln!("Error: {message}");

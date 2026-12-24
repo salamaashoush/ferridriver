@@ -35,7 +35,7 @@
 //! ferridriver_bdd::bdd_main!();
 //! ```
 //!
-//! Then run: `cargo run -- features/**/*.feature --tags "@smoke"`
+//! Then run: `cargo test --test bdd -- --tags "@smoke"`
 
 // Allow the proc macros to reference `ferridriver_bdd::` paths within this crate.
 extern crate self as ferridriver_bdd;
@@ -47,6 +47,8 @@ pub use ferridriver_bdd_macros::{after, before, given, param_type, step, then, w
 // work in downstream crates without an explicit direct dependency on `ferridriver`.
 pub use ferridriver::FerriError;
 pub use inventory;
+
+use ferridriver_test::{Harness, HarnessRun};
 
 pub use crate::snippet::SnippetStyle;
 pub use crate::step::FromStepParam;
@@ -135,32 +137,7 @@ macro_rules! bdd_main {
 /// retries, sharding, and reporter support. Returns the run's exit status
 /// for `main` to hand back to the process.
 pub fn run_bdd_harness() -> std::process::ExitCode {
-  ferridriver_test::logging::init_from_env();
-
-  let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
-    Ok(rt) => rt,
-    Err(e) => {
-      eprintln!("failed to build tokio runtime: {e}");
-      return std::process::ExitCode::FAILURE;
-    },
-  };
-
-  let exit_code = rt.block_on(async {
-    let overrides = ferridriver_test::parse_common_cli_args();
-    match ferridriver_test::config::resolve_config(&overrides) {
-      Ok(config) => run_bdd_with(config, overrides).await,
-      Err(e) => {
-        eprintln!("config error: {e}");
-        ferridriver_test::exit::FAILED
-      },
-    }
-  });
-
-  // Browser children are `kill_on_drop`; shutting the runtime down runs
-  // those drops before the process exits.
-  rt.shutdown_timeout(std::time::Duration::from_secs(5));
-
-  u8::try_from(exit_code).map_or(std::process::ExitCode::FAILURE, std::process::ExitCode::from)
+  ferridriver_test::run_harness_on(Harness::for_suite(|run| Box::pin(run_bdd(run))), Harness::run)
 }
 
 /// Run BDD scenarios against a pre-resolved `TestConfig` and `CliOverrides`.
@@ -175,16 +152,14 @@ pub fn run_bdd_with(
   config: ferridriver_test::config::TestConfig,
   overrides: ferridriver_test::config::CliOverrides,
 ) -> impl std::future::Future<Output = i32> {
-  // Boxed before a future captures them: held by value, the two configs
+  // Boxed before a future captures it: held by value, the two configs
   // would sit in the run's future state twice, for the whole run.
-  run_bdd(Box::new(config), Box::new(overrides))
+  run_bdd(Box::new(HarnessRun::new(config, overrides)))
 }
 
-async fn run_bdd(
-  mut config: Box<ferridriver_test::config::TestConfig>,
-  overrides: Box<ferridriver_test::config::CliOverrides>,
-) -> i32 {
-  if let Err(code) = apply_bdd_overrides(&mut config, &overrides) {
+async fn run_bdd(mut run: Box<HarnessRun>) -> i32 {
+  let HarnessRun { config, overrides, .. } = &mut *run;
+  if let Err(code) = apply_bdd_overrides(config, overrides) {
     return code;
   }
 
@@ -197,15 +172,15 @@ async fn run_bdd(
   } else {
     overrides.bdd_steps.clone()
   };
-  let extensions = extension_specs(&overrides);
+  let extensions = extension_specs(overrides);
 
   config.has_bdd = true;
 
   if overrides.ui || overrides.watch {
-    return run_bdd_watch(config, overrides, js_globs, extensions).await;
+    return run_bdd_watch(run, js_globs, extensions).await;
   }
 
-  let plans = match build_bdd_plans(&config, &js_globs, &extensions, None).await {
+  let plans = match build_bdd_plans(config, &js_globs, &extensions, None).await {
     Ok(built) => built,
     Err(e) => {
       eprintln!("{e}");
@@ -224,21 +199,19 @@ async fn run_bdd(
 
   let strict = config.strict;
   let list_only = overrides.list_only;
-  let list_json = overrides.list_json;
-  // Boxed for the same reason as the configs it is built from.
-  let hooks = match crate::js::global_hooks(&config).await {
+  let hooks = match crate::js::global_hooks(config).await {
     Ok(hooks) => hooks,
     Err(e) => {
       eprintln!("Error: {}", e.message);
       return 1;
     },
   };
-  let mut runner = Box::new(ferridriver_test::runner::TestRunner::with_hooks(
-    *config, hooks, *overrides,
-  ));
+  let list_format = run.list_format;
+  // Boxed for the same reason as the run it is built from.
+  let mut runner = Box::new(run.into_runner(hooks));
   runner.set_project_plans(project_plans);
   if list_only {
-    return list_scenarios(&runner, &plan, &issues, strict, list_json);
+    return list_scenarios(&runner, &plan, &issues, strict, list_format);
   }
   let code = runner.run_with_signals(plan).await;
   js::teardown_worker_sessions().await;
@@ -338,15 +311,14 @@ fn extension_specs(overrides: &ferridriver_test::config::CliOverrides) -> Vec<fe
 /// edits take effect without restarting. UI mode wins when both flags
 /// are passed.
 async fn run_bdd_watch(
-  config: Box<ferridriver_test::config::TestConfig>,
-  overrides: Box<ferridriver_test::config::CliOverrides>,
+  run: Box<HarnessRun>,
   js_globs: Vec<String>,
   extensions: Vec<ferridriver_script::ExtensionSpec>,
 ) -> i32 {
-  let ui_mode = overrides.ui;
-  let ui_port = overrides.ui_port;
+  let ui_mode = run.overrides.ui;
+  let ui_port = run.overrides.ui_port;
   let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-  let factory_config = (*config).clone();
+  let factory_config = run.config.clone();
   let factory: ferridriver_test::runner::WatchPlanFactory = Box::new(move |changed| {
     let config = factory_config.clone();
     let js_globs = js_globs.clone();
@@ -365,16 +337,14 @@ async fn run_bdd_watch(
       }
     })
   });
-  let hooks = match crate::js::global_hooks(&config).await {
+  let hooks = match crate::js::global_hooks(&run.config).await {
     Ok(hooks) => hooks,
     Err(e) => {
       eprintln!("Error: {}", e.message);
       return 1;
     },
   };
-  let mut runner = Box::new(ferridriver_test::runner::TestRunner::with_hooks(
-    *config, hooks, *overrides,
-  ));
+  let mut runner = Box::new(run.into_runner(hooks));
   let code = if ui_mode {
     runner.run_test_server(factory, cwd, None, ui_port).await
   } else {
@@ -389,14 +359,25 @@ async fn run_bdd_watch(
 /// `bdd --list`: the scenarios a run would execute, each with the steps no
 /// definition matches (or several do). Exits non-zero when a run would
 /// fail on them: any ambiguous step, or an undefined one under `--strict`.
+/// The terse listing carries names only: nextest gives up on the whole
+/// workspace when one binary fails to list, and the scenario fails anyway.
 fn list_scenarios(
   runner: &ferridriver_test::runner::TestRunner,
   plan: &ferridriver_test::model::TestPlan,
   issues: &dry_run::StepIssues,
   strict: bool,
-  json: bool,
+  format: ferridriver_test::ListFormat,
 ) -> i32 {
   use ferridriver_test::exit;
+  if format == ferridriver_test::ListFormat::Terse {
+    return match runner.validate_selection(plan) {
+      Ok(()) => runner.print_terse_list(plan),
+      Err(message) => {
+        eprintln!("Error: {message}");
+        exit::USAGE
+      },
+    };
+  }
   let mut listed = match runner.validate_selection(plan).and_then(|()| runner.list(plan)) {
     Ok(listed) => listed,
     Err(message) => {
@@ -421,7 +402,7 @@ fn list_scenarios(
     }
     test.record.step_issues.clone_from(found);
   }
-  if let Err(e) = ferridriver_test::listing::print(&listed, &errors, json) {
+  if let Err(e) = ferridriver_test::listing::print(&listed, &errors, format == ferridriver_test::ListFormat::Json) {
     eprintln!("Error: could not write the listing: {e}");
     return exit::INFRASTRUCTURE;
   }

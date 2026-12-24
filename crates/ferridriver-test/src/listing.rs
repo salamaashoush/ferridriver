@@ -11,7 +11,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::config::TestConfig;
-use crate::model::{ExpectedStatus, TestAnnotation, TestId, TestPlan};
+use crate::model::{ExpectedStatus, SuiteMode, TestAnnotation, TestId, TestPlan};
 
 /// Bumped when a field changes meaning or disappears; new fields do not
 /// bump it.
@@ -98,6 +98,8 @@ pub struct ListReport {
 #[derive(Debug, Clone)]
 pub struct ListedTest {
   pub id: TestId,
+  /// What nextest runs in this test's place: its serial suite.
+  pub serial_group: Option<String>,
   pub record: ListRecord,
 }
 
@@ -134,6 +136,7 @@ pub fn list_plan(plan: &TestPlan, project: &str, config: &TestConfig) -> Vec<Lis
         .map_or(config.timeout, |t| u64::try_from(t.as_millis()).unwrap_or(u64::MAX));
       listed.push(ListedTest {
         id: test.id.clone(),
+        serial_group: serial_group_name(suite.mode, &test.id),
         record: ListRecord {
           stable_id: test.id.stable_id(project),
           project: project.to_string(),
@@ -207,40 +210,55 @@ pub fn terse_name(id: &TestId) -> String {
   }
 }
 
-/// Print the listing in libtest / `cargo-nextest` terse format:
-/// `<suite>::<name>: test` (or `<name>: test`) with NO footer.
+/// The one name nextest runs a serial suite by, `None` for a test that
+/// schedules on its own. nextest gives every listed name a process of its
+/// own, and tests that build on each other have to share one.
+#[must_use]
+pub fn serial_group_name(mode: SuiteMode, id: &TestId) -> Option<String> {
+  let suite = id.suite.as_deref().filter(|suite| !suite.is_empty())?;
+  (mode == SuiteMode::Serial).then(|| format!("{suite} (serial)"))
+}
+
+/// The names of a terse listing, each once: `listed` is what the listing
+/// selected and `all` the same selection with nothing left out for being
+/// ignored or not. A name is dropped when it also stands for a test of
+/// `all` that `listed` lacks. `group_serial` names serial suites whole.
+#[must_use]
+pub fn terse_names(listed: &[ListedTest], all: &[ListedTest], group_serial: bool) -> Vec<String> {
+  let name = |test: &ListedTest| match &test.serial_group {
+    Some(group) if group_serial => group.clone(),
+    _ => terse_name(&test.id),
+  };
+  let mut missing: rustc_hash::FxHashMap<String, usize> = rustc_hash::FxHashMap::default();
+  for test in all {
+    *missing.entry(name(test)).or_default() += 1;
+  }
+  let mut names: Vec<String> = Vec::new();
+  for test in listed {
+    let name = name(test);
+    match missing.get_mut(&name) {
+      Some(count) => *count = count.saturating_sub(1),
+      None => continue,
+    }
+    names.push(name);
+  }
+  let mut seen = rustc_hash::FxHashSet::default();
+  names.retain(|name| missing.get(name) == Some(&0) && seen.insert(name.clone()));
+  names
+}
+
+/// Print names in libtest's terse format, `<name>: test` with no footer.
 ///
 /// # Errors
 ///
 /// Returns the error when stdout cannot be written.
-pub fn print_terse(listed: &[ListedTest], errors: &[ListError]) -> std::io::Result<()> {
+pub fn print_terse(names: &[String]) -> std::io::Result<()> {
   use std::io::Write as _;
   let mut out = std::io::stdout().lock();
-  for test in listed {
-    writeln!(out, "{}: test", terse_name(&test.id))?;
+  for name in names {
+    writeln!(out, "{name}: test")?;
   }
-  out.flush()?;
-  for error in errors {
-    eprintln!("Error: {}", error.message);
-  }
-  Ok(())
-}
-
-/// Print the listing in the requested [`crate::config::ListFormat`].
-///
-/// # Errors
-///
-/// Returns the error when stdout cannot be written or JSON serialization fails.
-pub fn print_with_format(
-  listed: &[ListedTest],
-  errors: &[ListError],
-  format: crate::config::ListFormat,
-) -> std::io::Result<()> {
-  match format {
-    crate::config::ListFormat::Default => print(listed, errors, false),
-    crate::config::ListFormat::Json => print(listed, errors, true),
-    crate::config::ListFormat::Terse => print_terse(listed, errors),
-  }
+  out.flush()
 }
 
 /// Print the listing: the JSON document on stdout, or the text form, one
@@ -284,7 +302,7 @@ pub fn print(listed: &[ListedTest], errors: &[ListError], json: bool) -> std::io
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::model::{Hooks, SuiteMode, TestCase, TestSuite};
+  use crate::model::{Hooks, TestCase, TestSuite};
 
   fn case(name: &str, line: usize, annotations: Vec<TestAnnotation>) -> TestCase {
     TestCase {
@@ -359,6 +377,62 @@ mod tests {
     assert_eq!(json["tests"][0]["groupKey"], "[chromium] tests/cart.spec.ts > checkout");
     assert_eq!(json["tests"][0]["line"], 12);
     assert!(json["tests"][0].get("stepIssues").is_none());
+  }
+
+  fn listed(suite: &str, name: &str, serial: bool) -> ListedTest {
+    let id = TestId {
+      suite: Some(suite.into()),
+      name: name.into(),
+      ..TestId::default()
+    };
+    let mode = if serial { SuiteMode::Serial } else { SuiteMode::Parallel };
+    ListedTest {
+      serial_group: serial_group_name(mode, &id),
+      id,
+      record: ListRecord {
+        stable_id: String::new(),
+        project: String::new(),
+        file: String::new(),
+        line: None,
+        column: None,
+        title_path: Vec::new(),
+        tags: Vec::new(),
+        annotations: Vec::new(),
+        retries: 0,
+        timeout: 0,
+        group_key: None,
+        repeat_each_index: 0,
+        step_issues: Vec::new(),
+      },
+    }
+  }
+
+  #[test]
+  fn a_serial_suite_is_one_name_only_when_grouped() {
+    let all = [
+      listed("cart", "adds", true),
+      listed("cart", "pays", true),
+      listed("home", "opens", false),
+    ];
+    assert_eq!(terse_names(&all, &all, true), ["cart (serial)", "home::opens"]);
+    assert_eq!(
+      terse_names(&all, &all, false),
+      ["cart::adds", "cart::pays", "home::opens"]
+    );
+  }
+
+  #[test]
+  fn an_ignored_listing_leaves_out_names_that_still_run_something() {
+    let all = [
+      // One test in two projects, skipped in only one of them.
+      listed("home", "opens", false),
+      listed("home", "opens", false),
+      listed("home", "closes", false),
+      listed("cart", "adds", true),
+      listed("cart", "pays", true),
+    ];
+    let ignored = [all[0].clone(), all[2].clone(), all[3].clone()];
+    assert_eq!(terse_names(&ignored, &all, true), ["home::closes"]);
   }
 
   #[test]

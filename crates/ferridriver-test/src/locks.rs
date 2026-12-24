@@ -9,8 +9,15 @@
 //!   preventing any other test from starting until it completes.
 //! - Lock ordering is strictly `barrier` first, then named locks in sorted
 //!   order, so combining `"-exclusive-"` with named locks cannot deadlock.
+//!
+//! `cargo nextest` gives every test a process of its own, where neither the
+//! barrier nor the table is shared; there the same locks are also taken as
+//! file locks under the config root, in the same order.
 
+use std::fs::File;
+use std::path::Path;
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
@@ -29,8 +36,21 @@ enum BarrierGuard {
 /// The locks held for one piece of work; dropping it releases the named locks
 /// first and then the barrier guard.
 pub struct Held {
+  files: Vec<File>,
   _named: ferrijs_test::locks::Held,
   _barrier: BarrierGuard,
+}
+
+impl Drop for Held {
+  fn drop(&mut self) {
+    // Closing a file is not enough: a child process being started holds a
+    // copy of it, and the lock with it, until it executes its program.
+    for file in &self.files {
+      if let Err(error) = file.unlock() {
+        tracing::debug!(target: "ferridriver::runner", "a test lock stays held: {error}");
+      }
+    }
+  }
 }
 
 /// Coordinates the global exclusive barrier paired with named locks.
@@ -74,6 +94,7 @@ impl LockBarrier {
     };
     let held_regular = ferrijs_test::locks::acquire(regular.into_iter()).await;
     Held {
+      files: Vec::new(),
       _named: held_regular,
       _barrier: barrier,
     }
@@ -81,17 +102,99 @@ impl LockBarrier {
 }
 
 /// Acquire every lock in `names` against the process-wide barrier and named
-/// lock table.
-pub async fn acquire<'a>(names: impl Iterator<Item = &'a str>) -> Held {
-  GLOBAL_BARRIER.acquire(names).await
+/// lock table, and under nextest against the run's other processes, through
+/// files under `root`.
+pub(crate) async fn acquire(names: &[String], root: &Path) -> Held {
+  let mut held = GLOBAL_BARRIER.acquire(names.iter().map(String::as_str)).await;
+  if under_nextest() {
+    match acquire_files(names, root).await {
+      Ok(files) => held.files = files,
+      Err(error) => {
+        tracing::error!(target: "ferridriver::runner", "test locks do not reach other processes: {error}");
+      },
+    }
+  }
+  held
+}
+
+/// Whether `cargo nextest` started this process, for one listing or one
+/// test of many.
+pub(crate) fn under_nextest() -> bool {
+  std::env::var_os("NEXTEST").is_some_and(|value| value == "1")
+}
+
+/// The lock file `name` stands for under `root`, created when missing and
+/// never removed: a lock on a deleted file excludes nobody.
+pub(crate) fn lock_file(root: &Path, name: &str) -> std::io::Result<File> {
+  let dir = root.join(".ferridriver").join("locks");
+  std::fs::create_dir_all(&dir)?;
+  File::options()
+    .create(true)
+    .truncate(false)
+    .write(true)
+    .open(dir.join(crate::identity::sha1_hex(name.as_bytes())))
+}
+
+async fn acquire_files(names: &[String], root: &Path) -> std::io::Result<Vec<File>> {
+  let exclusive = names.iter().any(|name| name == EXCLUSIVE_LOCK);
+  let mut others: Vec<&str> = names
+    .iter()
+    .map(String::as_str)
+    .filter(|name| *name != EXCLUSIVE_LOCK)
+    .collect();
+  others.sort_unstable();
+  others.dedup();
+
+  let mut held = Vec::with_capacity(others.len() + 1);
+  held.push(wait_for(lock_file(root, EXCLUSIVE_LOCK)?, exclusive).await?);
+  for name in others {
+    held.push(wait_for(lock_file(root, name)?, true).await?);
+  }
+  Ok(held)
+}
+
+/// Polled, so that dropping the future gives up the wait; a thread blocked
+/// in the lock call could not be cancelled.
+async fn wait_for(file: File, exclusive: bool) -> std::io::Result<File> {
+  loop {
+    let attempt = if exclusive {
+      file.try_lock()
+    } else {
+      file.try_lock_shared()
+    };
+    match attempt {
+      Ok(()) => return Ok(file),
+      Err(std::fs::TryLockError::WouldBlock) => tokio::time::sleep(Duration::from_millis(25)).await,
+      Err(std::fs::TryLockError::Error(error)) => return Err(error),
+    }
+  }
 }
 
 #[cfg(test)]
 mod tests {
   use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-  use std::time::Duration;
 
   use super::*;
+
+  #[tokio::test]
+  async fn file_locks_hold_off_the_same_name_and_the_exclusive_lock() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let named = |name: &str| vec![name.to_string()];
+    let (db, mail, exclusive) = (named("db"), named("mail"), named(EXCLUSIVE_LOCK));
+
+    let first = acquire_files(&db, root.path()).await.expect("free lock");
+    let other = acquire_files(&mail, root.path()).await.expect("another name");
+    let mut same = Box::pin(acquire_files(&db, root.path()));
+    let mut alone = Box::pin(acquire_files(&exclusive, root.path()));
+    assert!(futures::poll!(&mut same).is_pending());
+    assert!(futures::poll!(&mut alone).is_pending());
+
+    drop(first);
+    drop(same.await.expect("released"));
+    assert!(futures::poll!(&mut alone).is_pending(), "`mail` still runs");
+    drop(other);
+    alone.await.expect("nothing else runs");
+  }
 
   #[tokio::test]
   async fn normal_tests_run_in_parallel_while_exclusive_never_overlaps() {

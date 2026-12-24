@@ -224,6 +224,28 @@ Tests run headless by default; pass `--headed` to watch them in a window. The ha
 Pass `ferridriver rust-test --test e2e --debug` (or `--debug=fail`) to pause the test in place and publish its live browser as a [named session](/scripting/named-sessions) so you can step through actions or inspect DOM state interactively. Using `--debug` or `--debug=fail` in a Rust test harness requires adding `ferridriver-script` to `[dev-dependencies]` and linking it in your test file with `use ferridriver_script as _;`.
 :::
 
+### cargo nextest
+
+`cargo nextest run` works on `main!()` and `bdd_main!()` binaries: each
+test, or scenario, is listed under its own name and gets a process of its
+own. That changes what tests share:
+
+- A serial suite (`#[ferritest_suite(mode = "serial")]`, or a feature
+  tagged `@serial`) is one entry, `checkout_flow (serial)`, and runs whole
+  in one process. Filter by the suite's name, not by a test inside it.
+- Every process launches its own browser and sets up its own `worker` and
+  `global` fixtures and `#[before_all]` hooks. A suite that is mostly
+  short tests on one browser finishes sooner under `cargo test`.
+- `lock` and `serial` hold across the processes, through lock files in
+  `.ferridriver/locks`.
+- A test whose `skip` or `fixme` applies to the configured browser is
+  listed as ignored; `--run-ignored all` runs it.
+- A `[[test.webServer]]` would be started once per test. Start the server
+  outside the run (a nextest setup script) with `reuseExistingServer`, or
+  in the harness on a port of its own.
+- Reporters that write one file, and `--last-failed`, cover one process.
+  Use nextest's own JUnit output.
+
 ## `#[ferritest]` attributes
 
 ```text
