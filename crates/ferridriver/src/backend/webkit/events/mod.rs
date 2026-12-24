@@ -85,8 +85,8 @@ pub fn set_cookie_param(cookie: &CookieData) -> playwright::SetCookieParam {
 /// Spawn the always-on per-page listener loop. Translates `Console.*` /
 /// `Network.*` / `Dialog.*` / frame / route / websocket events into
 /// page-level state (and writes to the page's `ArcSwap`-held console /
-/// network / dialog logs), feeds `super::page::LifecycleSignals` for
-/// `wait_for_lifecycle`, and handles `Target.*` cross-process swaps
+/// network / dialog logs), feeds `crate::backend::navigation::Navigations` for
+/// whoever moves the page, and handles `Target.*` cross-process swaps
 /// via the provisional-target slot.
 ///
 /// Called from [`super::page::WebKitPage::attach`] — no separate
@@ -113,7 +113,6 @@ pub fn attach_listeners(
   let page_backref = page.page_backref.clone();
   let emitter = page.events.clone();
   let requests = Arc::clone(&page.requests);
-  let nav_slot = page.nav_request_slot.clone();
   let routes = Arc::clone(&page.routes);
   let frame_contexts = Arc::clone(&page.frame_contexts);
   let utility_contexts = Arc::clone(&page.utility_contexts);
@@ -121,6 +120,7 @@ pub fn attach_listeners(
   let websockets = Arc::clone(&page.websockets);
   let emitter_frame = emitter.clone();
   page.shared.register_emitter_bridges();
+  page.navigations.follow_requests();
 
   let (binding_calls, answer_calls) = crate::backend::BindingCalls::new();
   tokio::spawn(answer_calls);
@@ -133,7 +133,6 @@ pub fn attach_listeners(
     page_backref,
     file_chooser_manager,
     requests,
-    nav_slot,
     routes,
     frame_contexts,
     utility_contexts,
@@ -142,7 +141,7 @@ pub fn attach_listeners(
     workers: Arc::clone(&page.workers),
     console_log: Arc::clone(&page.console_log),
     network_log: Arc::clone(&page.network_log),
-    lifecycle: Arc::clone(&page.lifecycle),
+    navigations: Arc::clone(&page.navigations),
     main_frame_id_cache: Arc::clone(&page.main_frame_id_cache),
     engine_injected: page.engine_injected_flag(),
     global_object_id: page.global_object_id_slot(),
@@ -370,7 +369,6 @@ struct TargetListenerCtx {
   page_backref: crate::backend::PageBackref,
   file_chooser_manager: crate::file_chooser::FileChooserManager,
   requests: Requests,
-  nav_slot: crate::network::NavRequestSlot,
   routes: Routes,
   frame_contexts: FrameContexts,
   utility_contexts: FrameContexts,
@@ -384,7 +382,7 @@ struct TargetListenerCtx {
   last_logged: dispatch::LastLogged,
   console_log: Arc<arc_swap::ArcSwap<RwLock<Vec<ConsoleMessage>>>>,
   network_log: Arc<arc_swap::ArcSwap<RwLock<Vec<NetworkRequest>>>>,
-  lifecycle: Arc<super::page::LifecycleSignals>,
+  navigations: Arc<crate::backend::navigation::Navigations>,
   main_frame_id_cache: Arc<std::sync::Mutex<Option<String>>>,
   /// Realm caches invalidated on main-frame cross-document commits.
   /// `goto`/`reload` reset them at call time, but browser-initiated
@@ -478,8 +476,8 @@ fn handle_main_frame_commit(ctx: &TargetListenerCtx, frame: &page::Frame) {
   if frame.parent_id.is_some() {
     return;
   }
-  ctx.lifecycle.commit_document(Some(frame.loader_id.clone()));
-  ctx.nav_slot.commit_loader(frame.loader_id.clone());
+  ctx.navigations.committed(&frame.loader_id, &frame.url);
+  ctx.navigations.shown(&frame.loader_id);
   ctx.engine_injected.document_replaced();
   *ctx
     .global_object_id
@@ -527,14 +525,14 @@ async fn dispatch_target_event(ctx: &TargetListenerCtx, env: super::protocol::En
       // The pending navigation is carried by the main frame's document
       // request, and fails with it.
       if event.r#type == Some(page::ResourceType::Document) && is_main_frame(ctx, &event.frame_id) {
-        ctx.lifecycle.bind_pending_request(event.request_id.clone());
+        ctx.navigations.pending(&event.request_id, &event.loader_id);
       }
       handle_request_will_be_sent(ctx, *event).await;
     },
     WebKitEvent::NetworkResponseReceived(event) => handle_response_received(ctx, *event).await,
     WebKitEvent::NetworkLoadingFinished(event) => handle_loading_finished(ctx, event).await,
     WebKitEvent::NetworkLoadingFailed(event) => {
-      ctx.lifecycle.request_failed(&event.request_id, &event.error_text);
+      ctx.navigations.request_failed(&event.request_id, &event.error_text);
       handle_loading_failed(ctx, event).await;
     },
     WebKitEvent::NetworkRequestIntercepted(event) => {
@@ -576,15 +574,15 @@ async fn dispatch_page_event(ctx: &TargetListenerCtx, event: WebKitEvent) {
   match event {
     WebKitEvent::PageWillCheckNavigationPolicy(event) => {
       if is_main_frame(ctx, &event.frame_id) {
-        ctx.lifecycle.unbind_pending_request();
+        ctx.navigations.not_pending();
       }
     },
-    WebKitEvent::PageLoadEventFired(_) => {
-      ctx.lifecycle.mark(crate::backend::NavLifecycle::Load);
+    WebKitEvent::PageLoadEventFired(event) if is_main_frame(ctx, &event.frame_id) => {
+      ctx.navigations.fired(crate::backend::NavLifecycle::Load);
       ctx.emitter.emit(PageEvent::Load);
     },
-    WebKitEvent::PageDomContentEventFired(_) => {
-      ctx.lifecycle.mark(crate::backend::NavLifecycle::DomContentLoaded);
+    WebKitEvent::PageDomContentEventFired(event) if is_main_frame(ctx, &event.frame_id) => {
+      ctx.navigations.fired(crate::backend::NavLifecycle::DomContentLoaded);
       ctx.emitter.emit(PageEvent::DomContentLoaded);
     },
     WebKitEvent::PageFileChooserOpened(event) => {
@@ -620,7 +618,7 @@ async fn dispatch_page_event(ctx: &TargetListenerCtx, event: WebKitEvent) {
           url: event.url,
         }));
       if main {
-        ctx.lifecycle.mark_same_document();
+        ctx.navigations.moved_within("");
       }
     },
     _ => {},

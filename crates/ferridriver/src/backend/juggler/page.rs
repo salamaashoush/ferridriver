@@ -7,19 +7,20 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::Session;
-use super::documents::{Documents, MAIN, Mark, Moved};
+use super::documents::{Documents, MAIN};
 use super::protocol::runtime::{
   CallFunction, CallFunctionArgument, DisposeObject, Evaluate, ExceptionDetails, ObjectSubtype, ObjectType,
   RemoteObject, UnserializableValue,
 };
 use super::protocol::{Command, heap, page};
 use crate::backend::common::{ENGINE_ATTEMPTS, UTILITY_EVAL_WRAPPER};
+use crate::backend::navigation::{Mark, within};
 use crate::backend::refusal::{Refusal, engine_missing};
 use crate::backend::{FrameInfo, NavLifecycle, SharedPageState};
 use crate::error::{FerriError, Result};
 use crate::frame_cache::FrameCache;
 use crate::js_handle::{EvaluateResult, HandleRemote, JSHandleBacking};
-use crate::network::{NavRequestSlot, Response};
+use crate::network::Response;
 use crate::protocol::{HandleId, SerializationContext, SerializedValue, SpecialValue};
 
 /// How long a frame may be between two documents.
@@ -36,7 +37,6 @@ pub struct Inner {
   pub(super) context: super::JugglerContext,
   pub(super) documents: Arc<Documents>,
   pub(super) mouse: Mutex<super::input::Buttons>,
-  pub(crate) nav_request_slot: NavRequestSlot,
   pub(super) network: super::network::Network,
   pub(super) logs: arc_swap::ArcSwap<super::events::Logs>,
   pub(super) init_scripts: tokio::sync::Mutex<super::scripts::InitScripts>,
@@ -94,7 +94,6 @@ impl JugglerPage {
       context,
       documents,
       mouse: Mutex::default(),
-      nav_request_slot: NavRequestSlot::new(),
       logs: arc_swap::ArcSwap::default(),
       init_scripts: tokio::sync::Mutex::default(),
       bindings: crate::backend::ExposedBindings::default(),
@@ -529,8 +528,7 @@ impl JugglerPage {
     timeout_ms: u64,
     referer: Option<&str>,
   ) -> Result<Option<Response>> {
-    self.nav_request_slot.clear();
-    let since = self.documents.mark();
+    let since = self.documents.navigations.mark();
     within(timeout_ms, format!("navigating to {url}"), async {
       let frame = self.documents.main_frame();
       let answer = self
@@ -540,86 +538,61 @@ impl JugglerPage {
           referer,
         })
         .await?;
-      let Some(navigation) = answer.navigation_id else {
+      let navigations = &self.documents.navigations;
+      let moved = match answer.navigation_id {
+        Some(navigation) => navigations.reached(&navigation, url, since, lifecycle).await?,
         // A move within the document is told of after the answer, and
         // would pass for the next one if it were not waited for.
-        self.documents.moved(since, NavLifecycle::Commit).await?;
-        return Ok(None);
+        None => navigations.moved(since, NavLifecycle::Commit).await?,
       };
-      self.documents.reached(&navigation, url, since, lifecycle).await?;
-      Ok(self.response_since(since).await)
+      Ok(navigations.response(moved).await)
     })
     .await
-  }
-
-  /// The answer the main frame's document came in. One that needed no
-  /// request, such as a blank one, has none to wait for.
-  async fn response_since(&self, since: Mark) -> Option<Response> {
-    if !self.documents.requested_since(since) {
-      return None;
-    }
-    let slot = &self.nav_request_slot;
-    slot.final_response(crate::network::NAV_REQUEST_GRACE).await
-  }
-
-  async fn after(&self, since: Mark, lifecycle: NavLifecycle, timeout_ms: u64) -> Result<Option<Response>> {
-    let moved = within(
-      timeout_ms,
-      format!("waiting for navigation lifecycle {lifecycle:?}"),
-      self.documents.moved(since, lifecycle),
-    )
-    .await?;
-    Ok(match moved {
-      Moved::WithinDocument => None,
-      Moved::NewDocument => self.response_since(since).await,
-    })
-  }
-
-  /// # Errors
-  /// When the document does not load in 30 seconds.
-  pub async fn wait_for_navigation(&self) -> Result<()> {
-    let since = self.documents.mark();
-    self.after(since, NavLifecycle::Load, 30_000).await.map(|_| ())
   }
 
   /// # Errors
   /// When the document does not load in `timeout_ms`.
   pub async fn reload(&self, lifecycle: NavLifecycle, timeout_ms: u64) -> Result<Option<Response>> {
-    self.nav_request_slot.clear();
-    let since = self.documents.mark();
-    self.send(&page::Reload {}).await?;
-    self.after(since, lifecycle, timeout_ms).await
+    within(timeout_ms, "reloading".into(), async {
+      let navigations = &self.documents.navigations;
+      let since = navigations.mark();
+      self.send(&page::Reload {}).await?;
+      let moved = navigations.replaced(since, lifecycle).await?;
+      Ok(navigations.response(moved).await)
+    })
+    .await
+  }
+
+  async fn through_history(&self, since: Mark, lifecycle: NavLifecycle, timeout_ms: u64) -> Result<Option<Response>> {
+    within(timeout_ms, "moving through the history".into(), async {
+      let navigations = &self.documents.navigations;
+      let moved = navigations.moved(since, lifecycle).await?;
+      Ok(navigations.response(moved).await)
+    })
+    .await
   }
 
   /// # Errors
   /// When the document does not load in `timeout_ms`.
   pub async fn go_back(&self, lifecycle: NavLifecycle, timeout_ms: u64) -> Result<Option<Response>> {
-    self.nav_request_slot.clear();
-    let since = self.documents.mark();
+    let since = self.documents.navigations.mark();
     let frame_id = &self.documents.main_frame();
     if !self.send(&page::GoBack { frame_id }).await?.success {
       return Ok(None);
     }
-    self.after(since, lifecycle, timeout_ms).await
+    self.through_history(since, lifecycle, timeout_ms).await
   }
 
   /// # Errors
   /// When the document does not load in `timeout_ms`.
   pub async fn go_forward(&self, lifecycle: NavLifecycle, timeout_ms: u64) -> Result<Option<Response>> {
-    self.nav_request_slot.clear();
-    let since = self.documents.mark();
+    let since = self.documents.navigations.mark();
     let frame_id = &self.documents.main_frame();
     if !self.send(&page::GoForward { frame_id }).await?.success {
       return Ok(None);
     }
-    self.after(since, lifecycle, timeout_ms).await
+    self.through_history(since, lifecycle, timeout_ms).await
   }
-}
-
-async fn within<T>(timeout_ms: u64, what: String, work: impl Future<Output = Result<T>>) -> Result<T> {
-  tokio::time::timeout_at(crate::backend::deadline_for(timeout_ms), work)
-    .await
-    .map_err(|_| FerriError::timeout(what, timeout_ms))?
 }
 
 fn document_gone(error: &FerriError) -> bool {

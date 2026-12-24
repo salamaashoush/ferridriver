@@ -786,9 +786,7 @@ fn handle_download_event(
       // so the pending `goto` is failed from here. Mirrors
       // `wkPage._onProvisionalLoadFailed`.
       if let Some(page) = find_page(pages, &failed.page_proxy_id) {
-        page
-          .lifecycle
-          .mark_provisional_failed(Some(failed.loader_id), failed.error);
+        page.navigations.failed(&failed.loader_id, &failed.error);
       }
     },
     Some(WebKitEvent::PlaywrightDownloadFilenameSuggested(named)) => {

@@ -46,64 +46,6 @@ fn only_text_and_binary_frames_with_data_are_reported() {
 }
 
 #[tokio::test]
-async fn navigation_waits_for_redirect_hops_queued_after_the_lifecycle_result() {
-  let slot = NavRequestSlot::new();
-  let loc = || [("location".into(), "/next".into())].into_iter().collect();
-
-  let first = sample_request("reused-bidi-id", "http://example.test/", None);
-  first.set_response(&sample_response(first.clone(), 302, loc())).await;
-  slot.set(first.clone());
-  let mut waiting = Box::pin(slot.final_response(std::time::Duration::from_secs(1)));
-  assert!(futures::poll!(&mut waiting).is_pending());
-
-  let second = sample_request("reused-bidi-id", "http://example.test/", Some(first));
-  second.set_response(&sample_response(second.clone(), 307, loc())).await;
-  slot.set(second.clone());
-  assert!(futures::poll!(&mut waiting).is_pending());
-
-  let final_request = sample_request("reused-bidi-id", "http://example.test/", Some(second));
-  final_request
-    .set_response(&sample_response(final_request.clone(), 200, loc()))
-    .await;
-  slot.set(final_request);
-  assert_eq!(waiting.await.expect("final response").status(), 200);
-}
-
-#[test]
-fn a_navigation_takes_its_own_loaders_request() {
-  let slot = NavRequestSlot::new();
-  slot.set_for_loader(
-    sample_request("http://example.test/page", "http://example.test/page", None),
-    "page".into(),
-  );
-  // The cancelled navigation's request, reported after the new one.
-  slot.set_for_loader(
-    sample_request("http://example.test/cancelled", "http://example.test/cancelled", None),
-    "cancelled".into(),
-  );
-  assert_eq!(slot.get_for(Some("page")).unwrap().url(), "http://example.test/page");
-  assert_eq!(slot.get().unwrap().url(), "http://example.test/cancelled");
-
-  // A child frame's document after the page's, then the page commits.
-  slot.set_for_loader(
-    sample_request("http://example.test/frame", "http://example.test/frame", None),
-    "frame".into(),
-  );
-  slot.commit_loader("page".into());
-  assert_eq!(slot.get().unwrap().url(), "http://example.test/page");
-  assert!(slot.get_for(Some("missing")).is_none());
-
-  // A request with no loader stands for any.
-  slot.clear();
-  slot.set(sample_request(
-    "http://example.test/any",
-    "http://example.test/any",
-    None,
-  ));
-  assert_eq!(slot.get_for(Some("page")).unwrap().url(), "http://example.test/any");
-}
-
-#[tokio::test]
 async fn redirect_chain_links_in_both_directions() {
   let original = sample_request("1", "http://x/a", None);
   let next = sample_request("2", "http://x/b", Some(original.clone()));

@@ -1,31 +1,6 @@
 //! Unit tests for `WebKitPage` lifecycle latches, user-agent platform mapping, and shims.
 
-use super::{
-  DESKTOP_ORIENTATION_SHIM, EngineLatch, LifecycleSignals, NavLifecycle, SAFARI_SURFACE_SHIM, navigator_platform_for,
-};
-
-#[test]
-fn the_previous_document_loading_late_does_not_finish_a_navigation() {
-  let signals = LifecycleSignals::default();
-  signals.reset();
-  signals.mark(NavLifecycle::Load);
-  assert!(
-    !signals.committed(Some("next")),
-    "the old document's load arrived first"
-  );
-
-  signals.commit_document(Some("next".into()));
-  assert!(signals.committed(Some("next")));
-  assert!(
-    !signals.seen(NavLifecycle::Load),
-    "a commit clears what the old document fired"
-  );
-  assert!(signals.seen(NavLifecycle::Commit));
-
-  signals.mark(NavLifecycle::Load);
-  assert!(signals.seen(NavLifecycle::Load) && signals.committed(Some("next")));
-  assert!(signals.committed(None));
-}
+use super::{DESKTOP_ORIENTATION_SHIM, EngineLatch, SAFARI_SURFACE_SHIM, navigator_platform_for};
 
 #[test]
 fn an_injection_into_a_replaced_document_does_not_count() {

@@ -1,8 +1,8 @@
 //! `WebKitPage` frames and navigation.
 
-use super::{
-  Arc, FerriError, FrameInfo, NavLifecycle, Ordering, Response, Result, Value, WebKitPage, collect_frames, conn_err,
-};
+use crate::backend::navigation::within;
+
+use super::{FerriError, FrameInfo, NavLifecycle, Response, Result, Value, WebKitPage, collect_frames, conn_err};
 
 impl WebKitPage {
   // ── Frames ────────────────────────────────────────────────────────────
@@ -130,97 +130,26 @@ impl WebKitPage {
   ) -> Result<Option<Response>> {
     self.ensure_open()?;
     self.reset_realm();
-    self.nav_request_slot.clear();
-    // Reset lifecycle latches BEFORE issuing the navigate -- the listener
-    // marks them as events come in. Survives cross-process target swaps
-    // (the listener re-subscribes on `Target.didCommitProvisionalTarget`
-    // so events from the new process still feed the latches).
-    self.lifecycle.reset();
-    let parsed = tokio::time::timeout_at(
-      crate::backend::deadline_for(timeout_ms),
-      self.browser.send(&ferridriver_webkit_proto::playwright::Navigate {
-        url,
-        page_proxy_id: &self.proxy_id,
-        frame_id: None,
-        referrer,
-      }),
-    )
-    .await
-    .map_err(|_| FerriError::timeout(format!("navigating to {url}"), timeout_ms))?
-    .map_err(conn_err)?;
-    let grace = if parsed.loader_id.is_some() {
-      self
-        .wait_for_lifecycle(lifecycle, timeout_ms, parsed.loader_id.as_deref())
-        .await?;
-      crate::network::NAV_REQUEST_GRACE
-    } else {
-      // No loaderId: a same-document jump, which requested nothing.
-      std::time::Duration::ZERO
-    };
-    Ok(
-      self
-        .nav_request_slot
-        .final_response_for(parsed.loader_id.as_deref(), grace)
-        .await,
-    )
-  }
-
-  /// Resolve the main-document `Response` captured by the network
-  /// listener for the most recent navigation.
-  /// `grace` is how long to wait for the document request to be seen:
-  /// non-zero only when a new document committed, since the request and
-  /// the lifecycle reach us on separate consumers and the request can be
-  /// processed second. A same-document navigation issues none.
-  async fn await_nav_response(&self, grace: std::time::Duration) -> Option<Response> {
-    self.nav_request_slot.final_response(grace).await
-  }
-
-  /// Wait for the target-session lifecycle event matching `lifecycle`,
-  /// or for `Network.loadingFailed` on the main-document request.
-  /// Uses [`LifecycleSignals`] fed by the target listener so the wait
-  /// survives cross-process target swaps (listener re-subscribes to
-  /// the new target on `Target.didCommitProvisionalTarget`).
-  async fn wait_for_lifecycle(&self, lifecycle: NavLifecycle, timeout_ms: u64, loader_id: Option<&str>) -> Result<()> {
-    let signals = Arc::clone(&self.lifecycle);
-    let nav_slot = self.nav_request_slot.clone();
-    let result = tokio::time::timeout_at(crate::backend::deadline_for(timeout_ms), async move {
-      loop {
-        let notified = signals.notify.notified();
-        if signals.seen(lifecycle) && signals.committed(loader_id) {
-          return Ok(());
-        }
-        if let Some(err) = signals.provisional_failure(loader_id) {
-          return Err(FerriError::backend(format!("webkit navigate: {err}")));
-        }
-        if let Some((event_request_id, err)) = signals.failure()
-          && let Some(req) = nav_slot.get_for(loader_id)
-          && event_request_id == req.id()
-        {
-          return Err(FerriError::backend(format!("webkit navigate: {err}")));
-        }
-        notified.await;
-      }
+    within(timeout_ms, format!("navigating to {url}"), async {
+      let since = self.navigations.mark();
+      let answer = self
+        .browser
+        .send(&ferridriver_webkit_proto::playwright::Navigate {
+          url,
+          page_proxy_id: &self.proxy_id,
+          frame_id: None,
+          referrer,
+        })
+        .await
+        .map_err(conn_err)?;
+      // Without a loader it is a move within the document.
+      let moved = match answer.loader_id {
+        Some(loader) => self.navigations.reached(&loader, url, since, lifecycle).await?,
+        None => self.navigations.moved(since, NavLifecycle::Commit).await?,
+      };
+      Ok(self.navigations.response(moved).await)
     })
-    .await;
-    match result {
-      Ok(inner) => inner,
-      // A navigation whose lifecycle never fires is a TimeoutError, not
-      // a silent success — Playwright rejects the goto/reload promise
-      // when the waitUntil signal misses the deadline.
-      Err(_) => Err(FerriError::timeout(
-        format!("waiting for navigation lifecycle {lifecycle:?}"),
-        timeout_ms,
-      )),
-    }
-  }
-
-  /// # Errors
-  ///
-  /// Returns an error when the main document fails to load, or a `FerriError::Timeout` when no
-  /// `load` event arrives within 30 seconds.
-  pub async fn wait_for_navigation(&self) -> Result<()> {
-    self.lifecycle.reset();
-    self.wait_for_lifecycle(NavLifecycle::Load, 30_000, None).await
+    .await
   }
 
   /// Force a GC pass in the page's JS engine. Mirrors Playwright's
@@ -243,11 +172,13 @@ impl WebKitPage {
   pub async fn reload(&self, lifecycle: NavLifecycle, timeout_ms: u64) -> Result<Option<Response>> {
     self.ensure_open()?;
     self.reset_realm();
-    self.nav_request_slot.clear();
-    self.lifecycle.reset();
-    self.send(&ferridriver_webkit_proto::page::Reload::default()).await?;
-    self.wait_for_lifecycle(lifecycle, timeout_ms, None).await?;
-    Ok(self.await_nav_response(crate::network::NAV_REQUEST_GRACE).await)
+    within(timeout_ms, "reloading".into(), async {
+      let since = self.navigations.mark();
+      self.send(&ferridriver_webkit_proto::page::Reload::default()).await?;
+      let moved = self.navigations.replaced(since, lifecycle).await?;
+      Ok(self.navigations.response(moved).await)
+    })
+    .await
   }
 
   /// # Errors
@@ -280,59 +211,21 @@ impl WebKitPage {
   ) -> Result<Option<Response>> {
     self.ensure_open()?;
     self.reset_realm();
-    self.nav_request_slot.clear();
-    self.lifecycle.reset();
-    if let Err(e) = self.target_session().send(&step).await {
-      // No history entry in that direction: Playwright maps the
-      // protocol's "Failed to go" to a null response without waiting
-      // (`wkPage.ts::goBack`/`goForward`).
-      if e.to_string().contains("Failed to go") {
-        return Ok(None);
+    within(timeout_ms, "moving through the history".into(), async {
+      let since = self.navigations.mark();
+      if let Err(e) = self.target_session().send(&step).await {
+        // No history entry in that direction: Playwright maps the
+        // protocol's "Failed to go" to a null response without waiting
+        // (`wkPage.ts::goBack`/`goForward`).
+        if e.to_string().contains("Failed to go") {
+          return Ok(None);
+        }
+        return Err(conn_err(e));
       }
-      return Err(conn_err(e));
-    }
-    // A step onto an entry of the same document fires no load; Playwright
-    // answers it with a null response once it commits.
-    if self.wait_for_history_commit(lifecycle, timeout_ms).await? {
-      return Ok(None);
-    }
-    Ok(self.await_nav_response(crate::network::NAV_REQUEST_GRACE).await)
-  }
-
-  /// [`Self::wait_for_lifecycle`] for a history step: also done when the
-  /// main frame navigated within its document, which it reports as `true`.
-  async fn wait_for_history_commit(&self, lifecycle: NavLifecycle, timeout_ms: u64) -> Result<bool> {
-    let signals = Arc::clone(&self.lifecycle);
-    let nav_slot = self.nav_request_slot.clone();
-    let result = tokio::time::timeout_at(crate::backend::deadline_for(timeout_ms), async move {
-      loop {
-        let notified = signals.notify.notified();
-        if signals.seen(lifecycle) {
-          return Ok(false);
-        }
-        if signals.same_document.load(Ordering::SeqCst) && !signals.seen(NavLifecycle::Commit) {
-          return Ok(true);
-        }
-        if let Some(err) = signals.provisional_failure(None) {
-          return Err(FerriError::backend(format!("webkit navigate: {err}")));
-        }
-        if let Some((event_request_id, err)) = signals.failure()
-          && let Some(req) = nav_slot.get_for(None)
-          && event_request_id == req.id()
-        {
-          return Err(FerriError::backend(format!("webkit navigate: {err}")));
-        }
-        notified.await;
-      }
+      let moved = self.navigations.moved(since, lifecycle).await?;
+      Ok(self.navigations.response(moved).await)
     })
-    .await;
-    match result {
-      Ok(inner) => inner,
-      Err(_) => Err(FerriError::timeout(
-        format!("waiting for navigation lifecycle {lifecycle:?}"),
-        timeout_ms,
-      )),
-    }
+    .await
   }
 
   /// # Errors

@@ -529,10 +529,17 @@ async fn handle_control(
     return fx_html(&format!("<h1>Loading</h1><img src=\"/fx/control/hold/{key}\">"));
   }
   // Goes elsewhere by script, with its own load held up until released.
-  if action == "leaving" {
+  if let "leaving" | "leaving-on-reload" = action.as_str() {
+    let when = if action == "leaving" {
+      "true"
+    } else {
+      "performance.getEntriesByType('navigation')[0].type === 'reload'"
+    };
     return fx_html(&format!(
-      "<title>Leaving</title><script>location.href = '/fx/inner?from-script'</script>\
-       <script src=\"/fx/control/hold/{key}\"></script>"
+      "<title>Leaving</title><script>if ({when}) {{\
+       document.write('<script src=\"/fx/control/hold/{key}\"><\\/script>');\
+       location.href = '/fx/inner?from-script';\
+       }}</script>"
     ));
   }
   let signal = {

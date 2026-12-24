@@ -10,8 +10,8 @@ use crate::backend::SharedPageState;
 
 use super::{
   AnyPage, Arc, AttachCtx, AttachTasks, AttachedTargets, CdpBrowser, CdpFlavor, CdpPage, CdpPageInner, CdpTransport,
-  ContextNetworkRegistry, CreateLedger, DownloadsDir, DragManagerState, FxHashMap, InjectedScriptManager,
-  LifecycleState, ParkedTarget, Result, apply_worker_network_conditions, paused, recording, recycle, settings,
+  ContextNetworkRegistry, CreateLedger, DownloadsDir, DragManagerState, FxHashMap, InjectedScriptManager, ParkedTarget,
+  Result, apply_worker_network_conditions, paused, recording, recycle, settings,
 };
 
 const LIGHTPANDA_PLACEHOLDER_CONTEXT: &str = "BID-STARTUP";
@@ -418,10 +418,8 @@ impl CdpBrowser {
       window_id: Arc::new(tokio::sync::OnceCell::new()),
       context_screen: Arc::new(std::sync::Mutex::new(None)),
       seeded_frame_tree: Arc::new(std::sync::Mutex::new(None)),
-      lifecycle: Arc::new(std::sync::Mutex::new(LifecycleState::new())),
-      lifecycle_notify: Arc::new(tokio::sync::Notify::new()),
+      navigations: Arc::default(),
       injected_script,
-      nav_request_slot: crate::network::NavRequestSlot::new(),
       file_chooser_intercept_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
       screencast_hub: crate::backend::screencast::ScreencastHub::default(),
       screen_recorder: recording::ScreenRecorder::default(),
@@ -434,12 +432,9 @@ impl CdpBrowser {
       touch_emulation_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
       network_registry: Arc::clone(network_registry),
     }));
-    page.transport.register_lifecycle_tracker(
-      page.session_id.as_deref().unwrap_or(""),
-      Arc::clone(&page.lifecycle),
-      Arc::clone(&page.lifecycle_notify),
-      page.frame_observer(),
-    );
+    page
+      .transport
+      .register_lifecycle_tracker(page.session_id.as_deref().unwrap_or(""), page.navigation_tracker());
     let _ = page.main_frame_id.set(page.target_id.to_string());
     let enable = {
       let transport = Arc::clone(transport);

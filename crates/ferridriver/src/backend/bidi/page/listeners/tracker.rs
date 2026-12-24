@@ -10,6 +10,7 @@ use super::super::{
   Arc, BodyFn, EventEmitter, FxHashMap, NetworkRequest, NetworkSettings, PageEvent, RequestInit, Response,
   ResponseInit, RwLock, network,
 };
+use crate::backend::navigation::Navigations;
 use crate::network::ResourceType;
 
 use super::route_actions::{auth_attempt_key, forget_auth_attempts};
@@ -30,7 +31,7 @@ pub(super) struct BidiNetworkTracker {
   context_id: Arc<str>,
   requests: std::sync::Mutex<FxHashMap<String, NetworkRequest>>,
   responses: std::sync::Mutex<FxHashMap<String, Response>>,
-  nav_request_slot: crate::network::NavRequestSlot,
+  navigations: Arc<Navigations>,
   /// Shared with [`BidiPage::http_credentials`] — answers
   /// `network.authRequired` challenges.
   credentials: Arc<std::sync::Mutex<Option<Vec<crate::options::HttpCredentials>>>>,
@@ -49,7 +50,7 @@ impl BidiNetworkTracker {
   pub(super) fn new(
     session: Arc<crate::backend::bidi::session::BidiSession>,
     context_id: Arc<str>,
-    nav_request_slot: crate::network::NavRequestSlot,
+    navigations: Arc<Navigations>,
     credentials: Arc<std::sync::Mutex<Option<Vec<crate::options::HttpCredentials>>>>,
     network: Arc<std::sync::Mutex<NetworkSettings>>,
     scoped_secrets: Arc<arc_swap::ArcSwapOption<crate::secret_fill::ScopedSecretStore>>,
@@ -59,7 +60,7 @@ impl BidiNetworkTracker {
       context_id,
       requests: std::sync::Mutex::new(FxHashMap::default()),
       responses: std::sync::Mutex::new(FxHashMap::default()),
-      nav_request_slot,
+      navigations,
       credentials,
       network,
       attempted_auth: std::sync::Mutex::new(rustc_hash::FxHashSet::default()),
@@ -134,16 +135,10 @@ impl BidiNetworkTracker {
       .unwrap_or_else(std::sync::PoisonError::into_inner)
       .insert(id, new_request.clone());
 
-    // Main-document navigations: update the per-page slot so
-    // `BidiPage::goto` / `reload` / `go_back` / `go_forward` can
-    // resolve the final main-document `Response` after the
-    // lifecycle wait completes. BiDi flags a navigation request via
-    // the `navigation` field on `network.beforeRequestSent`; the
-    // slot therefore tracks each redirect hop (same request id,
-    // reused across the chain). A child frame's document is a
-    // navigation request of its own browsing context.
-    if new_request.is_navigation_request() && new_request.frame_id() == Some(&*self.context_id) {
-      self.nav_request_slot.set(new_request.clone());
+    if let Some(navigation) = &params.navigation
+      && new_request.frame_id() == Some(&*self.context_id)
+    {
+      self.navigations.requested(navigation, new_request.clone());
     }
 
     crate::state::push_capped(
@@ -503,7 +498,7 @@ mod tests {
     let tracker = Arc::new(BidiNetworkTracker::new(
       session().await,
       Arc::from("page"),
-      crate::network::NavRequestSlot::new(),
+      Arc::default(),
       Arc::default(),
       Arc::default(),
       Arc::new(arc_swap::ArcSwapOption::empty()),

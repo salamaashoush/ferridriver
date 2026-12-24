@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::Engine;
-use ferridriver_bidi_proto::browsing_context::{BaseInfo, ReadinessState};
+use ferridriver_bidi_proto::browsing_context::BaseInfo;
 use ferridriver_bidi_proto::script::{Evaluate, GetRealms, ResultOwnership, Target};
 use ferridriver_bidi_proto::{BidiEvent, Command};
 use rustc_hash::FxHashMap;
@@ -206,12 +206,7 @@ pub struct BidiPageInner {
   binding_controller: Arc<tokio::sync::Mutex<bool>>,
   /// Manager for lazy engine injection.
   injected_script: Arc<InjectedScriptManager>,
-  /// Most recent main-document `Request` observed by the `BiDi` network
-  /// listener. Populated when `BidiNetworkTracker` sees a request with
-  /// `navigation` set. Consumed by `goto` / `reload` / history
-  /// traversals to resolve the final main-document `Response`.
-  nav_request_slot: crate::network::NavRequestSlot,
-  event_barrier: Arc<std::sync::Mutex<Option<super::transport::EventBarrier>>>,
+  navigations: Arc<crate::backend::navigation::Navigations>,
   pub(crate) screencast_hub: crate::backend::screencast::ScreencastHub,
   /// Per-page temp directory Firefox is configured to write downloads
   /// into (via `browser.setDownloadBehavior({ downloadBehavior: { type:
@@ -395,7 +390,7 @@ impl BidiPage {
     let downloads_subdir = downloads_dir.path().join(&context_id);
     let _ = std::fs::create_dir_all(&downloads_subdir);
     let shared = crate::backend::SharedPageState::new(&context_id);
-    Self(Arc::new(BidiPageInner {
+    let page = Self(Arc::new(BidiPageInner {
       shared,
       system_input: tokio::sync::Mutex::default(),
       downloads_subdir: Arc::from(downloads_subdir),
@@ -410,8 +405,7 @@ impl BidiPage {
       exposed_fns: Arc::default(),
       binding_controller: Arc::new(tokio::sync::Mutex::new(false)),
       injected_script: Arc::new(InjectedScriptManager::new()),
-      nav_request_slot: crate::network::NavRequestSlot::new(),
-      event_barrier: Arc::new(std::sync::Mutex::new(None)),
+      navigations: Arc::default(),
       screencast_hub: crate::backend::screencast::ScreencastHub::default(),
       downloads_dir,
       first_navigation: Arc::default(),
@@ -425,7 +419,14 @@ impl BidiPage {
       network: Arc::default(),
       permissions: Arc::new(std::sync::Mutex::new(BidiPermissions::default())),
       handle_realms: Arc::new(std::sync::Mutex::new(FxHashMap::default())),
-    }))
+    }));
+    page.session.transport.observe_events(super::frames::frame_observer(
+      Arc::clone(&page.context_id),
+      Arc::clone(&page.frame_cache),
+      Arc::clone(&page.navigations),
+      Arc::clone(&page.closed),
+    ));
+    page
   }
 
   /// Take up a page the browser opened by itself: it starts with its
@@ -576,15 +577,6 @@ impl BidiPage {
       .retry_context(|| self.evaluate_in("document.readyState", &self.context_id))
       .await
       .map(|_| ())
-  }
-
-  /// Map `NavLifecycle` to `BiDi` readiness state.
-  fn lifecycle_to_wait(lifecycle: NavLifecycle) -> ReadinessState {
-    match lifecycle {
-      NavLifecycle::Commit => ReadinessState::None,
-      NavLifecycle::DomContentLoaded => ReadinessState::Interactive,
-      NavLifecycle::Load => ReadinessState::Complete,
-    }
   }
 
   /// What `expression` comes to in `context`, as plain JSON.

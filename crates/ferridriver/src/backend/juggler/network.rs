@@ -195,9 +195,9 @@ impl JugglerPage {
       raw_headers_fn: None,
     });
     if let Some(navigation) = event.navigation_id {
-      self.documents.requested(&event.request_id, &frame_id, &navigation);
-      if *frame_id == *self.documents.main_frame() {
-        self.nav_request_slot.set(request.clone());
+      if self.documents.is_main(&frame_id) {
+        self.documents.navigations.pending(&event.request_id, &navigation);
+        self.documents.navigations.requested(&navigation, request.clone());
       }
     }
     self
@@ -280,7 +280,10 @@ impl JugglerPage {
   }
 
   pub(super) async fn request_failed(&self, event: RequestFailedEvent) {
-    self.documents.request_failed(&event.request_id, &event.error_code);
+    self
+      .documents
+      .navigations
+      .request_failed(&event.request_id, &event.error_code);
     let Some(request) = self.network.forget(&event.request_id) else {
       return;
     };

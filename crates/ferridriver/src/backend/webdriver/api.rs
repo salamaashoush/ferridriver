@@ -271,17 +271,6 @@ impl WebDriverPage {
     }
   }
 
-  /// # Errors
-  ///
-  /// Returns a timeout error when no `Load` page event arrives within the page's default timeout.
-  pub async fn wait_for_navigation(&self) -> Result<()> {
-    self
-      .events
-      .wait_for(|event| matches!(event, crate::events::PageEvent::Load), self.timeout_ms)
-      .await?;
-    Ok(())
-  }
-
   async fn history_navigation(
     &self,
     command: &impl Command,

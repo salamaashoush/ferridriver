@@ -9,6 +9,7 @@ use ferridriver_cdp_proto::network::{
 
 use super::*;
 use crate::backend::SameSite;
+use crate::backend::navigation::Navigations;
 use crate::network::WebSocketPayload;
 
 // ── NetworkTracker ─────────────────────────────────────────────────────────
@@ -28,7 +29,7 @@ pub(super) struct NetworkTracker {
   target_id: Arc<str>,
   exchanges: std::sync::Mutex<Exchanges>,
   websockets: std::sync::Mutex<FxHashMap<String, WebSocket>>,
-  nav_request_slot: crate::network::NavRequestSlot,
+  navigations: Arc<Navigations>,
   scoped_secrets: Arc<arc_swap::ArcSwapOption<crate::secret_fill::ScopedSecretStore>>,
 }
 
@@ -232,7 +233,7 @@ impl NetworkTracker {
     transport: Arc<CdpTransport>,
     session_id: Option<Arc<str>>,
     target_id: Arc<str>,
-    nav_request_slot: crate::network::NavRequestSlot,
+    navigations: Arc<Navigations>,
     scoped_secrets: Arc<arc_swap::ArcSwapOption<crate::secret_fill::ScopedSecretStore>>,
   ) -> Self {
     Self {
@@ -241,7 +242,7 @@ impl NetworkTracker {
       target_id,
       exchanges: std::sync::Mutex::default(),
       websockets: std::sync::Mutex::new(FxHashMap::default()),
-      nav_request_slot,
+      navigations,
       scoped_secrets,
     }
   }
@@ -314,17 +315,9 @@ impl NetworkTracker {
     });
     hand_over(raw).await;
 
-    // Main-document navigations: update the per-page slot so
-    // `AnyPage::goto` / `reload` / history traversals can resolve the
-    // final `Response` after the lifecycle waiter fires. CDP flags a
-    // request as navigation by setting `loaderId == requestId`; the
-    // slot therefore tracks each redirect hop (same requestId, reused
-    // across the chain) and naturally ends up pointing at the final
-    // request in the chain when redirects settle. A child frame's
-    // document is a navigation request too, and loads after the page's
-    // own; a page target's main frame has the target's id.
+    // The main frame of a page target has the target's id.
     if new_request.is_navigation_request() && new_request.frame_id() == Some(&*self.target_id) {
-      self.nav_request_slot.set(new_request.clone());
+      self.navigations.requested(&event.loader_id, new_request.clone());
     }
 
     crate::state::push_capped(
@@ -698,7 +691,7 @@ mod tests {
       transport,
       Some(Arc::from("sid-1")),
       Arc::from("target-1"),
-      crate::network::NavRequestSlot::new(),
+      Arc::default(),
       Arc::new(arc_swap::ArcSwapOption::empty()),
     ));
     let weak = Arc::downgrade(&tracker);
@@ -779,7 +772,7 @@ mod tests {
           transport,
           None,
           Arc::from("target"),
-          crate::network::NavRequestSlot::new(),
+          Arc::default(),
           Arc::new(arc_swap::ArcSwapOption::empty()),
         )),
         log: Arc::default(),
@@ -1061,7 +1054,7 @@ mod tests {
       transport,
       Some(Arc::from("sid-sec")),
       Arc::from("target-sec"),
-      crate::network::NavRequestSlot::new(),
+      Arc::default(),
       secrets_slot,
     ));
     let network_log = Arc::new(RwLock::new(Vec::new()));

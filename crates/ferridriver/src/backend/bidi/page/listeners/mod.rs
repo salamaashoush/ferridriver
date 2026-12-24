@@ -53,23 +53,12 @@ impl BidiPage {
     }
 
     self.spawn_worker_listener();
-    self
-      .session
-      .transport
-      .observe_events(super::super::frames::frame_observer(
-        Arc::clone(&self.context_id),
-        Arc::clone(&self.frame_cache),
-        Arc::clone(&self.closed),
-      ));
     let rx = self.session.transport.tap_events();
-    *self
-      .event_barrier
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rx.barrier());
+    self.navigations.follow_requests();
     let tracker = Arc::new(BidiNetworkTracker::new(
       Arc::clone(&self.session),
       Arc::clone(&self.context_id),
-      self.nav_request_slot.clone(),
+      Arc::clone(&self.navigations),
       Arc::clone(&self.http_credentials),
       Arc::clone(&self.network),
       Arc::clone(&self.shared.scoped_secrets),
@@ -168,6 +157,10 @@ impl PageEventLoop {
       },
       BidiEvent::BrowsingContextNavigationCommitted(committed) if self.has(&committed.context) => {
         self.on_navigation_committed(&committed.context, &committed.url);
+        if *committed.context == *self.page.context_id {
+          let navigation = committed.navigation.as_deref().unwrap_or_default();
+          self.page.navigations.shown(navigation);
+        }
       },
       BidiEvent::BrowsingContextDomContentLoaded(loaded) if self.has(&loaded.context) => {
         self.on_lifecycle(&loaded.context, PageEvent::DomContentLoaded);

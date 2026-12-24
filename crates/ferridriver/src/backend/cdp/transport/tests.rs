@@ -87,11 +87,13 @@ mod dispatcher_tests {
       let observed = Arc::clone(&seen);
       dispatcher.register_lifecycle_tracker(
         "session",
-        std::sync::Arc::new(std::sync::Mutex::new(crate::backend::cdp::LifecycleState::new())),
-        std::sync::Arc::new(tokio::sync::Notify::new()),
-        std::sync::Arc::new(move |message| {
-          observed.lock().unwrap().push(message.method().to_owned());
-        }),
+        super::LifecycleTracker {
+          navigations: std::sync::Arc::default(),
+          frames: std::sync::Arc::new(std::sync::Mutex::new(crate::frame_cache::FrameCache::new("frame"))),
+          frame_observer: std::sync::Arc::new(move |message| {
+            observed.lock().unwrap().push(message.method().to_owned());
+          }),
+        },
       );
       assert!(
         seen.lock().unwrap().is_empty(),
@@ -145,6 +147,9 @@ mod dispatcher_tests {
   use ferridriver_cdp_proto::page::{Navigate, SetLifecycleEventsEnabled};
   use std::sync::atomic::{AtomicUsize, Ordering};
   use std::time::Instant;
+
+  use crate::backend::NavLifecycle::{Commit, Load};
+  use crate::backend::navigation::{Mark, Moved, Navigations};
 
   #[test]
   fn detaching_one_session_rejects_only_its_pending_commands() {
@@ -298,47 +303,42 @@ mod dispatcher_tests {
     }
   }
 
+  /// A page with the main frame `f1` and what it has been told.
   fn register_test_tracker(
     dispatcher: &CdpDispatcher,
     session_id: &str,
-  ) -> Arc<std::sync::Mutex<crate::backend::cdp::LifecycleState>> {
-    let state = Arc::new(std::sync::Mutex::new(crate::backend::cdp::LifecycleState {
-      current_loader_id: String::new(),
-      nav_started_seq: 0,
-      nav_committed_seq: 0,
-      same_document_seq: 0,
-      same_document_frame: String::new(),
-      fired: 0,
-      crashed: false,
-    }));
-    let notify = Arc::new(tokio::sync::Notify::new());
+  ) -> (Arc<Navigations>, Arc<std::sync::Mutex<crate::frame_cache::FrameCache>>) {
+    let navigations = Arc::new(Navigations::default());
+    let frames = Arc::new(std::sync::Mutex::new(crate::frame_cache::FrameCache::new("f1")));
     dispatcher.register_lifecycle_tracker(
       session_id,
-      Arc::clone(&state),
-      notify,
-      frame_state_observer(
-        Arc::new(std::sync::Mutex::new(crate::frame_cache::FrameCache::new(session_id))),
-        crate::events::EventEmitter::new(),
-      ),
+      LifecycleTracker {
+        navigations: Arc::clone(&navigations),
+        frames: Arc::clone(&frames),
+        frame_observer: frame_state_observer(Arc::clone(&frames), crate::events::EventEmitter::new()),
+      },
     );
-    state
+    (navigations, frames)
+  }
+
+  /// What `navigations` says without waiting.
+  fn now(answer: impl Future<Output = Result<Moved>>) -> Option<Moved> {
+    futures::FutureExt::now_or_never(answer).map(|moved| moved.expect("no navigation failed"))
+  }
+
+  fn document(loader: &str) -> Option<Moved> {
+    Some(Moved::NewDocument(loader.into()))
   }
 
   #[test]
   fn frame_cache_is_current_when_lifecycle_waiters_are_released() {
     let dispatcher = CdpDispatcher::new();
-    let state = register_test_tracker(&dispatcher, "s1");
-    let cache = Arc::new(std::sync::Mutex::new(crate::frame_cache::FrameCache::new("f1")));
-    dispatcher.register_lifecycle_tracker(
-      "s1",
-      Arc::clone(&state),
-      Arc::default(),
-      frame_state_observer(Arc::clone(&cache), crate::events::EventEmitter::new()),
-    );
+    let (navigations, cache) = register_test_tracker(&dispatcher, "s1");
     dispatcher.dispatch_message(
       br#"{"method":"Page.frameNavigated","sessionId":"s1","params":{"frame":{"id":"f1","loaderId":"L1","url":"https://example.test/"}}}"#,
     );
-    assert_eq!(lock_or_recover(&state).fired, crate::backend::cdp::LC_COMMIT);
+    assert_eq!(now(navigations.replaced(Mark::default(), Commit)), document("L1"));
+    let shown = navigations.mark();
     assert_eq!(
       lock_or_recover(&cache).record("f1").unwrap().info.url,
       "https://example.test/"
@@ -363,9 +363,11 @@ mod dispatcher_tests {
       lock_or_recover(&cache).record("child").unwrap().info.url,
       "https://example.test/frame#a"
     );
-    assert_eq!(lock_or_recover(&state).current_loader_id, "L1");
-    assert_eq!(lock_or_recover(&state).same_document_seq, 1);
-    assert_eq!(lock_or_recover(&state).same_document_frame, "child");
+    assert_eq!(
+      now(navigations.moved(shown, Commit)),
+      None,
+      "a child's navigations are not the page's"
+    );
     dispatcher.dispatch_message(
       br#"{"method":"Page.frameAttached","sessionId":"s1","params":{"frameId":"grandchild","parentFrameId":"child"}}"#,
     );
@@ -376,21 +378,23 @@ mod dispatcher_tests {
     assert!(lock_or_recover(&cache).record("grandchild").unwrap().detached);
     dispatcher.register_lifecycle_tracker(
       "remote",
-      Arc::new(std::sync::Mutex::new(crate::backend::cdp::LifecycleState::new())),
-      Arc::default(),
-      frame_state_observer_for_renderer(
-        Arc::clone(&cache),
-        crate::events::EventEmitter::new(),
-        "child".into(),
-        "f1".into(),
-      ),
+      LifecycleTracker {
+        navigations: Arc::default(),
+        frames: Arc::clone(&cache),
+        frame_observer: frame_state_observer_for_renderer(
+          Arc::clone(&cache),
+          crate::events::EventEmitter::new(),
+          "child".into(),
+          "f1".into(),
+        ),
+      },
     );
     dispatcher.dispatch_message(
       br#"{"method":"Page.frameNavigated","sessionId":"remote","params":{"frame":{"id":"child","loaderId":"L2","name":"child","url":"https://remote.test/"}}}"#,
     );
     assert_eq!(lock_or_recover(&cache).parent_id("child").as_deref(), Some("f1"));
     assert!(!lock_or_recover(&cache).record("child").unwrap().detached);
-    assert_eq!(lock_or_recover(&state).current_loader_id, "L1");
+    assert_eq!(now(navigations.moved(shown, Commit)), None);
     dispatcher.dispatch_message(br#"{"method":"Page.frameDetached","sessionId":"s1","params":{"frameId":"child"}}"#);
     assert!(lock_or_recover(&cache).record("child").unwrap().detached);
   }
@@ -424,34 +428,24 @@ mod dispatcher_tests {
   #[test]
   fn lifecycle_dispatch_commit_then_load_updates_state() {
     let dispatcher = CdpDispatcher::new();
-    let state = register_test_tracker(&dispatcher, "s1");
+    let (navigations, _) = register_test_tracker(&dispatcher, "s1");
 
     dispatcher.dispatch_message(
       br#"{"method":"Page.frameNavigated","sessionId":"s1","params":{"frame":{"id":"f1","loaderId":"L1","url":"https://example.test/"}}}"#,
     );
-    {
-      let guard = lock_or_recover(&state);
-      assert_eq!(guard.current_loader_id, "L1");
-      assert_eq!(guard.fired, crate::backend::cdp::LC_COMMIT);
-    }
+    assert_eq!(now(navigations.replaced(Mark::default(), Commit)), document("L1"));
+    assert_eq!(now(navigations.replaced(Mark::default(), Load)), None);
 
     dispatcher.dispatch_message(
       br#"{"method":"Page.lifecycleEvent","sessionId":"s1","params":{"frameId":"f1","loaderId":"L1","name":"load"}}"#,
     );
-    {
-      let guard = lock_or_recover(&state);
-      assert_eq!(guard.current_loader_id, "L1");
-      assert_eq!(
-        guard.fired,
-        crate::backend::cdp::LC_COMMIT | crate::backend::cdp::LC_LOAD
-      );
-    }
+    assert_eq!(now(navigations.replaced(Mark::default(), Load)), document("L1"));
   }
 
   #[test]
   fn lifecycle_dispatch_subframe_navigation_does_not_clobber_main() {
     let dispatcher = CdpDispatcher::new();
-    let state = register_test_tracker(&dispatcher, "s1");
+    let (navigations, _) = register_test_tracker(&dispatcher, "s1");
 
     dispatcher.dispatch_message(
       br#"{"method":"Page.frameNavigated","sessionId":"s1","params":{"frame":{"id":"f1","loaderId":"L1","url":"https://example.test/"}}}"#,
@@ -460,15 +454,15 @@ mod dispatcher_tests {
     dispatcher.dispatch_message(
       br#"{"method":"Page.frameNavigated","sessionId":"s1","params":{"frame":{"id":"f2","parentId":"f1","loaderId":"L2","url":"https://sub.example.test/"}}}"#,
     );
-    let guard = lock_or_recover(&state);
-    assert_eq!(guard.current_loader_id, "L1");
-    assert_eq!(guard.fired, crate::backend::cdp::LC_COMMIT);
+    let shown = navigations.mark();
+    assert_eq!(now(navigations.replaced(shown, Commit)), None);
+    assert_eq!(now(navigations.replaced(Mark::default(), Commit)), document("L1"));
   }
 
   #[test]
   fn lifecycle_dispatch_mismatched_loader_id_is_ignored() {
     let dispatcher = CdpDispatcher::new();
-    let state = register_test_tracker(&dispatcher, "s1");
+    let (navigations, _) = register_test_tracker(&dispatcher, "s1");
 
     dispatcher.dispatch_message(
       br#"{"method":"Page.frameNavigated","sessionId":"s1","params":{"frame":{"id":"f1","loaderId":"L1","url":"https://example.test/"}}}"#,
@@ -477,17 +471,20 @@ mod dispatcher_tests {
     dispatcher.dispatch_message(
       br#"{"method":"Page.lifecycleEvent","sessionId":"s1","params":{"frameId":"f2","loaderId":"OTHER","name":"load"}}"#,
     );
-    let guard = lock_or_recover(&state);
-    assert_eq!(guard.fired, crate::backend::cdp::LC_COMMIT);
+    assert_eq!(now(navigations.replaced(Mark::default(), Load)), None);
   }
 
   #[test]
   fn lifecycle_dispatch_target_crashed_sets_flag() {
     let dispatcher = CdpDispatcher::new();
-    let state = register_test_tracker(&dispatcher, "s1");
+    let (navigations, _) = register_test_tracker(&dispatcher, "s1");
 
     dispatcher.dispatch_message(br#"{"method":"Inspector.targetCrashed","sessionId":"s1","params":{}}"#);
-    assert!(lock_or_recover(&state).crashed);
+    let waited = futures::FutureExt::now_or_never(navigations.moved(Mark::default(), Load));
+    assert!(
+      matches!(waited, Some(Err(crate::error::FerriError::TargetClosed { .. }))),
+      "{waited:?}"
+    );
   }
 
   #[test]

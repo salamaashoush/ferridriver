@@ -74,8 +74,8 @@ pub(super) async fn handle_request_will_be_sent(ctx: &TargetListenerCtx, event: 
     .insert(event.request_id, req.clone());
   let log = arc_swap::Guard::into_inner(ctx.network_log.load());
   crate::state::push_capped(&mut *log.write().await, req.clone(), crate::state::NETWORK_LOG_CAP);
-  if is_navigation_request {
-    ctx.nav_slot.set_for_loader(req.clone(), event.loader_id);
+  if is_navigation_request && req.frame_id().is_some_and(|frame| super::is_main_frame(ctx, frame)) {
+    ctx.navigations.requested(&event.loader_id, req.clone());
   }
   ctx.emitter.emit(crate::events::PageEvent::Request(req));
 }

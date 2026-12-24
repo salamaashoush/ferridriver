@@ -236,10 +236,6 @@ pub struct WebKitPageInner {
   /// on `Network.responseReceived`, and removes on terminal
   /// finished/failed events.
   pub(crate) requests: Arc<std::sync::Mutex<rustc_hash::FxHashMap<String, crate::network::Request>>>,
-  /// Slot holding the most-recent main-document `Request` so
-  /// [`WebKitPage::goto`] / [`WebKitPage::reload`] / history traversals can resolve
-  /// the navigation `Response` without polling.
-  pub(crate) nav_request_slot: crate::network::NavRequestSlot,
   /// Registered network-interception routes. Listener consults this
   /// vec on `Network.requestIntercepted` to decide which handler to
   /// invoke.
@@ -290,7 +286,7 @@ pub struct WebKitPageInner {
   /// `domContentEventFired` / `frameNavigated` survivably across
   /// cross-process target swaps (the listener re-subscribes to the new
   /// target on commit, so events continue arriving here).
-  pub(crate) lifecycle: Arc<LifecycleSignals>,
+  pub(crate) navigations: Arc<crate::backend::navigation::Navigations>,
   /// Where the listener writes console/network/dialog events. Swapped
   /// in by [`WebKitPage::attach_listeners`] so the always-on listener (spawned
   /// from [`WebKitPage::attach`]) writes to the caller's logs once they're
@@ -417,7 +413,6 @@ impl WebKitPage {
           bootstrap_mobile: initial_mobile,
         })),
         requests: Arc::new(std::sync::Mutex::new(rustc_hash::FxHashMap::default())),
-        nav_request_slot: crate::network::NavRequestSlot::new(),
         routes: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         intercept_enabled: Arc::new(AtomicBool::new(false)),
         settings: Arc::new(std::sync::Mutex::new(settings)),
@@ -432,7 +427,7 @@ impl WebKitPage {
         screencast_hub: crate::backend::screencast::ScreencastHub::default(),
         network_idle: Arc::default(),
         mouse: Arc::default(),
-        lifecycle: Arc::new(LifecycleSignals::default()),
+        navigations: Arc::default(),
         console_log: Arc::new(ArcSwap::from_pointee(tokio::sync::RwLock::new(Vec::new()))),
         network_log: Arc::new(ArcSwap::from_pointee(tokio::sync::RwLock::new(Vec::new()))),
         dialog_log: Arc::new(ArcSwap::from_pointee(tokio::sync::RwLock::new(Vec::new()))),
@@ -489,12 +484,11 @@ impl WebKitPage {
   /// document (`wkPage.ts` waits on the same commit before `reportAsNew`).
   async fn first_document_committed(&self, events: &mut crate::events::EventSubscription<crate::events::PageEvent>) {
     loop {
-      let committed = self.lifecycle.notify.notified();
-      if self.lifecycle.seen(NavLifecycle::Commit) || self.is_closed() {
+      if self.is_closed() {
         return;
       }
       tokio::select! {
-        () = committed => {},
+        () = self.navigations.committed_since(crate::backend::navigation::Mark::default()) => return,
         event = events.recv() => {
           if matches!(event, None | Some(crate::events::PageEvent::Close)) {
             return;
@@ -992,4 +986,4 @@ mod lifecycle;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use lifecycle::{EngineLatch, LifecycleSignals};
+pub(crate) use lifecycle::EngineLatch;

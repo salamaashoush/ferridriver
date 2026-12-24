@@ -24,6 +24,7 @@ pub(crate) mod http;
 #[cfg(feature = "firefox")]
 pub mod juggler;
 mod media;
+pub(crate) mod navigation;
 pub(crate) mod pdf;
 pub(crate) mod pipe_child;
 #[cfg(any(feature = "firefox", feature = "webkit"))]

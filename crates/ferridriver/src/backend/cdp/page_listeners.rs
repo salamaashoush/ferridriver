@@ -51,7 +51,7 @@ impl CdpPage {
       Arc::clone(&self.target_id),
       network_log,
       self.events.clone(),
-      self.nav_request_slot.clone(),
+      Arc::clone(&self.navigations),
       Arc::clone(&self.shared.scoped_secrets),
     ));
     tasks.push(Self::spawn_dialog_listener(
@@ -374,28 +374,28 @@ impl CdpPage {
     target_id: Arc<str>,
     network_log: Arc<RwLock<Vec<NetworkRequest>>>,
     emitter: crate::events::EventEmitter,
-    nav_request_slot: crate::network::NavRequestSlot,
+    navigations: Arc<crate::backend::navigation::Navigations>,
     scoped_secrets: Arc<arc_swap::ArcSwapOption<crate::secret_fill::ScopedSecretStore>>,
   ) -> tokio::task::AbortHandle {
     // `Page` rides the same tap so a document's commit is seen in wire
     // order after its request: that is what lets a navigation waiter
     // tell "no request" from "request not processed yet".
     let mut rx = transport.tap_event_domains(&["Network", "Page"], session_id.as_deref());
-    let commits = nav_request_slot.clone();
-    let main_frame = Arc::clone(&target_id);
+    navigations.follow_requests();
+    let shown = Arc::clone(&navigations);
     let tracker: Arc<NetworkTracker> = Arc::new(NetworkTracker::new(
       transport,
       session_id.clone(),
       target_id,
-      nav_request_slot,
+      navigations,
       scoped_secrets,
     ));
     tokio::spawn(async move {
       while let Some(message) = next_of(&mut rx, session_id.as_deref()).await {
         let Some(event) = message.event() else { continue };
         match event {
-          CdpEvent::PageFrameNavigated(event) if event.frame.id == *main_frame => {
-            commits.commit_loader(event.frame.loader_id.clone());
+          CdpEvent::PageFrameNavigated(event) if event.frame.parent_id.is_none() => {
+            shown.shown(&event.frame.loader_id);
           },
           CdpEvent::NetworkRequestWillBeSent(event) => {
             tracker.on_request_will_be_sent(event, &network_log, &emitter).await;

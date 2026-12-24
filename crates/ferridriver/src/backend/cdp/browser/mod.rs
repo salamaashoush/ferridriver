@@ -657,8 +657,6 @@ impl CdpBrowser {
   }
 
   pub(super) fn adopted_page(&self, target_id: String, sid: Option<String>) -> CdpPage {
-    let lc_state = Arc::new(std::sync::Mutex::new(LifecycleState::new()));
-    let lc_notify = Arc::new(tokio::sync::Notify::new());
     let shared = super::super::SharedPageState::new(&target_id);
     if let Some(ref session_id) = sid {
       self.network_registry.register_page_session(session_id, None);
@@ -689,10 +687,8 @@ impl CdpBrowser {
       window_id: Arc::new(tokio::sync::OnceCell::new()),
       context_screen: Arc::new(std::sync::Mutex::new(None)),
       seeded_frame_tree: Arc::new(std::sync::Mutex::new(None)),
-      lifecycle: lc_state,
-      lifecycle_notify: lc_notify,
+      navigations: Arc::default(),
       injected_script: Arc::new(InjectedScriptManager::new()),
-      nav_request_slot: crate::network::NavRequestSlot::new(),
       file_chooser_intercept_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
       screencast_hub: crate::backend::screencast::ScreencastHub::default(),
       screen_recorder: recording::ScreenRecorder::default(),
@@ -953,8 +949,6 @@ impl CdpBrowser {
       .acquire_page_target(browser_context_id, viewport, desired_metrics.as_ref(), options)
       .await?;
 
-    let lc_state = Arc::new(std::sync::Mutex::new(LifecycleState::new()));
-    let lc_notify = Arc::new(tokio::sync::Notify::new());
     let injected_script = Arc::new(InjectedScriptManager::new());
     // The init script rode the parallel batch above — flag the
     // manager as already-injected so subsequent
@@ -992,10 +986,8 @@ impl CdpBrowser {
       window_id: Arc::new(tokio::sync::OnceCell::new()),
       context_screen: Arc::new(std::sync::Mutex::new(None)),
       seeded_frame_tree: Arc::default(),
-      lifecycle: Arc::clone(&lc_state),
-      lifecycle_notify: Arc::clone(&lc_notify),
+      navigations: Arc::default(),
       injected_script,
-      nav_request_slot: crate::network::NavRequestSlot::new(),
       file_chooser_intercept_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
       screencast_hub: crate::backend::screencast::ScreencastHub::default(),
       screen_recorder: recording::ScreenRecorder::default(),
@@ -1012,12 +1004,9 @@ impl CdpBrowser {
     }));
 
     // Register lifecycle tracker in the transport reader (synchronous update, zero overhead)
-    page.transport.register_lifecycle_tracker(
-      page.session_id.as_deref().unwrap_or(""),
-      Arc::clone(&page.lifecycle),
-      Arc::clone(&page.lifecycle_notify),
-      page.frame_observer(),
-    );
+    page
+      .transport
+      .register_lifecycle_tracker(page.session_id.as_deref().unwrap_or(""), page.navigation_tracker());
 
     // Seed `main_frame_id` from `target_id`. For regular page targets
     // (everything we create here), Chrome's top-level frameId equals

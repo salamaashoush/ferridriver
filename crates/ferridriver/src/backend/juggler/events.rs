@@ -135,6 +135,10 @@ impl JugglerPage {
       JugglerEvent::PageWorkerDestroyed(event) => self.worker_destroyed(&event.worker_id),
       JugglerEvent::PageFileChooserOpened(event) => self.file_chooser_opened(event),
       JugglerEvent::PageNavigationCommitted(document) => {
+        if self.documents.is_main(&document.frame_id) {
+          let navigation = document.navigation_id.as_deref().unwrap_or_default();
+          self.documents.navigations.shown(navigation);
+        }
         self.workers_leave(Some(&document.frame_id));
         self.events.emit(PageEvent::FrameNavigated(FrameInfo {
           parent_frame_id: self.parent_of(&document.frame_id),

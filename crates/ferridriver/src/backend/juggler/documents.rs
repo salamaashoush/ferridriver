@@ -1,5 +1,4 @@
-//! The frames of a page, the worlds scripts run in, and where each
-//! navigation has got to.
+//! The frames of a page, the worlds scripts run in, and its navigations.
 //!
 //! Everything here follows the page's events as they are read (see
 //! [`Session::observe`]), so an answer never finds it out of date: after
@@ -8,7 +7,6 @@
 //!
 //! [`Session::observe`]: super::Session::observe
 
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -16,6 +14,7 @@ use tokio::sync::watch;
 
 use super::protocol::JugglerEvent;
 use super::protocol::page::{FiredName, NavigationCommittedEvent};
+use crate::backend::navigation::Navigations;
 use crate::backend::{FrameInfo, NavLifecycle};
 use crate::error::{FerriError, Result};
 use crate::frame_cache::FrameCache;
@@ -25,45 +24,6 @@ use crate::frame_cache::FrameCache;
 pub type World = str;
 pub const MAIN: &World = "";
 pub const UTILITY: &World = "__playwright_utility_world__";
-
-/// How many documents back a navigation looks for its own.
-const RECENT: usize = 16;
-
-/// What the main frame shows, and what became of its navigations.
-#[derive(Debug, Default, Clone)]
-struct Progress {
-  ready: bool,
-  /// Counts main-frame documents.
-  documents: u64,
-  /// The latest of them, by their navigation and address.
-  recent: VecDeque<(String, String)>,
-  content_loaded: bool,
-  loaded: bool,
-  /// Counts moves within a document.
-  moves: u64,
-  /// Counts requests for a document.
-  requests: u64,
-  aborted: Vec<(String, String)>,
-  /// The request that fetches the main frame's next document, and the
-  /// navigation it is for: with it the navigation fails.
-  pending: Option<(String, String)>,
-}
-
-/// A place in the main frame's history of documents, to wait from.
-#[derive(Debug, Clone, Copy)]
-pub struct Mark {
-  documents: u64,
-  moves: u64,
-  requests: u64,
-  aborted: usize,
-}
-
-/// How a navigation nobody knows the id of ended.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Moved {
-  NewDocument,
-  WithinDocument,
-}
 
 #[derive(Default)]
 struct Contexts {
@@ -78,7 +38,8 @@ pub struct Documents {
   contexts: Mutex<Contexts>,
   /// Counts context changes, for those who wait for one.
   changed: watch::Sender<u64>,
-  progress: watch::Sender<Progress>,
+  ready: watch::Sender<bool>,
+  pub(super) navigations: Navigations,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -88,11 +49,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Documents {
   #[must_use]
   pub fn new(frames: Arc<Mutex<FrameCache>>) -> Self {
+    let navigations = Navigations::default();
+    navigations.follow_requests();
     Self {
       frames,
       contexts: Mutex::default(),
       changed: watch::channel(0).0,
-      progress: watch::channel(Progress::default()).0,
+      ready: watch::channel(false).0,
+      navigations,
     }
   }
 
@@ -101,7 +65,7 @@ impl Documents {
     lock(&self.frames).main_frame_id()
   }
 
-  fn is_main(&self, frame: &str) -> bool {
+  pub(super) fn is_main(&self, frame: &str) -> bool {
     *self.main_frame() == *frame
   }
 
@@ -113,7 +77,7 @@ impl Documents {
         name: String::new(),
         url: String::new(),
       }),
-      JugglerEvent::PageReady => self.progress.send_modify(|progress| progress.ready = true),
+      JugglerEvent::PageReady => self.ready.send_modify(|ready| *ready = true),
       JugglerEvent::PageFrameDetached(frame) => {
         lock(&self.frames).detach(&frame.frame_id);
         lock(&self.contexts).current.remove(&frame.frame_id);
@@ -123,16 +87,17 @@ impl Documents {
       JugglerEvent::PageSameDocumentNavigation(moved) => {
         lock(&self.frames).navigated_within(&moved.frame_id, &moved.url);
         if self.is_main(&moved.frame_id) {
-          self.progress.send_modify(|progress| progress.moves += 1);
+          self.navigations.moved_within("");
         }
       },
+      JugglerEvent::PageCrashed => self.navigations.crashed(),
       JugglerEvent::PageNavigationAborted(aborted) if self.is_main(&aborted.frame_id) => {
-        self.aborted(&aborted.navigation_id, &aborted.error_text);
+        self.navigations.failed(&aborted.navigation_id, &aborted.error_text);
       },
       JugglerEvent::PageEventFired(fired) if self.is_main(&fired.frame_id) => {
-        self.progress.send_modify(|progress| match fired.name {
-          FiredName::Load => progress.loaded = true,
-          FiredName::DOMContentLoaded => progress.content_loaded = true,
+        self.navigations.fired(match fired.name {
+          FiredName::Load => NavLifecycle::Load,
+          FiredName::DOMContentLoaded => NavLifecycle::DomContentLoaded,
         });
       },
       JugglerEvent::RuntimeExecutionContextCreated(created) => {
@@ -170,67 +135,9 @@ impl Documents {
       });
     }
     if self.is_main(&document.frame_id) {
-      self.progress.send_modify(|progress| {
-        progress.documents += 1;
-        if progress.recent.len() == RECENT {
-          progress.recent.pop_front();
-        }
-        progress
-          .recent
-          .push_back((document.navigation_id.clone().unwrap_or_default(), document.url.clone()));
-        progress.content_loaded = false;
-        progress.loaded = false;
-        progress.pending = None;
-      });
+      let navigation = document.navigation_id.as_deref().unwrap_or_default();
+      self.navigations.committed(navigation, &document.url);
     }
-  }
-
-  /// `request` now fetches the document of `navigation`.
-  pub fn requested(&self, request: &str, frame: &str, navigation: &str) {
-    if self.is_main(frame) {
-      let pending = Some((request.to_string(), navigation.to_string()));
-      self.progress.send_modify(|progress| {
-        progress.pending = pending;
-        progress.requests += 1;
-      });
-    }
-  }
-
-  #[must_use]
-  pub fn requested_since(&self, since: Mark) -> bool {
-    self.progress.borrow().requests > since.requests
-  }
-
-  /// A request failed, which the main frame's next document may have been
-  /// waiting for.
-  pub fn request_failed(&self, request: &str, error: &str) {
-    self.progress.send_if_modified(|progress| {
-      let Some((_, navigation)) = progress.pending.take_if(|(pending, _)| pending == request) else {
-        return false;
-      };
-      progress.aborted.push((navigation, error.to_string()));
-      true
-    });
-  }
-
-  /// The document `frame` was waiting for is a download instead.
-  pub fn download_starts(&self, frame: &str) {
-    if self.is_main(frame) {
-      self.progress.send_modify(|progress| {
-        let navigation = progress.pending.take().map(|(_, navigation)| navigation);
-        progress
-          .aborted
-          .push((navigation.unwrap_or_default(), "Download is starting".to_string()));
-      });
-    }
-  }
-
-  /// The main frame's navigation `id` ended without a document: the
-  /// browser says so, or its request failed.
-  pub fn aborted(&self, id: &str, error: &str) {
-    self
-      .progress
-      .send_modify(|progress| progress.aborted.push((id.to_string(), error.to_string())));
   }
 
   /// The context of `world` in `frame`, the main frame when `None`. A
@@ -316,87 +223,9 @@ impl Documents {
   /// # Errors
   /// When the page closes first.
   pub async fn ready(&self) -> Result<()> {
-    self.until(|progress| progress.ready.then_some(Ok(()))).await
-  }
-
-  /// Where the main frame is now, to be taken before what moves it.
-  #[must_use]
-  pub fn mark(&self) -> Mark {
-    let progress = self.progress.borrow();
-    Mark {
-      documents: progress.documents,
-      moves: progress.moves,
-      requests: progress.requests,
-      aborted: progress.aborted.len(),
-    }
-  }
-
-  /// Wait until the document of `navigation` to `url`, or one that came
-  /// after it, is as far as `lifecycle`.
-  ///
-  /// # Errors
-  /// When the navigation was aborted, or another one came before it.
-  pub async fn reached(&self, navigation: &str, url: &str, since: Mark, lifecycle: NavLifecycle) -> Result<()> {
-    self
-      .until(|progress| {
-        let new = usize::try_from(progress.documents - since.documents).unwrap_or(RECENT);
-        let mut committed = progress.recent.iter().rev().take(new);
-        if let Some((_, other)) = progress.recent.back().filter(|_| new > 0) {
-          if committed.any(|(id, _)| id == navigation) {
-            return progress.seen(lifecycle).then_some(Ok(()));
-          }
-          return Some(Err(FerriError::backend(format!(
-            "Navigation to \"{url}\" is interrupted by another navigation to \"{other}\""
-          ))));
-        }
-        let mut aborted = progress.aborted.iter().skip(since.aborted);
-        aborted
-          .find(|(id, _)| id == navigation || id.is_empty())
-          .map(|(_, error)| Err(FerriError::backend(error.clone())))
-      })
-      .await
-  }
-
-  /// Wait for whatever moves the main frame next, a new document as far
-  /// as `lifecycle`.
-  ///
-  /// # Errors
-  /// When the navigation was aborted.
-  pub async fn moved(&self, since: Mark, lifecycle: NavLifecycle) -> Result<Moved> {
-    self
-      .until(|progress| {
-        if progress.documents > since.documents {
-          return progress.seen(lifecycle).then_some(Ok(Moved::NewDocument));
-        }
-        if let Some((_, error)) = progress.aborted.get(since.aborted) {
-          return Some(Err(FerriError::backend(error.clone())));
-        }
-        (progress.moves > since.moves).then_some(Ok(Moved::WithinDocument))
-      })
-      .await
-  }
-
-  async fn until<T>(&self, done: impl Fn(&Progress) -> Option<Result<T>>) -> Result<T> {
-    let mut progress = self.progress.subscribe();
-    loop {
-      let outcome = done(&progress.borrow_and_update());
-      if let Some(outcome) = outcome {
-        return outcome;
-      }
-      if progress.changed().await.is_err() {
-        return Err(FerriError::closed("the page is closed"));
-      }
-    }
-  }
-}
-
-impl Progress {
-  fn seen(&self, lifecycle: NavLifecycle) -> bool {
-    match lifecycle {
-      NavLifecycle::Commit => self.documents > 0,
-      NavLifecycle::DomContentLoaded => self.content_loaded,
-      NavLifecycle::Load => self.loaded,
-    }
+    let mut ready = self.ready.subscribe();
+    let ready = ready.wait_for(|ready| *ready).await;
+    ready.map(|_| ()).map_err(|_| FerriError::closed("the page is closed"))
   }
 }
 
@@ -427,18 +256,6 @@ mod tests {
       "Runtime.executionContextCreated",
       &json!({ "executionContextId": id, "auxData": { "frameId": frame, "name": world } }),
     );
-  }
-
-  fn commit(documents: &Documents, frame: &str, navigation: &str) {
-    tell(
-      documents,
-      "Page.navigationCommitted",
-      &json!({ "frameId": frame, "navigationId": navigation, "url": "https://example.com/", "name": "" }),
-    );
-  }
-
-  fn fired(documents: &Documents, frame: &str, name: &str) {
-    tell(documents, "Page.eventFired", &json!({ "frameId": frame, "name": name }));
   }
 
   #[tokio::test(start_paused = true)]
@@ -483,80 +300,5 @@ mod tests {
     tell(&page, "Page.frameDetached", &json!({ "frameId": "child" }));
     let error = page.context(Some("child"), MAIN, SOON).await.expect_err("gone");
     assert!(error.to_string().contains("Frame was detached"), "{error}");
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn a_navigation_ends_with_its_own_document() {
-    let page = page();
-    commit(&page, "main", "nav-1");
-    fired(&page, "main", "load");
-    let since = page.mark();
-    let mut loaded = Box::pin(page.reached("nav-2", "https://example.com/", since, NavLifecycle::Load));
-    assert!(
-      futures::poll!(&mut loaded).is_pending(),
-      "the old document's load does not count"
-    );
-    fired(&page, "child", "load");
-    commit(&page, "main", "nav-2");
-    assert!(futures::poll!(&mut loaded).is_pending());
-    fired(&page, "main", "load");
-    loaded.await.expect("loaded");
-  }
-
-  #[tokio::test]
-  async fn an_aborted_navigation_says_why() {
-    let page = page();
-    let since = page.mark();
-    page.aborted("nav-9", "of another");
-    page.aborted("nav-1", "NS_BINDING_ABORTED");
-    let error = page
-      .reached("nav-1", "https://example.com/", since, NavLifecycle::Load)
-      .await
-      .expect_err("aborted");
-    assert!(error.to_string().contains("NS_BINDING_ABORTED"), "{error}");
-    let since = page.mark();
-    tell(
-      &page,
-      "Page.sameDocumentNavigation",
-      &json!({ "frameId": "main", "url": "https://example.com/#a" }),
-    );
-    assert_eq!(
-      page.moved(since, NavLifecycle::Load).await.expect("moved"),
-      Moved::WithinDocument
-    );
-  }
-
-  #[tokio::test]
-  async fn a_navigation_fails_with_the_request_for_its_document() {
-    let page = page();
-    let since = page.mark();
-    page.requested("r-1", "main", "nav-1");
-    page.request_failed("r-9", "NS_ERROR_OF_AN_IMAGE");
-    page.requested("r-2", "main", "nav-1");
-    page.request_failed("r-1", "NS_ERROR_BEFORE_THE_REDIRECT");
-    page.request_failed("r-2", "NS_ERROR_CONNECTION_REFUSED");
-    let error = page
-      .reached("nav-1", "https://example.com/", since, NavLifecycle::Load)
-      .await
-      .expect_err("failed");
-    assert!(error.to_string().contains("CONNECTION_REFUSED"), "{error}");
-  }
-
-  #[tokio::test]
-  async fn a_navigation_that_another_overtook_says_so() {
-    let page = page();
-    let since = page.mark();
-    commit(&page, "main", "nav-2");
-    let wait = |navigation| page.reached(navigation, "https://example.com/slow", since, NavLifecycle::Load);
-    let error = wait("nav-1").await.expect_err("overtaken").to_string();
-    assert!(
-      error.contains("slow\" is interrupted by another navigation to \"https://example.com/\""),
-      "{error}"
-    );
-    commit(&page, "main", "nav-3");
-    fired(&page, "main", "load");
-    wait("nav-2")
-      .await
-      .expect("one that came later is where the page is now");
   }
 }

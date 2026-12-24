@@ -6,7 +6,7 @@
 //! it and call `dispatch_message`.
 //!
 //! Navigation waits are driven entirely off the per-session
-//! [`super::LifecycleState`] (commit + lifecycle, both gated on the
+//! [`crate::backend::navigation::Navigations`] (commit + lifecycle, both gated on the
 //! navigation's `loaderId`). `Page.loadEventFired` / `Page.domContentEventFired`
 //! are deliberately ignored — they're page-level events with no
 //! loaderId, so a late-arriving `loadEventFired` from a previous
@@ -340,16 +340,8 @@ impl CdpTransport {
     self.dispatcher.tap_iframe_targets()
   }
 
-  pub fn register_lifecycle_tracker(
-    &self,
-    session_id: &str,
-    state: Arc<std::sync::Mutex<super::LifecycleState>>,
-    notify: Arc<tokio::sync::Notify>,
-    frame_observer: FrameStateObserver,
-  ) {
-    self
-      .dispatcher
-      .register_lifecycle_tracker(session_id, state, notify, frame_observer);
+  pub(crate) fn register_lifecycle_tracker(&self, session_id: &str, tracker: LifecycleTracker) {
+    self.dispatcher.register_lifecycle_tracker(session_id, tracker);
   }
 
   /// Release everything the dispatcher holds for a page session that is
@@ -531,8 +523,8 @@ fn make_frame_state_observer(
 }
 
 pub(crate) struct LifecycleTracker {
-  pub state: Arc<std::sync::Mutex<super::LifecycleState>>,
-  pub notify: Arc<tokio::sync::Notify>,
+  pub navigations: Arc<crate::backend::navigation::Navigations>,
+  pub frames: Arc<std::sync::Mutex<crate::frame_cache::FrameCache>>,
   pub frame_observer: super::transport::FrameStateObserver,
 }
 

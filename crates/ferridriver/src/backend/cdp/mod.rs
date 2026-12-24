@@ -67,9 +67,7 @@ use std::time::Duration;
 use tokio::sync::RwLock;
 use transport::{CdpMessage, CdpTransport, Prepared};
 
-pub(crate) const LC_COMMIT: u8 = 0b001;
-pub(crate) const LC_DOMCONTENTLOADED: u8 = 0b010;
-pub(crate) const LC_LOAD: u8 = 0b100;
+use super::navigation::{Mark, Navigations};
 
 /// The name of the isolated world ferridriver's own scripts run in where
 /// the page's changes to the DOM objects must not reach them.
@@ -395,37 +393,6 @@ fn collect_frames(tree: &ferridriver_cdp_proto::page::FrameTree, out: &mut Vec<s
   }
 }
 
-/// Lifecycle state for a page's current document.
-/// Tracks which lifecycle events have fired and which document they belong to.
-/// Updated synchronously by the transport reader. Checked synchronously by `goto()`.
-pub struct LifecycleState {
-  /// loaderId of the current committed document (from Page.frameNavigated).
-  pub current_loader_id: String,
-  /// Generation counter bumped on every `Page.frameStartedNavigating`. A
-  /// post-input "settle" snapshots this before an action and waits for a
-  /// commit only if it advanced — Playwright's `waitForSignalsCreatedBy`
-  /// barrier, with zero cost when the action started no navigation.
-  pub nav_started_seq: u64,
-  /// Generation counter bumped on every `Page.frameNavigated` (commit). The
-  /// settle waits for THIS to advance (not a loaderId change) so a reload —
-  /// which re-commits the same loaderId — also satisfies the barrier.
-  pub nav_committed_seq: u64,
-  /// Generation counter bumped on every `Page.navigatedWithinDocument`
-  /// (any frame), with the frame it named. A history step onto an entry
-  /// of the same document commits no loader, so this is the only signal
-  /// that it landed.
-  pub same_document_seq: u64,
-  pub same_document_frame: String,
-  /// Lifecycle events fired for the current document.
-  pub fired: u8,
-  /// Set by the transport dispatcher when `Inspector.targetCrashed`
-  /// fires for the page's session. Goto/reload/wait-for-navigation
-  /// observe this and bail out with a typed error instead of stalling
-  /// until the lifecycle timeout. Mirrors Playwright's
-  /// `Page.openScope` cancellation in `raceNavigationAction`.
-  pub crashed: bool,
-}
-
 /// Per-page temp directory Chrome writes downloads into. Shared by the
 /// two `CdpPage` construction sites (attach-to-existing and `new_page`).
 fn new_downloads_dir() -> Result<Arc<DownloadsDir>> {
@@ -485,20 +452,6 @@ impl DownloadsDir {
     match self.remote.get() {
       Some(remote) => std::borrow::Cow::Borrowed(&remote.directory),
       None => self.local.path().to_string_lossy(),
-    }
-  }
-}
-
-impl LifecycleState {
-  fn new() -> Self {
-    Self {
-      current_loader_id: String::new(),
-      nav_started_seq: 0,
-      nav_committed_seq: 0,
-      same_document_seq: 0,
-      same_document_frame: String::new(),
-      fired: 0,
-      crashed: false,
     }
   }
 }
@@ -740,19 +693,11 @@ pub struct CdpPageInner {
   /// per new page. `None` for backends/paths that didn't pre-seed
   /// (e.g. attach-to-existing); callers fall back to a fresh fetch.
   seeded_frame_tree: Arc<std::sync::Mutex<Option<Vec<super::FrameInfo>>>>,
-  /// Lifecycle state for current document — tracks loaderId + fired events.
-  /// Updated synchronously by the transport reader task. Checked synchronously by `goto()`.
-  lifecycle: Arc<std::sync::Mutex<LifecycleState>>,
-  /// Notification sent when lifecycle state is updated.
-  lifecycle_notify: Arc<tokio::sync::Notify>,
+  /// Told by the reader of the connection, so current for whoever asks after
+  /// an answer.
+  navigations: Arc<Navigations>,
   /// Manager for lazy engine injection.
   injected_script: Arc<InjectedScriptManager>,
-  /// Most recent main-document `Request` observed by the network
-  /// listener. Cleared by `goto`/`reload`/`go_back`/`go_forward` before
-  /// issuing the navigation so same-document navigations (no new
-  /// request) resolve as "no response" — mirrors Playwright's
-  /// `Response | null` contract on `page.goto`.
-  nav_request_slot: crate::network::NavRequestSlot,
   /// Idempotency latch for `Page.setInterceptFileChooserDialog`.
   /// Mirrors Playwright's `_updateFileChooserInterception` lazy
   /// enabling: the CDP command fires once, the first time a user
@@ -1089,13 +1034,19 @@ impl InjectedScriptManager {
 }
 
 impl CdpPage {
+  /// What follows the events of this page's own session.
+  fn navigation_tracker(&self) -> transport::LifecycleTracker {
+    transport::LifecycleTracker {
+      navigations: Arc::clone(&self.navigations),
+      frames: Arc::clone(&self.frame_cache),
+      frame_observer: self.frame_observer(),
+    }
+  }
+
   async fn initialize_adopted_frame(&self) -> Result<()> {
-    self.transport.register_lifecycle_tracker(
-      self.session_id.as_deref().unwrap_or(""),
-      Arc::clone(&self.lifecycle),
-      Arc::clone(&self.lifecycle_notify),
-      self.frame_observer(),
-    );
+    self
+      .transport
+      .register_lifecycle_tracker(self.session_id.as_deref().unwrap_or(""), self.navigation_tracker());
     let tree = self.send_typed(&GetFrameTree {}).await?.frame_tree;
     let mut frames = Vec::new();
     collect_frames(&tree, &mut frames);
@@ -1113,12 +1064,6 @@ impl CdpPage {
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(frames);
     let _ = self.main_frame_id.set(tree.frame.id);
-    {
-      let mut lifecycle = self.lifecycle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-      if lifecycle.current_loader_id.is_empty() {
-        lifecycle.current_loader_id = tree.frame.loader_id;
-      }
-    }
     self.initialize_existing_renderers().await
   }
 
@@ -1293,16 +1238,11 @@ impl CdpPage {
   /// and has nothing left to commit.
   async fn first_document_committed(&self, events: &mut crate::events::EventSubscription<crate::events::PageEvent>) {
     loop {
-      let committed = self.lifecycle_notify.notified();
-      let (commits, crashed) = {
-        let lifecycle = self.lifecycle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        (lifecycle.nav_committed_seq, lifecycle.crashed)
-      };
-      if commits > 0 || crashed || self.is_closed() || !self.setup.on_initial_document() {
+      if self.is_closed() || !self.setup.on_initial_document() {
         return;
       }
       tokio::select! {
-        () = committed => {},
+        () = self.navigations.committed_since(Mark::default()) => return,
         event = events.recv() => {
           if matches!(event, None | Some(crate::events::PageEvent::Close)) {
             return;

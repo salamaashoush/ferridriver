@@ -9,8 +9,8 @@ use ferridriver_cdp_proto::{CdpEvent, Command, page, runtime};
 use rustc_hash::FxHashMap;
 use tokio::sync::Notify;
 
-use super::transport::{CdpMessage, IframeTargetEvent};
-use super::{CdpPage, InjectedScriptManager, LifecycleState, page_interception, settings};
+use super::transport::{CdpMessage, IframeTargetEvent, LifecycleTracker};
+use super::{CdpPage, InjectedScriptManager, page_interception, settings};
 use crate::error::{FerriError, Result};
 
 pub(super) struct AdoptedPages {
@@ -606,9 +606,12 @@ impl CdpPage {
     );
     self.transport.register_lifecycle_tracker(
       &renderer.session,
-      Arc::new(std::sync::Mutex::new(LifecycleState::new())),
-      Arc::new(Notify::new()),
-      observer,
+      LifecycleTracker {
+        // The page's navigations are those of its main frame.
+        navigations: Arc::default(),
+        frames: Arc::clone(&self.frame_cache),
+        frame_observer: observer,
+      },
     );
     let (enable_page, enable_runtime) = (page::Enable::default(), runtime::Enable {});
     tokio::try_join!(

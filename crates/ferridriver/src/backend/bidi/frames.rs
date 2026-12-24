@@ -12,7 +12,8 @@ use ferridriver_bidi_proto::BidiEvent;
 use rustc_hash::FxHashMap;
 
 use super::transport::{BidiMessage, EventObserver};
-use crate::backend::FrameInfo;
+use crate::backend::navigation::Navigations;
+use crate::backend::{FrameInfo, NavLifecycle};
 use crate::frame_cache::FrameCache;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -22,6 +23,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(super) fn frame_observer(
   context: Arc<str>,
   cache: Arc<Mutex<FrameCache>>,
+  navigations: Arc<Navigations>,
   closed: Arc<AtomicBool>,
 ) -> EventObserver {
   // Each child frame of the page, at any depth, and the frame it is in.
@@ -55,6 +57,9 @@ pub(super) fn frame_observer(
         lock(&cache).navigated_within(frame, url);
       }
     };
+    if let Some(event) = event.event() {
+      main_frame_moved(&context, &navigations, event);
+    }
     match event.event() {
       Some(BidiEvent::BrowsingContextContextCreated(created)) => {
         if let Some(parent) = &created.parent
@@ -84,6 +89,33 @@ pub(super) fn frame_observer(
     }
     true
   })
+}
+
+/// Tell `navigations` what `event` says of the page's own context.
+fn main_frame_moved(context: &str, navigations: &Navigations, event: &BidiEvent) {
+  let name = |navigation: &Option<String>| navigation.clone().unwrap_or_default();
+  match event {
+    BidiEvent::BrowsingContextNavigationCommitted(to) if to.context == context => {
+      navigations.committed(&name(&to.navigation), &to.url);
+    },
+    BidiEvent::BrowsingContextDomContentLoaded(of) if of.context == context => {
+      navigations.fired_in(&name(&of.navigation), NavLifecycle::DomContentLoaded);
+    },
+    BidiEvent::BrowsingContextLoad(of) if of.context == context => {
+      navigations.fired_in(&name(&of.navigation), NavLifecycle::Load);
+    },
+    BidiEvent::BrowsingContextFragmentNavigated(to) if to.context == context => {
+      navigations.moved_within(&name(&to.navigation));
+    },
+    BidiEvent::BrowsingContextHistoryUpdated(to) if to.context == context => navigations.moved_within(""),
+    BidiEvent::BrowsingContextNavigationAborted(ended) if ended.context == context => {
+      navigations.failed(&name(&ended.navigation), "Navigation aborted");
+    },
+    BidiEvent::BrowsingContextNavigationFailed(ended) if ended.context == context => {
+      navigations.failed(&name(&ended.navigation), "Navigation failed");
+    },
+    _ => {},
+  }
 }
 
 /// Whether a top-level context's first navigation has started, and whether

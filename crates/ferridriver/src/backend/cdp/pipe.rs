@@ -192,12 +192,7 @@ mod tests {
         crate::backend::transport_tasks::TransportTasks::new(tokio::sync::watch::channel(false).0, Vec::new()),
       ));
       let page = context_test_page(Arc::clone(&transport), session);
-      transport.register_lifecycle_tracker(
-        session,
-        Arc::clone(&page.lifecycle),
-        Arc::clone(&page.lifecycle_notify),
-        page.frame_observer(),
-      );
+      transport.register_lifecycle_tracker(session, page.navigation_tracker());
       let created = |session: &str, id| {
         json!({"sessionId":session, "method":"Runtime.executionContextCreated",
         "params":{"context":{"id":id,"auxData":{"frameId":"frame","isDefault":true}}}})
@@ -261,12 +256,7 @@ mod tests {
       dispatcher.dispatch_message(&serde_json::to_vec(&event).unwrap());
     }
     let page = context_test_page(Arc::clone(&transport), "existing");
-    transport.register_lifecycle_tracker(
-      "existing",
-      Arc::clone(&page.lifecycle),
-      Arc::clone(&page.lifecycle_notify),
-      page.frame_observer(),
-    );
+    transport.register_lifecycle_tracker("existing", page.navigation_tracker());
     let child = page.peek_frame_context("child");
     let main = page.peek_frame_context("frame");
     page.dispose_local();
@@ -361,14 +351,14 @@ mod tests {
       crate::backend::transport_tasks::TransportTasks::new(tokio::sync::watch::channel(false).0, Vec::new()),
     ));
     let log = Arc::new(tokio::sync::RwLock::new(Vec::new()));
-    let navigation = crate::network::NavRequestSlot::new();
+    let navigation = Arc::new(crate::backend::navigation::Navigations::default());
     let listener = super::super::CdpPage::spawn_network_listener(
       transport,
       Some(Arc::from("session")),
       Arc::from("page"),
       Arc::clone(&log),
       crate::events::EventEmitter::new(),
-      navigation.clone(),
+      Arc::clone(&navigation),
       Arc::new(arc_swap::ArcSwapOption::empty()),
     );
     for event in [
@@ -390,14 +380,15 @@ mod tests {
           "initiator": {"type": "parser"},
           "request": {"url": "http://example.com/frame", "method": "GET", "headers": {}}}
       }),
+      serde_json::json!({
+        "sessionId": "session", "method": "Page.frameNavigated",
+        "params": {"frame": {"id": "page", "loaderId": "document", "url": "http://example.com/"}}
+      }),
     ] {
       dispatcher.dispatch_message(&serde_json::to_vec(&event)?);
     }
-    let response = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-      let request = navigation.wait(std::time::Duration::from_secs(1)).await?;
-      request.response().await.ok().flatten()
-    })
-    .await;
+    let shown = crate::backend::navigation::Moved::NewDocument("document".into());
+    let response = tokio::time::timeout(std::time::Duration::from_secs(1), navigation.response(shown)).await;
     listener.abort();
     let response = response?.ok_or("initial navigation was lost before the listener task started")?;
     assert_eq!(response.status(), 200);

@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+use crate::backend::navigation::Mark;
 use crate::console_message::ConsoleMessage;
 use crate::error::{FerriError, Result};
 use crate::events::EventEmitter;
@@ -522,20 +523,13 @@ impl AnyPage {
     Box::pin(async move { page_dispatch!(self, goto(url, lifecycle, timeout_ms, referer)) }).await
   }
 
-  /// # Errors
-  ///
-  /// Forwards the error of the active backend's `wait_for_navigation`.
-  pub async fn wait_for_navigation(&self) -> Result<()> {
-    page_dispatch!(self, wait_for_navigation())
-  }
-
   /// Snapshot navigation state before an input action (cheap, no RTT).
   /// CDP-only; returns a trivial snapshot on other backends.
   #[must_use]
-  pub fn nav_snapshot(&self) -> (u64, u64) {
+  pub(crate) fn nav_snapshot(&self) -> Mark {
     match self {
       AnyPage::Cdp(p) => p.nav_snapshot(),
-      _ => (0, 0),
+      _ => Mark::default(),
     }
   }
 
@@ -543,9 +537,9 @@ impl AnyPage {
   /// started to commit — Playwright's `waitForSignalsCreatedBy`. Zero cost
   /// when no navigation started; no-op on non-CDP backends (their
   /// auto-retrying locators cover the same case).
-  pub async fn settle_navigation(&self, snap: (u64, u64), timeout_ms: u64) {
+  pub(crate) async fn settle_navigation(&self, since: Mark, timeout_ms: u64) {
     if let AnyPage::Cdp(p) = self {
-      p.settle_navigation(snap, timeout_ms).await;
+      p.settle_navigation(since, timeout_ms).await;
     }
   }
 

@@ -10,6 +10,7 @@ use ferridriver_cdp_proto::CdpEvent;
 use ferridriver_cdp_proto::page::Frame;
 use tokio::sync::{broadcast, oneshot};
 
+use crate::backend::NavLifecycle;
 use crate::backend::json_scan;
 use crate::error::{FerriError, Result};
 
@@ -166,28 +167,15 @@ impl CdpDispatcher {
     rx
   }
 
-  pub(crate) fn register_lifecycle_tracker(
-    &self,
-    session_id: &str,
-    state: Arc<std::sync::Mutex<crate::backend::cdp::LifecycleState>>,
-    notify: Arc<tokio::sync::Notify>,
-    frame_observer: super::FrameStateObserver,
-  ) {
+  pub(crate) fn register_lifecycle_tracker(&self, session_id: &str, tracker: LifecycleTracker) {
     // Replay and registration share the event lock so live events cannot overtake the snapshot.
     let snapshots = lock_or_recover(&self.context_snapshots);
     if let Some(contexts) = snapshots.0.get(session_id) {
       for context in contexts.values() {
-        frame_observer(&context.message);
+        (tracker.frame_observer)(&context.message);
       }
     }
-    self.lifecycle_trackers.insert(
-      session_id.to_string(),
-      LifecycleTracker {
-        state,
-        notify,
-        frame_observer,
-      },
-    );
+    self.lifecycle_trackers.insert(session_id.to_string(), tracker);
     if self.is_disconnected() {
       self.lifecycle_trackers.clear();
     }
@@ -627,17 +615,9 @@ impl CdpDispatcher {
     }
   }
 
-  /// Lifecycle tracker dispatch -- tracks `loaderId` for document-accurate
-  /// lifecycle. Only main-frame events update the tracker: a subframe's
-  /// `Page.frameNavigated` carries a `parentId` (mirrors Playwright's
-  /// `_eventBelongsToStaleFrame` filter — main-frame and subframe nav
-  /// states have independent lifecycle in
-  /// `packages/playwright-core/src/server/frames.ts`),
-  /// and a subframe's `Page.lifecycleEvent` carries a `loaderId` that
-  /// will not match the main frame's `current_loader_id`.
-  ///
-  /// `Inspector.targetCrashed` sets `crashed` and wakes waiters so
-  /// goto/reload return immediately instead of stalling until timeout.
+  /// Tell a page's [`Navigations`](crate::backend::navigation::Navigations)
+  /// of its main frame. A child frame's commit names its parent, and its
+  /// lifecycle events a loader that is not the page's.
   fn dispatch_lifecycle(&self, message: &CdpMessage, key: &str) {
     let Some(tracker) = self.lifecycle_trackers.get(key) else {
       return;
@@ -646,49 +626,35 @@ impl CdpDispatcher {
     let Some(event) = message.event() else {
       return;
     };
-    {
-      let mut state = lock_or_recover(&tracker.state);
-      match event {
-        CdpEvent::PageFrameNavigated(event) => {
-          if event.frame.parent_id.is_some() {
-            // Subframe commit — leave main-frame lifecycle untouched.
-            return;
-          }
-          state.current_loader_id.clone_from(&event.frame.loader_id);
-          state.fired = crate::backend::cdp::LC_COMMIT;
-          state.nav_committed_seq = state.nav_committed_seq.wrapping_add(1);
-        },
-        CdpEvent::PageNavigatedWithinDocument(event) => {
-          state.same_document_seq = state.same_document_seq.wrapping_add(1);
-          state.same_document_frame.clone_from(&event.frame_id);
-        },
-        // A navigation began (any frame). Bump the generation counter so a
-        // post-input settle knows the action created a navigation and must
-        // wait for it to commit. Main-frame filtering is done by the waiter
-        // (it waits for the main-frame loader to change, bounded), so a
-        // subframe nav here costs at most the bounded settle, never a hang.
-        CdpEvent::PageFrameStartedNavigating(_) => state.nav_started_seq = state.nav_started_seq.wrapping_add(1),
-        // Strict loaderId match. A subframe lifecycle event carries the
-        // subframe's loaderId, which never matches the main frame's.
-        // `CdpPage::goto` seeds `current_loader_id` from the
-        // `Page.navigate` answer before it awaits any lifecycle event, so
-        // it is known before the first `Page.frameNavigated` lands.
-        CdpEvent::PageLifecycleEvent(event) => {
-          let fired = match event.name.as_str() {
-            "DOMContentLoaded" => crate::backend::cdp::LC_DOMCONTENTLOADED,
-            "load" => crate::backend::cdp::LC_LOAD,
-            _ => return,
-          };
-          if state.current_loader_id != event.loader_id {
-            return;
-          }
-          state.fired |= fired;
-        },
-        CdpEvent::InspectorTargetCrashed => state.crashed = true,
-        _ => return,
-      }
+    let navigations = &tracker.navigations;
+    match event {
+      CdpEvent::PageFrameNavigated(event) if event.frame.parent_id.is_none() => {
+        navigations.committed(&event.frame.loader_id, &navigated_frame(&event.frame).url);
+      },
+      CdpEvent::PageNavigatedWithinDocument(event)
+        if *lock_or_recover(&tracker.frames).main_frame_id() == *event.frame_id =>
+      {
+        navigations.moved_within("");
+      },
+      // Chromium names the request of a document after its loader.
+      CdpEvent::NetworkRequestWillBeSent(event)
+        if event.request_id == event.loader_id
+          && event.frame_id.as_deref() == Some(&*lock_or_recover(&tracker.frames).main_frame_id()) =>
+      {
+        navigations.pending(&event.request_id, &event.loader_id);
+      },
+      CdpEvent::NetworkLoadingFailed(event) => navigations.request_failed(&event.request_id, &event.error_text),
+      // Of any frame: which one is waited for is up to whoever asks, and a
+      // child's costs it no more than its bounded wait.
+      CdpEvent::PageFrameStartedNavigating(_) => navigations.started(),
+      CdpEvent::PageLifecycleEvent(event) => match event.name.as_str() {
+        "DOMContentLoaded" => navigations.fired_in(&event.loader_id, NavLifecycle::DomContentLoaded),
+        "load" => navigations.fired_in(&event.loader_id, NavLifecycle::Load),
+        _ => {},
+      },
+      CdpEvent::InspectorTargetCrashed => navigations.crashed(),
+      _ => {},
     }
-    tracker.notify.notify_waiters();
   }
 }
 
@@ -722,6 +688,8 @@ fn is_tracked(method: &str) -> bool {
       | "Page.navigatedWithinDocument"
       | "Page.frameStartedNavigating"
       | "Page.lifecycleEvent"
+      | "Network.requestWillBeSent"
+      | "Network.loadingFailed"
       | "Inspector.targetCrashed"
   )
 }

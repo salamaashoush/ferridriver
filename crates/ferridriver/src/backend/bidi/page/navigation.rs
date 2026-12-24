@@ -1,15 +1,16 @@
 //! `BidiPage` frames and navigation.
 
 use crate::backend::refusal::bidi_code;
-use ferridriver_bidi_proto::BidiEvent;
 use ferridriver_bidi_proto::browsing_context::{
-  Activate, ContextLocator, ContextLocatorValue, GetTree, LocateNodes, Locator, Navigate, ReadinessState, Reload,
-  TraverseHistory,
+  Activate, ContextLocator, ContextLocatorValue, GetTree, LocateNodes, Locator, Navigate, NavigateResult,
+  ReadinessState, Reload, TraverseHistory,
 };
 use ferridriver_bidi_proto::network::{Header, SetExtraHeaders};
 use ferridriver_bidi_proto::script::{CallFunction, Evaluate, LocalValue, ResultOwnership, Target};
 
-use super::{Arc, BidiPage, FerriError, FrameInfo, NavLifecycle, Response, Result, collect_frames};
+use crate::backend::navigation::{Mark, Moved, within};
+
+use super::{BidiPage, FerriError, FrameInfo, NavLifecycle, Response, Result, collect_frames};
 
 impl BidiPage {
   // ── Frames ──────────────────────────────────────────────────────────────
@@ -133,10 +134,9 @@ impl BidiPage {
     timeout_ms: u64,
     referer: Option<&str>,
   ) -> Result<Option<Response>> {
-    let deadline = crate::backend::deadline_for(timeout_ms);
     self.injected_script.reset();
     self.clear_handle_realms();
-    self.nav_request_slot.clear();
+    let since = self.navigations.mark();
 
     // WebDriver BiDi `browsingContext.navigate` has no `referrer` param —
     // Playwright's own BiDi backend drops it too
@@ -145,7 +145,6 @@ impl BidiPage {
     // is `network.setExtraHeaders` which we set for the duration of this
     // navigation and reset afterwards so it doesn't leak into subsequent
     // requests on the same context.
-    let had_referer = referer.is_some();
     if let Some(referer) = referer {
       let mut headers = self.known_extra_headers().clone();
       headers.retain(|header| !header.name.eq_ignore_ascii_case("referer"));
@@ -153,39 +152,37 @@ impl BidiPage {
       let _ = self.send_extra_headers(&headers).await;
     }
 
-    let wait_state = Self::lifecycle_to_wait(lifecycle);
-    let result = tokio::time::timeout_at(
-      crate::backend::deadline_for(timeout_ms),
-      self.send(&Navigate {
-        context: &self.context_id,
-        url,
-        wait: Some(wait_state),
-      }),
-    )
+    let response = within(timeout_ms, format!("navigating to {url}"), async {
+      let answer = self
+        .send(&Navigate {
+          context: &self.context_id,
+          url,
+          wait: Some(ReadinessState::None),
+        })
+        .await?;
+      let moved = self.arrived(answer, since, lifecycle).await?;
+      Ok(self.navigations.response(moved).await)
+    })
     .await;
-
-    if had_referer {
+    if referer.is_some() {
       let headers = self.known_extra_headers().clone();
       let _ = self.send_extra_headers(&headers).await;
     }
+    response
+  }
 
-    match result {
-      // `navigation` is null for a same-document jump — nothing was
-      // requested, so nothing is coming.
-      Ok(Ok(nav)) => {
-        let new_document = nav.navigation.is_some();
-        let grace = if new_document {
-          crate::network::NAV_REQUEST_GRACE
-        } else {
-          std::time::Duration::ZERO
-        };
-        // A command that waited for the document answers after the
-        // document's request was announced; `none` answers before it.
-        let announced = new_document && wait_state != ReadinessState::None;
-        self.await_nav_response(grace, announced, deadline, timeout_ms).await
+  /// Wait for what `browsingContext.navigate` or `reload` has started. The
+  /// command itself could wait, but for that one document: a page that goes
+  /// elsewhere by itself would be answered for before it has got there.
+  async fn arrived(&self, answer: NavigateResult, since: Mark, lifecycle: NavLifecycle) -> Result<Moved> {
+    match answer.navigation {
+      Some(navigation) => {
+        self
+          .navigations
+          .reached(&navigation, &answer.url, since, lifecycle)
+          .await
       },
-      Ok(Err(e)) => Err(e),
-      Err(_) => Err(FerriError::timeout(format!("navigating to {url}"), timeout_ms)),
+      None => self.navigations.moved(since, lifecycle).await,
     }
   }
 
@@ -206,67 +203,6 @@ impl BidiPage {
       })
       .await
       .map(|_| ())
-  }
-
-  /// Resolve the main-document `Response` captured by the network
-  /// listener for the most recent navigation. Returns `None` for
-  /// same-document navigations (no new request was issued) or when
-  /// the underlying request ended in failure.
-  /// `grace` is how long to wait for the document request to be seen:
-  /// non-zero only when a new document committed, since the request and
-  /// the navigation result reach us on separate consumers and the
-  /// request can be processed second. A same-document navigation issues
-  /// no request, so waiting there would only slow it down.
-  async fn await_nav_response(
-    &self,
-    grace: std::time::Duration,
-    announced: bool,
-    deadline: tokio::time::Instant,
-    timeout_ms: u64,
-  ) -> Result<Option<Response>> {
-    let barrier = self
-      .event_barrier
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .clone();
-    tokio::time::timeout_at(deadline, async {
-      let mut grace = grace;
-      if let Some(barrier) = barrier {
-        barrier.wait().await?;
-        // The consumer has now processed everything that came before the
-        // answer, so a request announced by then is in the slot and a
-        // document with none (`about:blank`) has nothing to wait for.
-        if announced {
-          grace = std::time::Duration::ZERO;
-        }
-      }
-      Ok(self.nav_request_slot.final_response(grace).await)
-    })
-    .await
-    .map_err(|_| FerriError::timeout("processing navigation events", timeout_ms))?
-  }
-
-  /// # Errors
-  ///
-  /// Returns a timeout error when no `browsingContext.load` event for this context arrives within
-  /// 30 seconds, and a backend error when the event channel closes first.
-  pub async fn wait_for_navigation(&self) -> Result<()> {
-    // Tap the load event for this context and wait for it — a missed
-    // event here is a 30s hang, so the wait must be lossless.
-    let mut rx = self.session.transport.tap_events();
-    let ctx = Arc::clone(&self.context_id);
-    let timeout = tokio::time::timeout(std::time::Duration::from_secs(30), async move {
-      while let Some(event) = rx.recv().await {
-        if matches!(event.event(), Some(BidiEvent::BrowsingContextLoad(loaded)) if *loaded.context == *ctx) {
-          return Ok(());
-        }
-      }
-      Err(FerriError::closed("Event channel closed"))
-    });
-    match timeout.await {
-      Ok(result) => result,
-      Err(_) => Err(FerriError::timeout("wait_for_navigation", 30_000)),
-    }
   }
 
   /// Force a GC pass in the page's JS engine. Mirrors Playwright's
@@ -313,35 +249,21 @@ impl BidiPage {
   /// Returns an error when the `browsingContext.reload` command fails, and a timeout error when the
   /// reload or the wait for its response outlasts `timeout_ms`.
   pub async fn reload(&self, lifecycle: NavLifecycle, timeout_ms: u64) -> Result<Option<Response>> {
-    let deadline = crate::backend::deadline_for(timeout_ms);
     self.injected_script.reset();
     self.clear_handle_realms();
-    self.nav_request_slot.clear();
-    let wait_state = Self::lifecycle_to_wait(lifecycle);
-    let result = tokio::time::timeout_at(
-      crate::backend::deadline_for(timeout_ms),
-      self.send(&Reload {
-        context: &self.context_id,
-        ignore_cache: None,
-        wait: Some(wait_state),
-      }),
-    )
-    .await;
-
-    match result {
-      Ok(Ok(_)) => {
-        self
-          .await_nav_response(
-            crate::network::NAV_REQUEST_GRACE,
-            wait_state != ReadinessState::None,
-            deadline,
-            timeout_ms,
-          )
-          .await
-      },
-      Ok(Err(e)) => Err(e),
-      Err(_) => Err(FerriError::timeout("reloading", timeout_ms)),
-    }
+    let since = self.navigations.mark();
+    within(timeout_ms, "reloading".into(), async {
+      let answer = self
+        .send(&Reload {
+          context: &self.context_id,
+          ignore_cache: None,
+          wait: Some(ReadinessState::None),
+        })
+        .await?;
+      let moved = self.arrived(answer, since, lifecycle).await?;
+      Ok(self.navigations.response(moved).await)
+    })
+    .await
   }
 
   /// # Errors
@@ -349,7 +271,7 @@ impl BidiPage {
   /// Returns an error when the `browsingContext.traverseHistory` command fails, and a timeout error
   /// when the traversal or the wait for its response outlasts `timeout_ms`.
   pub async fn go_back(&self, lifecycle: NavLifecycle, timeout_ms: u64) -> Result<Option<Response>> {
-    self.traverse_history(-1, lifecycle, timeout_ms, "go_back").await
+    self.traverse_history(-1, lifecycle, timeout_ms).await
   }
 
   /// # Errors
@@ -357,83 +279,25 @@ impl BidiPage {
   /// Returns an error when the `browsingContext.traverseHistory` command fails, and a timeout error
   /// when the traversal or the wait for its response outlasts `timeout_ms`.
   pub async fn go_forward(&self, lifecycle: NavLifecycle, timeout_ms: u64) -> Result<Option<Response>> {
-    self.traverse_history(1, lifecycle, timeout_ms, "go_forward").await
+    self.traverse_history(1, lifecycle, timeout_ms).await
   }
 
-  /// `WebDriver` `BiDi` `browsingContext.traverseHistory` has no `wait` parameter:
-  /// it initiates traversal and returns `{}` before the destination document
-  /// loads (unlike `navigate`/`reload`). Tap events before sending the command
-  /// and wait for the destination lifecycle (or same-document history/fragment
-  /// event) so `page.url()` and the main-document response are ready on return.
-  async fn traverse_history(
-    &self,
-    delta: i64,
-    lifecycle: NavLifecycle,
-    timeout_ms: u64,
-    label: &str,
-  ) -> Result<Option<Response>> {
-    let deadline = crate::backend::deadline_for(timeout_ms);
-    self.nav_request_slot.clear();
-    let mut rx = self.session.transport.tap_events();
-    let result = tokio::time::timeout_at(
-      deadline,
-      self.send(&TraverseHistory {
+  async fn traverse_history(&self, delta: i64, lifecycle: NavLifecycle, timeout_ms: u64) -> Result<Option<Response>> {
+    within(timeout_ms, "moving through the history".into(), async {
+      let since = self.navigations.mark();
+      let step = TraverseHistory {
         context: &self.context_id,
         delta,
-      }),
-    )
-    .await;
-
-    match result {
-      Ok(Ok(_)) => {},
-      Ok(Err(e)) if bidi_code(&e.to_string()) == Some("no such history entry") => return Ok(None),
-      Ok(Err(e)) => return Err(e),
-      Err(_) => return Err(FerriError::timeout(label, timeout_ms)),
-    }
-
-    let is_new_document = tokio::time::timeout_at(deadline, async {
-      while let Some(event) = rx.recv().await {
-        let ours = |context: &str| context == &*self.context_id;
-        match event.event() {
-          Some(BidiEvent::BrowsingContextHistoryUpdated(moved)) if ours(&moved.context) => return Ok(false),
-          Some(BidiEvent::BrowsingContextFragmentNavigated(moved)) if ours(&moved.context) => return Ok(false),
-          Some(BidiEvent::BrowsingContextNavigationCommitted(moved))
-            if ours(&moved.context) && matches!(lifecycle, NavLifecycle::Commit) =>
-          {
-            return Ok(true);
-          },
-          Some(BidiEvent::BrowsingContextDomContentLoaded(moved))
-            if ours(&moved.context) && matches!(lifecycle, NavLifecycle::Commit | NavLifecycle::DomContentLoaded) =>
-          {
-            return Ok(true);
-          },
-          Some(BidiEvent::BrowsingContextLoad(moved)) if ours(&moved.context) => return Ok(true),
-          Some(
-            BidiEvent::BrowsingContextNavigationFailed(ended) | BidiEvent::BrowsingContextNavigationAborted(ended),
-          ) if ours(&ended.context) => {
-            return Err(FerriError::Backend(format!("{label}: navigation aborted or failed")));
-          },
-          Some(BidiEvent::BrowsingContextContextDestroyed(gone)) if ours(&gone.context) => {
-            return Err(FerriError::target_closed(Some(
-              "page closed during history traversal".to_string(),
-            )));
-          },
-          _ => {},
-        }
-      }
-      Err(FerriError::closed(format!("BiDi event stream closed during {label}")))
+      };
+      match self.send(&step).await {
+        Err(e) if bidi_code(&e.to_string()) == Some("no such history entry") => return Ok(None),
+        answer => answer?,
+      };
+      // The answer comes before the document does.
+      let moved = self.navigations.moved(since, lifecycle).await?;
+      Ok(self.navigations.response(moved).await)
     })
     .await
-    .map_err(|_| FerriError::timeout(label, timeout_ms))??;
-
-    let grace = if is_new_document {
-      crate::network::NAV_REQUEST_GRACE
-    } else {
-      std::time::Duration::ZERO
-    };
-    self
-      .await_nav_response(grace, is_new_document, deadline, timeout_ms)
-      .await
   }
 
   /// # Errors

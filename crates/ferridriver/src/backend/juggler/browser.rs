@@ -413,7 +413,9 @@ impl Pages {
       return;
     };
     // What the page set out for has turned into the download.
-    page.documents.download_starts(&event.frame_id);
+    if page.documents.is_main(&event.frame_id) {
+      page.documents.navigations.download_starts();
+    }
     let Some(shown_on) = page.page_backref.upgrade() else {
       return;
     };
