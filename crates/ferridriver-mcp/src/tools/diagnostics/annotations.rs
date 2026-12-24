@@ -11,7 +11,7 @@ use rmcp::{ErrorData, model::CallToolResult};
 
 use super::paginate;
 use crate::params::{DiagFormat, InspectParams};
-use crate::server::{McpServer, sess};
+use crate::server::McpServer;
 
 const HUMAN_NOTE_CLOSE_PREFIX: &str = "</human-annotation-note";
 const MAX_OUTER_HTML_CHARS: usize = 320;
@@ -462,7 +462,7 @@ impl McpServer {
   /// visual annotation batches for `session` with ZERO browser launch and ZERO
   /// state mutation (`MCP-06` idempotency).
   pub(crate) fn diag_annotations(&self, p: &InspectParams) -> Result<CallToolResult, ErrorData> {
-    let s = sess(p.session.as_opt());
+    let s = &self.session_name(p.session.as_opt());
     let store = self.annotation_store(s);
     let pending_count = store.pending_count();
 

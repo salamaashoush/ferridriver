@@ -569,7 +569,7 @@ impl RoutingView<'_> {
 
   /// Every instance name any layer declares, for diagnostics and for deciding
   /// whether a name is unknown.
-  fn declared_names(&self) -> Vec<&str> {
+  pub(crate) fn declared_names(&self) -> Vec<&str> {
     let mut names: Vec<&str> = self.instances.keys().map(String::as_str).collect();
     if let Some(g) = self.global {
       let extra: Vec<&str> = g

@@ -23,6 +23,9 @@ for (const backend of ['cdp-pipe', 'cdp-raw', 'juggler', 'bidi', 'webkit']) {
       }
       const large = ok(await client.call('evaluate', { expression: "JSON.stringify(Array(1000).fill('x'))" }));
       assert.ok(large.result.content[0].text.length > 1000);
+      const huge = ok(await client.call('evaluate', { expression: "'x'.repeat(100000)" })).result.content[0].text;
+      assert.ok(huge.length < 33000, String(huge.length));
+      assert.match(huge, /truncated: 680\d\d chars omitted/);
       for (const expression of ['thisFunctionDoesNotExist()', 'function{']) {
         assert.equal(isError(await client.call('evaluate', { expression })), true, expression);
       }

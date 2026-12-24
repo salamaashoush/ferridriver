@@ -34,7 +34,7 @@ use ferridriver_test::model::{TestFixtures, TestInfo, TestModifiers};
 
 use crate::bdd_engine::logical_key;
 use crate::params::SessionParam;
-use crate::server::{McpServer, sess};
+use crate::server::McpServer;
 
 // ── Parameter type ────────────────────────────────────────────────────────
 
@@ -295,7 +295,7 @@ impl McpServer {
     peer: rmcp::service::Peer<rmcp::RoleServer>,
   ) -> Result<CallToolResult, ErrorData> {
     let progress = meta.get_progress_token();
-    let session = sess(p.session.as_opt()).to_string();
+    let session = self.session_name(p.session.as_opt());
     // Serialize with run_script / navigation on the same session so the
     // scenario doesn't interleave with another mutation of the live page.
     let _guard = self.session_guard(&session).await;

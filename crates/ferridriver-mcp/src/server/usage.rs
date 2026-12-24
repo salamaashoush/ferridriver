@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use dashmap::DashMap;
 use rmcp::ErrorData;
 
-use super::{McpServer, sess};
+use super::McpServer;
 
 /// When each browser instance was last used, and where the sessions of the ones closed for
 /// want of use were.
@@ -32,7 +32,7 @@ impl McpServer {
   ///
   /// Names the sessions that are open, or says that the session was closed for want of use.
   pub(crate) async fn check_session_open(&self, session: Option<&String>) -> Result<(), ErrorData> {
-    let name = sess(session);
+    let name = &self.session_name(session);
     if self.existing_page(name).await.is_some() {
       return Ok(());
     }
@@ -60,18 +60,12 @@ impl McpServer {
 
   /// Whether first use of the session's browser attaches to one that may have pages already.
   async fn may_attach(&self, session: &str) -> bool {
-    let key = self.state.session_key(session).await;
+    let key = self.state.session_key(session);
     let instance = key.instance.to_string();
     if self.state.instance_is_headless(&instance).await.is_some() {
       return false;
     }
-    self
-      .state
-      .known_instances()
-      .await
-      .iter()
-      .any(|known| **known == *instance)
-      || self.config.resolve_instance(&instance).is_some()
+    self.state.is_configured(&instance) || self.config.resolve_instance(&instance).is_some()
   }
 
   async fn open_sessions(&self) -> Vec<(String, String)> {
@@ -87,6 +81,11 @@ impl McpServer {
         Some((context.name, self.redact_str(&page.url)))
       })
       .collect()
+  }
+
+  /// The one name of the session a call is for: see [`super::SharedState::session_name`].
+  pub(crate) fn session_name(&self, session: Option<&String>) -> String {
+    self.state.session_name(session.map_or("default", String::as_str))
   }
 
   pub(crate) fn was_closed(&self, session: &str) -> bool {
@@ -119,11 +118,11 @@ impl McpServer {
   }
 
   /// Note that `session` is in use, and start closing the headless browsers that are not.
-  pub(crate) async fn mark_used(&self, session: &str) {
+  pub(crate) fn mark_used(&self, session: &str) {
     let Some(limit) = self.config.browser_idle_timeout() else {
       return;
     };
-    let instance = self.state.session_key(session).await.instance.to_string();
+    let instance = self.state.session_key(session).instance.to_string();
     self.usage.used.insert(instance, Instant::now());
     self.usage.watching.call_once(|| {
       let usage = Arc::downgrade(&self.usage);
@@ -188,7 +187,6 @@ impl McpServer {
 
   /// Close the browser `instance` and everything held for its sessions. Whether there was one.
   pub(crate) async fn close_browser_instance(&self, instance: &str) -> Result<bool, ErrorData> {
-    let known = self.state.known_instances().await;
     let closed = self
       .state
       .write()
@@ -196,14 +194,14 @@ impl McpServer {
       .close_instance(instance)
       .await
       .map_err(Self::err)?;
-    self.invalidate_all_caches();
+    self.invalidate_instance(instance);
     // Session names are free-form, so match the way they are routed: everything before ':' (or
     // the whole name for the default instance) selects the browser that just went away. Resolved
     // against the same vocabulary, or a bare key naming an instance would keep a VM bound to the
     // browser that just died.
     self
       .sessions
-      .remove_matching(|name| *ferridriver::state::SessionKey::parse_with(name, &known).instance == *instance)
+      .remove_matching(|name| *self.state.session_key(name).instance == *instance)
       .await
       .map_err(Self::err)?;
     Ok(closed)

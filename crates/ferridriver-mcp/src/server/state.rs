@@ -3,7 +3,7 @@
 use super::event_bridge::EventBridgeHandle;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
-use ferridriver::state::{BrowserState, ContextLogHandles};
+use ferridriver::state::{BrowserState, ContextLogHandles, SessionKey};
 use ferridriver_annotate::{AnnotationStore, Inbox, RedactFn, sanitize_session_filename};
 use rustc_hash::FxHashMap;
 use std::path::PathBuf;
@@ -69,6 +69,7 @@ pub struct SharedState {
   /// (`ensure_instance`, `open_page`, `close_page`, `shutdown`, `connect`).
   /// Read-locked for lookups that extract `Arc` handles.
   inner: Arc<RwLock<BrowserState>>,
+  known_instances: ferridriver::state::KnownInstances,
   /// Cached `ref_map` handles per context — wait-free reads via `ArcSwap`.
   ref_maps: Arc<DashMap<String, RefMapHandle>>,
   /// Cached log handles per context.
@@ -137,6 +138,7 @@ impl SharedState {
   pub(super) fn new(browser_state: BrowserState) -> Self {
     let (resource_updates_tx, _) = broadcast::channel(RESOURCE_UPDATES_CAPACITY);
     Self {
+      known_instances: browser_state.known_instances(),
       inner: browser_state.into_shared(),
       ref_maps: Arc::new(DashMap::new()),
       log_handles: Arc::new(DashMap::new()),
@@ -179,21 +181,52 @@ impl SharedState {
   }
 
   /// Parse a session key against the state's configured instance names.
-  pub(crate) async fn session_key(&self, raw: &str) -> ferridriver::state::SessionKey {
-    self.inner.read().await.session_key(raw)
+  pub(crate) fn session_key(&self, raw: &str) -> SessionKey {
+    SessionKey::parse_with(raw, &self.known_instances)
   }
 
-  /// The configured instance names, for a caller that must parse several
-  /// keys without retaking the lock each time.
-  pub(crate) async fn known_instances(&self) -> ferridriver::state::KnownInstances {
-    self.inner.read().await.known_instances()
+  /// The one name of the session a caller calls `raw`: `staging` and
+  /// `staging:default` may be the same. All that is kept for a session is
+  /// kept under this name.
+  pub(crate) fn session_name(&self, raw: &str) -> String {
+    self.session_key(raw).name(&self.known_instances)
+  }
+
+  pub(crate) fn is_configured(&self, instance: &str) -> bool {
+    self.known_instances.iter().any(|known| **known == *instance)
+  }
+
+  /// Whether `session` runs in the browser of `instance`.
+  pub(crate) fn is_of_instance(&self, session: &str, instance: &str) -> bool {
+    &*self.session_key(session).instance == instance
+  }
+
+  /// `uri` with the session in it under its one name.
+  pub(crate) fn canonical_uri(&self, uri: &str) -> String {
+    const SESSION: &str = "browser://session/";
+    uri
+      .strip_prefix(SESSION)
+      .and_then(|rest| rest.split_once('/'))
+      .map_or_else(
+        || match uri.strip_prefix("browser://") {
+          Some(kind) if !kind.starts_with("session/") => format!("{SESSION}default/{kind}"),
+          _ => uri.to_owned(),
+        },
+        |(session, kind)| format!("{SESSION}{}/{kind}", self.session_name(session)),
+      )
   }
 
   /// The lock that serializes the calls on `context`.
   pub(super) fn context_lock(&self, context: &str) -> Arc<Mutex<()>> {
+    let name = self.session_name(context);
+    if !self.context_locks.contains_key(&name) {
+      // Only a lock that nobody holds or waits for may go: the next caller
+      // would get another one, and run beside the holder.
+      self.context_locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
     self
       .context_locks
-      .entry(context.to_string())
+      .entry(name)
       .or_insert_with(|| Arc::new(Mutex::new(())))
       .clone()
   }
@@ -404,8 +437,9 @@ impl SharedState {
     }
     self
       .legacy_subscribers
-      .get(uri)
-      .is_some_and(|list| list.value().iter().any(|(_, peer)| !peer.is_transport_closed()))
+      .iter()
+      .filter(|entry| self.canonical_uri(entry.key()) == uri)
+      .any(|entry| entry.value().iter().any(|(_, peer)| !peer.is_transport_closed()))
   }
 
   /// Whether at least one live Claude Code / `claude/channel`-capable peer is connected.
@@ -532,11 +566,14 @@ impl SharedState {
   pub(crate) fn publish_resource_updated(&self, uri: &str) {
     let _ = self.resource_updates_tx.send(uri.to_string());
 
-    let peers: Vec<(u64, rmcp::Peer<rmcp::RoleServer>)> = match self.legacy_subscribers.get(uri) {
-      Some(entry) => entry.value().clone(),
-      None => return,
-    };
-    if peers.is_empty() {
+    // Each peer hears of the URI it subscribed to, however it names the session.
+    let subscribed: Vec<(String, Vec<LegacySubscriberEntry>)> = self
+      .legacy_subscribers
+      .iter()
+      .filter(|entry| self.canonical_uri(entry.key()) == uri)
+      .map(|entry| (entry.key().clone(), entry.value().clone()))
+      .collect();
+    if subscribed.is_empty() {
       return;
     }
 
@@ -544,28 +581,19 @@ impl SharedState {
       return;
     };
     let registry = Arc::clone(&self.legacy_subscribers);
-    let uri_owned = uri.to_string();
     handle.spawn(async move {
-      let mut dead_ids: Vec<u64> = Vec::new();
-      for (sub_id, peer) in peers {
-        if peer.is_transport_closed() {
-          dead_ids.push(sub_id);
-          continue;
+      for (uri, peers) in subscribed {
+        let mut dead_ids: Vec<u64> = Vec::new();
+        for (sub_id, peer) in peers {
+          let param = rmcp::model::ResourceUpdatedNotificationParam::new(uri.clone());
+          if peer.is_transport_closed() || peer.notify_resource_updated(param).await.is_err() {
+            dead_ids.push(sub_id);
+          }
         }
-        let param = rmcp::model::ResourceUpdatedNotificationParam::new(uri_owned.clone());
-        if peer.notify_resource_updated(param).await.is_err() {
-          dead_ids.push(sub_id);
-        }
-      }
-      if !dead_ids.is_empty() {
-        let mut remove_key = false;
-        if let Some(mut list) = registry.get_mut(&uri_owned) {
+        if let Some(mut list) = registry.get_mut(&uri) {
           list.retain(|(id, _)| !dead_ids.contains(id));
-          remove_key = list.is_empty();
         }
-        if remove_key {
-          registry.remove(&uri_owned);
-        }
+        registry.remove_if(&uri, |_, list| list.is_empty());
       }
     });
   }
@@ -613,26 +641,25 @@ impl SharedState {
 
   /// Connect `instance` to an existing Chrome CDP WebSocket/HTTP URL.
   pub(crate) async fn connect_to_url(&self, instance: &str, url: &str) -> ferridriver::Result<usize> {
-    let mut state = self.inner.write().await;
-    Box::pin(state.connect_to_url(instance, url)).await
+    BrowserState::connect_to_url(&self.inner, instance, url).await
   }
 
-  /// Remove the per-context serialization lock for `session` once its
-  /// browser-side context and script session have been released, so
-  /// long-lived servers with dynamic session names do not accumulate
-  /// unbounded entries in `context_locks`.
-  pub fn remove_context_lock(&self, session: &str) {
-    self.context_locks.remove(session);
+  pub(crate) async fn close_page(&self, session: &str, index: usize) -> ferridriver::Result<()> {
+    BrowserState::close_page(&self.inner, session, index).await
+  }
+
+  /// Connect `instance` to the browser its resolver names, or to the running
+  /// Chrome of `channel`.
+  pub(crate) async fn connect_auto(
+    &self,
+    instance: &str,
+    channel: &str,
+    user_data_dir: Option<&str>,
+  ) -> ferridriver::Result<usize> {
+    BrowserState::connect_auto(&self.inner, instance, channel, user_data_dir).await
   }
 
   /// Invalidate caches for a context (after `close_page`, new page, etc.).
-  ///
-  /// The per-context serialization lock deliberately survives: dropping
-  /// it while a tool call holds the guard means the next caller mints a
-  /// fresh mutex and runs concurrently with the guard holder, which is
-  /// exactly what the lock exists to prevent. Cold-starting a context
-  /// invalidates from inside such a guard, so this was reachable. The
-  /// entries are one small `Arc` per distinct session name.
   pub(crate) fn invalidate_context(&self, context: &str) {
     self.ref_maps.remove(context);
     self.log_handles.remove(context);
@@ -640,17 +667,10 @@ impl SharedState {
 
   /// Invalidate `ref_maps`, `log_handles`, and `diagnostics` for every context
   /// belonging to `instance`, while keeping per-session `annotations` intact.
-  pub(crate) async fn invalidate_instance_contexts(&self, instance: &str) {
-    let known = self.known_instances().await;
-    self
-      .ref_maps
-      .retain(|k, _| ferridriver::state::SessionKey::parse_with(k, &known).instance.as_ref() != instance);
-    self
-      .log_handles
-      .retain(|k, _| ferridriver::state::SessionKey::parse_with(k, &known).instance.as_ref() != instance);
-    self
-      .diagnostics
-      .retain(|k, _| ferridriver::state::SessionKey::parse_with(k, &known).instance.as_ref() != instance);
+  pub(crate) fn invalidate_instance_contexts(&self, instance: &str) {
+    self.ref_maps.retain(|k, _| !self.is_of_instance(k, instance));
+    self.log_handles.retain(|k, _| !self.is_of_instance(k, instance));
+    self.diagnostics.retain(|k, _| !self.is_of_instance(k, instance));
   }
 
   /// Invalidate all caches (after shutdown).
@@ -658,7 +678,6 @@ impl SharedState {
     self.ref_maps.clear();
     self.log_handles.clear();
     self.diagnostics.clear();
-    self.context_locks.clear();
   }
 
   /// Get a clone of the inner `Arc<RwLock<BrowserState>>` for `BrowserState::launch_instance`.
@@ -674,12 +693,3 @@ impl SharedState {
 
 /// Backward-compat type alias.
 pub type State = SharedState;
-
-/// Backward-compat free function: derive context from session only.
-#[must_use]
-pub fn ctx(s: Option<&String>) -> &str {
-  s.map_or("default", String::as_str)
-}
-
-// Backward-compat alias so existing tool code keeps compiling during transition.
-pub use self::ctx as sess;

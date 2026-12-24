@@ -132,7 +132,7 @@ impl McpServer {
       caps: self.effective_script_caps(),
       // Already resolved to `<instance>:<context>`, so the script host
       // never has to know this server's instance vocabulary to split it.
-      session: Some(self.state.session_key(session).await.to_composite()),
+      session: Some(self.state.session_key(session).to_composite()),
     })
   }
 
@@ -141,10 +141,7 @@ impl McpServer {
   /// browser page is open yet. Preserves sandboxes, durable `vars`, lazy
   /// session `request`, `artifacts`, `extensions`, and effective `caps`
   /// without cold-starting Chrome.
-  pub(crate) async fn mcp_compute_run_context(
-    &self,
-    session: &str,
-  ) -> Result<ferridriver_script::RunContext, ErrorData> {
+  pub(crate) fn mcp_compute_run_context(&self, session: &str) -> Result<ferridriver_script::RunContext, ErrorData> {
     let Some(script_root) = self.script_root.clone() else {
       return Err(Self::err(
         "scripting is disabled: the configured script_root could not be prepared at server startup.",
@@ -162,7 +159,7 @@ impl McpServer {
       extensions: self.extension_bindings(),
       host: ferridriver_script::ExtensionHost::Mcp,
       caps: self.effective_script_caps(),
-      session: Some(self.state.session_key(session).await.to_composite()),
+      session: Some(self.state.session_key(session).to_composite()),
     })
   }
 

@@ -622,12 +622,24 @@ impl McpServer {
 
     // Serve `annotations` directly from the in-memory store with ZERO browser launch (MCP-07).
     if resource == "annotations" {
-      return Ok(self.read_annotations_resource(&context_name, uri));
+      return Ok(self.read_annotations_resource(&self.session_name(Some(&context_name)), uri));
     }
 
-    let page = Box::pin(self.page(&context_name)).await?;
+    self
+      .on_page(Some(&context_name), async |page, session| {
+        self.read_page_resource(&page, &session, &resource, uri).await
+      })
+      .await
+  }
 
-    match resource.as_str() {
+  async fn read_page_resource(
+    &self,
+    page: &ferridriver::Page,
+    context_name: &str,
+    resource: &str,
+    uri: &str,
+  ) -> Result<ReadResourceResult, ErrorData> {
+    match resource {
       "page-info" => {
         let url = page.url();
         let title = page.title().await.unwrap_or_default();
@@ -642,7 +654,7 @@ impl McpServer {
       "console" => {
         let handles = self
           .state
-          .log_handles_for(&context_name)
+          .log_handles_for(context_name)
           .await
           .ok_or_else(|| ErrorData::resource_not_found(format!("Context '{context_name}' not found"), None))?;
         let msgs = handles.console.read().await;
@@ -667,9 +679,9 @@ impl McpServer {
           ResourceContents::text(text, uri).with_mime_type("application/json"),
         ]))
       },
-      "network" => self.read_network_resource(&context_name, uri).await,
+      "network" => self.read_network_resource(context_name, uri).await,
       "snapshot" => {
-        let snap = self.snap(&page, &context_name).await;
+        let snap = self.snap(page, context_name).await;
         let text = self.redact_str(&snap);
         Ok(ReadResourceResult::new(vec![
           ResourceContents::text(text, uri).with_mime_type("text/plain"),

@@ -1,5 +1,5 @@
 use crate::params::{ConnectParams, NavigateParams, PageAction, PageParams, SizeParams};
-use crate::server::{McpServer, sess};
+use crate::server::McpServer;
 use ferridriver::options::{BrowserContextOptions, BrowserKind, ViewportOption};
 use ferridriver::state::LaunchInstanceRequest;
 use ferridriver_annotate::PageAnnotations as _;
@@ -127,9 +127,7 @@ impl McpServer {
             let idx = p
               .page_index
               .ok_or_else(|| Self::err("'page_index' required for close"))?;
-            let mut state = self.state.write().await;
-            Box::pin(state.close_page(&s, idx)).await.map_err(Self::err)?;
-            drop(state);
+            Box::pin(self.state.close_page(&s, idx)).await.map_err(Self::err)?;
             self.invalidate_context(&s);
             Ok(self.ok_text(format!("Closed page {idx} in session '{s}'.")))
           })
@@ -194,7 +192,7 @@ impl McpServer {
               .state
               .read()
               .await
-              .set_context_options(&self.state.session_key(&s).await.to_composite(), options);
+              .set_context_options(&self.state.session_key(&s).to_composite(), options);
             Box::pin(self.action_ok(&page, &s, "Page resized.")).await
           })
           .await
@@ -202,9 +200,8 @@ impl McpServer {
       PageAction::CloseContext => {
         self
           .on_session(p.session.as_opt(), async |s| {
-            let mut state = self.state.write().await;
-            Box::pin(state.remove_context(&s)).await;
-            drop(state);
+            let context = ferridriver::BrowserContext::new_async(self.state.state_arc(), s.clone()).await;
+            context.close().await.map_err(Self::err)?;
             self.release_context(&s).await.map_err(Self::err)?;
             Ok(self.ok_text(format!(
               "Closed context '{s}'. Its pages, cookies and storage are gone; the browser stays up."
@@ -213,9 +210,9 @@ impl McpServer {
           .await
       },
       PageAction::CloseInstance => {
-        let s = sess(p.session.as_opt());
+        let s = &self.session_name(p.session.as_opt());
         let _guard = self.session_guard(s).await;
-        let instance = self.state.session_key(s).await.instance.to_string();
+        let instance = self.state.session_key(s).instance.to_string();
         let closed = self.close_browser_instance(&instance).await?;
         let msg = if closed {
           format!(
@@ -252,7 +249,7 @@ impl SizeParams {
 impl McpServer {
   /// The context options of `session` with `size` in them.
   async fn sized_options(&self, session: &str, size: &SizeParams) -> Result<BrowserContextOptions, ErrorData> {
-    let key = self.state.session_key(session).await.to_composite();
+    let key = self.state.session_key(session).to_composite();
     let mut options = self.state.read().await.get_context_options(&key).unwrap_or_default();
     if let Some(name) = size.device.as_deref() {
       let device = ferridriver::devices::get(name).ok_or_else(|| {
@@ -307,7 +304,7 @@ impl McpServer {
     peer: Option<&rmcp::service::Peer<rmcp::RoleServer>>,
   ) -> Result<CallToolResult, ErrorData> {
     self.validate_connect_params(&p).await?;
-    let s = sess(p.session.as_opt());
+    let s = &self.session_name(p.session.as_opt());
     // Same serialization every other tool takes: without it a connect
     // racing a navigate on the same session has both sides cold-start
     // the context and open a page apiece.
@@ -315,7 +312,7 @@ impl McpServer {
     // Parse the composite session key to get the instance name.
     // "staging:admin" -> instance="staging", context="admin"
     // The connect operation targets the browser instance, not the context.
-    let key = self.state.session_key(s).await;
+    let key = self.state.session_key(s);
     let instance = key.instance.to_string();
 
     if p.url.is_some() || p.auto_discover == Some(true) {
@@ -427,35 +424,31 @@ impl McpServer {
   ) -> Result<CallToolResult, ErrorData> {
     let header = if let Some(url) = p.url.as_deref() {
       let page_count = {
-        let mut state = self.state.write().await;
-        let count = Box::pin(state.connect_to_url(instance, url)).await.map_err(|err| {
-          let lower = url.trim().to_ascii_lowercase();
-          if lower.starts_with("http://") || lower.starts_with("https://") {
-            Self::err(format!(
-              "{err}. Hint: `connect(url=...)` expects a Chrome DevTools debugger URL \
+        Box::pin(self.state.connect_to_url(instance, url))
+          .await
+          .map_err(|err| {
+            let lower = url.trim().to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+              Self::err(format!(
+                "{err}. Hint: `connect(url=...)` expects a Chrome DevTools debugger URL \
                (ws://... or http://host:port/json/version). To open a web page, use \
                `connect(open_url=...)` or `navigate(url=...)`."
-            ))
-          } else {
-            Self::err(err)
-          }
-        })?;
-        drop(state);
-        count
+              ))
+            } else {
+              Self::err(err)
+            }
+          })?
       };
-      self.invalidate_instance(instance).await;
+      self.invalidate_instance(instance);
       format!("Connected to browser at {url}. Found {page_count} existing page(s) in session '{session}'.")
     } else {
       let channel = p.channel.unwrap_or_default().as_str();
       let page_count = {
-        let mut state = self.state.write().await;
-        let count = Box::pin(state.connect_auto(instance, channel, p.user_data_dir.as_deref()))
+        Box::pin(self.state.connect_auto(instance, channel, p.user_data_dir.as_deref()))
           .await
-          .map_err(Self::err)?;
-        drop(state);
-        count
+          .map_err(Self::err)?
       };
-      self.invalidate_instance(instance).await;
+      self.invalidate_instance(instance);
       format!("Auto-connected to the {channel} browser. Found {page_count} existing page(s) in session '{session}'.")
     };
 
@@ -544,7 +537,7 @@ impl McpServer {
       None
     } else {
       let options = self.sized_options(session, &p.size).await?;
-      let key = self.state.session_key(session).await.to_composite();
+      let key = self.state.session_key(session).to_composite();
       self.state.read().await.set_context_options(&key, options.clone());
       Some(options)
     };

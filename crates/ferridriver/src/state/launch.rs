@@ -16,6 +16,7 @@ use super::{
 };
 
 /// Metadata supplied to [`BrowserState::install_instance_with_meta`].
+#[cfg(test)]
 pub(super) struct InstanceMeta {
   pub browser_kind: crate::options::BrowserKind,
   pub headless: bool,
@@ -114,6 +115,7 @@ impl BrowserState {
       maximized_viewport: self.window_mode == super::WindowMode::Maximized,
       downloads_path: self.downloads_path.clone(),
       no_defaults: self.context_defaults_policy == super::ContextDefaultsPolicy::Skip,
+      adoption: Adoption::Emulated,
       overrides_fn: self.instance_overrides_fn.clone(),
       resolver_fn: self.instance_resolver_fn.clone(),
       runtime_override: self.runtime_overrides.get(instance).cloned(),
@@ -364,7 +366,7 @@ impl BrowserState {
     Box::pin(Self::launch_instance(state, session, request)).await
   }
 
-  fn prepare_allocation(&mut self, instance: &str) -> allocation::Start {
+  pub(super) fn prepare_allocation(&mut self, instance: &str) -> allocation::Start {
     let (generation, owner, completion) = self.begin_allocation(instance);
     allocation::Start {
       spec: self.launch_spec_for(instance),
@@ -455,10 +457,11 @@ impl BrowserState {
     };
     let launched = matches!(produced.mode, ConnectMode::Launch);
     let adopt_pages = !launched;
-    let preserve_viewport = matches!(
-      produced.mode,
-      ConnectMode::WebDriver { .. } | ConnectMode::Device { .. }
-    );
+    let preserve_viewport = produced.adoption == Adoption::AsTheyAre
+      || matches!(
+        produced.mode,
+        ConnectMode::WebDriver { .. } | ConnectMode::Device { .. }
+      );
     self.pending_cleanup[index].1 = BrowserInstance {
       browser: allocation.take_browser().await?,
       contexts: HashMap::default(),
@@ -484,6 +487,7 @@ impl BrowserState {
 
   /// Evict a dead entry, adopt existing pages when connecting, and
   /// register `browser` as `instance_name` with explicit metadata.
+  #[cfg(test)]
   pub(super) fn install_instance_with_meta(
     &mut self,
     instance_name: &str,
@@ -515,6 +519,7 @@ impl BrowserState {
 
   /// Evict a dead entry, adopt existing pages when connecting, and
   /// register `browser` as `instance_name`.
+  #[cfg(test)]
   pub(super) fn install_instance(
     &mut self,
     instance_name: &str,
@@ -920,6 +925,15 @@ async fn restore_session_state(
   Ok((storage_restored, restored_url))
 }
 
+/// What becomes of the pages a browser that was attached to has open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Adoption {
+  /// They get the configured viewport and context options.
+  Emulated,
+  /// They keep the size they have.
+  AsTheyAre,
+}
+
 /// Immutable snapshot of the launch-relevant state, taken under a read
 /// guard so the launch runs unlocked.
 pub(super) struct LaunchSpec {
@@ -944,6 +958,7 @@ pub(super) struct LaunchSpec {
   maximized_viewport: bool,
   pub(super) downloads_path: Option<std::path::PathBuf>,
   pub(super) no_defaults: bool,
+  pub(super) adoption: Adoption,
   overrides_fn: Option<InstanceOverridesFn>,
   resolver_fn: Option<InstanceResolverFn>,
   pub(super) runtime_override: Option<RuntimeLaunchOverrides>,
@@ -999,6 +1014,22 @@ impl EffectiveLaunch {
 }
 
 impl LaunchSpec {
+  /// Attach to the browser `mode` names, whatever the instance is configured
+  /// to launch, and leave its windows as they are.
+  pub(super) fn attach_to(&mut self, mode: ConnectMode) {
+    // Only an endpoint that comes with its own headers is one the
+    // configured headers were meant for.
+    if !matches!(mode, ConnectMode::ConnectUrlWith { .. }) {
+      self.connection_headers = None;
+      self.backend_kind = BackendKind::CdpWs;
+      self.browser_kind = crate::options::BrowserKind::Chromium;
+      self.overrides_fn = None;
+    }
+    self.connect_mode = mode;
+    self.resolver_fn = None;
+    self.adoption = Adoption::AsTheyAre;
+  }
+
   /// Resolve the connect mode and the effective launch inputs for
   /// `instance`.
   ///

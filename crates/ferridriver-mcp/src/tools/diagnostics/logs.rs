@@ -4,19 +4,15 @@ use rmcp::{ErrorData, model::CallToolResult};
 
 use super::{json_pretty, paginate};
 use crate::params::InspectParams;
-use crate::server::McpServer;
+use crate::server::{McpServer, cut};
 
 const NETWORK_DETAIL_MAX_BODY_BYTES: usize = 16 * 1024;
 const CONSOLE_MAX_MESSAGE_CHARS: usize = 2_000;
 
 fn cap_console_text(text: &str, max_chars: usize) -> String {
-  let total_chars = text.chars().count();
-  if total_chars <= max_chars {
+  let Some((prefix, omitted)) = cut(text, max_chars) else {
     return text.to_owned();
-  }
-  let cut_byte = text.char_indices().nth(max_chars).map_or(text.len(), |(idx, _)| idx);
-  let prefix = text.get(..cut_byte).unwrap_or("");
-  let omitted = total_chars - max_chars;
+  };
   format!("{prefix}… [truncated {omitted} chars]")
 }
 

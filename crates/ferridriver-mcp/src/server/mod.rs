@@ -15,7 +15,8 @@ pub use config::{
 };
 pub use event_bridge::{EventBridgeHandle, EventEnvelope};
 pub(crate) use extensions::LoadedExtensions;
-pub use state::{SharedState, State, ctx, sess};
+pub(crate) use session::cut;
+pub use state::{SharedState, State};
 
 use ferridriver::Page;
 use ferridriver::backend::BackendKind;

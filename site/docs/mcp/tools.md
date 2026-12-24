@@ -12,6 +12,7 @@ All browser-backed tools accept an optional `session` parameter (default: `"defa
 ```text title="sessions"
 session: "admin"          isolated context "admin" on the default browser instance
 session: "staging:qa"     context "qa" on browser instance "staging"
+session: "staging"        the same session as "staging:default", if an instance has that name
 ```
 
 A session opens with `navigate`, `connect`, `page(action="new")`, or a `run_script` that names it. Any other call on a session that has no page, while others do, is refused with a list of the open sessions and their URLs, so a mistyped or forgotten name never opens a window. With more than one session open, replies name the others.
@@ -97,7 +98,7 @@ Capture a PNG, JPEG, or WebP base64 image. Reach for screenshots when visual lay
 
 ### `evaluate`
 
-Run a single JavaScript expression inside the page context and return its JSON-serialized value. Use for quick reads; use `run_script` for multi-step flows.
+Run a single JavaScript expression inside the page context and return its JSON-serialized value. Use for quick reads; use `run_script` for multi-step flows. The answer is cut at 32,000 characters.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|

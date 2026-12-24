@@ -7,11 +7,9 @@ use crate::context::ContextState;
 use crate::error::{FerriError, Result};
 use rustc_hash::FxHashMap as HashMap;
 
-use super::discover::{discover_chrome_ws, discover_ws_from_http};
-use super::launch::{connect_browser, resolve_with_prefix};
 use super::{
-  BrowserInstance, BrowserState, ClosedContexts, ConnectMode, ConsoleMessage, ContextLogHandles, DetachedContext,
-  DialogEvent, Listing, PageOpenPlan, Request, SessionKey, VisitedOrigins,
+  BrowserInstance, BrowserState, ClosedContexts, ConsoleMessage, ContextLogHandles, DetachedContext, DialogEvent,
+  Listing, PageOpenPlan, Request, SessionKey, VisitedOrigins,
 };
 
 fn forward_page_event_to_context(
@@ -168,136 +166,9 @@ impl BrowserState {
     Box::pin(self.ensure_instance("default")).await
   }
 
-  /// Connect to a running browser at the given WebSocket or HTTP URL.
-  /// Creates a new instance with the given name using `CdpWs` backend.
-  ///
-  /// # Errors
-  ///
-  /// Returns an error if the WebSocket connection or page discovery fails.
-  pub async fn connect_to_url(&mut self, instance_name: &str, url: &str) -> Result<usize> {
-    use crate::backend::cdp::CdpBrowser;
-    self.ensure_not_disposed()?;
-    self.runtime_overrides.remove(instance_name);
-
-    // Drop existing instance if any. A bare `remove` would orphan a browser this
-    // server launched, leaving the process alive with no handle to close it.
-    self.evict_instance(instance_name).await?;
-
-    let ws_url = if url.starts_with("ws://") || url.starts_with("wss://") {
-      url.to_string()
-    } else {
-      discover_ws_from_http(url).await?
-    };
-
-    let browser = AnyBrowser::Cdp(Box::pin(CdpBrowser::connect(&ws_url)).await?);
-    // Skip viewport override for existing pages — connect_to_url attaches to a
-    // user-managed browser whose window size should not be touched.
-    Box::pin(self.install_instance_with_meta(
-      instance_name,
-      browser,
-      super::launch::InstanceMeta {
-        browser_kind: crate::options::BrowserKind::Chromium,
-        headless: false,
-        channel: None,
-        launched: false,
-      },
-      true,
-      true,
-    ))
-    .await?;
-    Ok(self.instance(instance_name)?.context("default")?.pages.len())
-  }
-
-  /// Auto-discover and connect to a running Chrome instance.
-  ///
-  /// Checks the instance resolver first (allowing consumers to route
-  /// `instance_name` to a managed browser, e.g. connecting to an
-  /// environment-specific browser launched by another tool). Falls back
-  /// to reading Chrome's `DevToolsActivePort` file for the given
-  /// channel/profile.
-  ///
-  /// The resolver is tried with the full `instance_name` first, then with
-  /// the prefix before `:` (supporting composite keys like `"staging:default"`
-  /// where only the first segment identifies the browser instance).
-  ///
-  /// # Errors
-  ///
-  /// Returns an error if Chrome discovery or connection fails.
-  pub async fn connect_auto(
-    &mut self,
-    instance_name: &str,
-    channel: &str,
-    user_data_dir: Option<&str>,
-  ) -> Result<usize> {
-    self.runtime_overrides.remove(instance_name);
-    if let Some(resolved) = self.resolve_via_instance_fn_off_thread(instance_name).await {
-      return self.connect_with_resolved_mode(instance_name, resolved).await;
-    }
-
-    let ws_url = discover_chrome_ws(channel, user_data_dir)?;
-    let count = Box::pin(self.connect_to_url(instance_name, &ws_url)).await?;
-    if let Some(inst) = self.instances.get_mut(instance_name) {
-      inst.channel = Some(channel.to_owned());
-    }
-    Ok(count)
-  }
-
-  /// [`Self::resolve_via_instance_fn`] on the blocking pool.
-  ///
-  /// The resolver shells out (a discover command may poll for a browser)
-  /// and TCP-probes endpoints. The launch path already moved it off the
-  /// reactor; this path called it inline, so one cold `connect` stalled
-  /// every other task on that worker thread.
-  async fn resolve_via_instance_fn_off_thread(&self, instance_name: &str) -> Option<ConnectMode> {
-    let resolver = self.instance_resolver_fn.clone()?;
-    let name = instance_name.to_string();
-    match tokio::task::spawn_blocking(move || resolve_with_prefix(&resolver, &name)).await {
-      Ok(mode) => mode,
-      Err(e) => {
-        tracing::warn!(target: "ferridriver::state", error = %e, "instance resolver task failed");
-        None
-      },
-    }
-  }
-
-  /// Connect using a resolved mode from the instance resolver.
-  async fn connect_with_resolved_mode(&mut self, instance_name: &str, mode: ConnectMode) -> Result<usize> {
-    match mode {
-      ConnectMode::ConnectUrl(url) => Box::pin(self.connect_to_url(instance_name, &url)).await,
-      mode @ ConnectMode::ConnectUrlWith { .. } => {
-        self.ensure_not_disposed()?;
-        self.runtime_overrides.remove(instance_name);
-        self.evict_instance(instance_name).await?;
-        let browser = Box::pin(connect_browser(
-          &mode,
-          self.backend_kind,
-          self.connection_headers.as_ref(),
-          &[],
-          self.downloads_path.as_deref(),
-          self.context_defaults_policy == super::ContextDefaultsPolicy::Skip,
-        ))
-        .await?;
-        Box::pin(self.install_instance(instance_name, browser, true, true)).await?;
-        Ok(self.instance(instance_name)?.context("default")?.pages.len())
-      },
-      ConnectMode::Device { .. } | ConnectMode::WebDriver { .. } => Err(FerriError::unsupported(
-        "connect_to_url cannot be used with a WebDriver session mode",
-      )),
-      ConnectMode::AutoConnect { channel, user_data_dir } => {
-        let ws_url = discover_chrome_ws(&channel, user_data_dir.as_deref())?;
-        Box::pin(self.connect_to_url(instance_name, &ws_url)).await
-      },
-      // Launch mode is not meaningful for connect_auto -- the caller should
-      // launch a browser separately and use ConnectUrl for the result.
-      ConnectMode::Launch => Err(FerriError::Backend(format!(
-        "Instance resolver returned Launch mode for '{instance_name}', expected ConnectUrl"
-      ))),
-    }
-  }
-
   // ── Routing helpers ─────────────────────────────────────────────────────
 
-  fn instance(&self, name: &str) -> Result<&BrowserInstance> {
+  pub(super) fn instance(&self, name: &str) -> Result<&BrowserInstance> {
     self.instances.get(name).ok_or_else(|| {
       FerriError::invalid_argument(
         "instance",
@@ -379,14 +250,19 @@ impl BrowserState {
           .contexts
           .iter()
           .filter(|(_, context)| !context.pages.is_empty())
-          .map(move |(context, _)| match instance.as_str() {
-            "default" => context.clone(),
-            _ => format!("{instance}:{context}"),
-          })
+          .map(move |(context, _)| self.name_of(instance, context))
       })
       .collect();
     names.sort();
     names
+  }
+
+  fn name_of(&self, instance: &str, context: &str) -> String {
+    let key = SessionKey {
+      instance: Arc::from(instance),
+      context: Arc::from(context),
+    };
+    key.name(&self.known_instances)
   }
 
   /// How many pages the context `composite` names has open.
@@ -759,14 +635,6 @@ impl BrowserState {
     detached
   }
 
-  /// Remove a context. If it has a CDP browser context ID, dispose it
-  /// (one CDP call kills the context + all pages, matching Playwright's doClose).
-  pub async fn remove_context(&mut self, context: &str) {
-    if let Some(detached) = self.detach_context(context).await {
-      detached.finish().await;
-    }
-  }
-
   /// # Errors
   ///
   /// Returns an error if the context does not exist or the page index is out of range.
@@ -859,16 +727,8 @@ impl BrowserState {
   /// # Errors
   ///
   /// Returns an error if the context does not exist or the index is out of range.
-  pub async fn close_page(&mut self, context: &str, page_idx: usize) -> Result<()> {
-    let key = self.session_key(context);
-    let context_pages = self.context_pages.clone();
-    let inst = self.instance_mut(&key.instance)?;
-    let ctx = inst.context_mut_checked(&key.context)?;
-    if page_idx >= ctx.pages.len() {
-      return Err(FerriError::Backend(format!("Page index {page_idx} out of range")));
-    }
-    let page = ctx.remove_page(page_idx);
-    context_pages.set(&key.to_composite(), &ctx.pages);
+  pub async fn close_page(state: &tokio::sync::RwLock<Self>, context: &str, page_idx: usize) -> Result<()> {
+    let page = state.write().await.detach_page(context, page_idx)?;
     // A page whose target is already gone (crashed, closed from the
     // page itself) still needs its local teardown, so the close failure
     // is logged rather than propagated.
@@ -879,26 +739,33 @@ impl BrowserState {
     Ok(())
   }
 
+  fn detach_page(&mut self, context: &str, page_idx: usize) -> Result<AnyPage> {
+    let key = self.session_key(context);
+    let context_pages = self.context_pages.clone();
+    let ctx = self.instance_mut(&key.instance)?.context_mut_checked(&key.context)?;
+    if page_idx >= ctx.pages.len() {
+      return Err(FerriError::Backend(format!("Page index {page_idx} out of range")));
+    }
+    let page = ctx.remove_page(page_idx);
+    context_pages.set(&key.to_composite(), &ctx.pages);
+    Ok(page)
+  }
+
   /// Every context with the URL and title its pages answer.
   ///
   /// Takes the lock itself, for as long as it copies the list: a page asked
   /// while it is held may be one that waits for a popup of its process to be
   /// let go, which needs the lock.
   pub async fn list_contexts(state: &tokio::sync::RwLock<Self>) -> Vec<ContextInfo> {
-    let snapshots: Vec<_> = state
-      .read()
-      .await
+    let held = state.read().await;
+    let snapshots: Vec<_> = held
       .instances
       .iter()
       .flat_map(|(inst_name, inst)| {
+        let held = &held;
         inst.contexts.iter().map(move |(ctx_name, ctx)| {
-          let name = if inst_name == "default" {
-            ctx_name.clone()
-          } else {
-            format!("{inst_name}:{ctx_name}")
-          };
           (
-            name,
+            held.name_of(inst_name, ctx_name),
             inst_name.clone(),
             ctx_name.clone(),
             ctx.active_page_idx,
@@ -907,6 +774,7 @@ impl BrowserState {
         })
       })
       .collect();
+    drop(held);
 
     let mut result = futures::future::join_all(snapshots.into_iter().map(
       |(name, instance, context, active_page_idx, pages)| async move {

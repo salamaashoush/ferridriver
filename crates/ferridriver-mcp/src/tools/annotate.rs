@@ -28,7 +28,7 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::params::SessionParam;
-use crate::server::{AnnotationMode, McpServer, sess};
+use crate::server::{AnnotationMode, McpServer};
 use crate::tools::diagnostics::{format_annotation_batch_for_mcp, format_annotation_reply};
 
 /// Wire name of the interactive annotation tool.
@@ -300,7 +300,7 @@ impl McpServer {
       self.check_navigation_policy(target_url).await?;
     }
 
-    let key = self.state.session_key(session).await;
+    let key = self.state.session_key(session);
     let instance_name = key.instance.to_string();
     self.check_instance_health(&instance_name).await?;
 
@@ -353,7 +353,7 @@ impl McpServer {
     {
       match self.state.connect_to_url(&instance_name, &desc.ws_endpoint).await {
         Ok(_) => {
-          self.invalidate_instance(&instance_name).await;
+          self.invalidate_instance(&instance_name);
           if let Some(inbox) = desc.inbox.clone() {
             self
               .state
@@ -485,7 +485,7 @@ impl McpServer {
     progress_token: Option<ProgressToken>,
     ct: CancellationToken,
   ) -> Result<CallToolResult, ErrorData> {
-    let s = sess(p.session.as_opt()).to_string();
+    let s = self.session_name(p.session.as_opt());
     let timeout_ms = p
       .timeout_ms
       .unwrap_or(DEFAULT_COLLECT_TIMEOUT_MS)
@@ -557,7 +557,7 @@ impl McpServer {
     p: &AnnotateToolParams,
     status: Option<PinStatus>,
   ) -> Result<(AnnotationBatch, Annotation), ErrorData> {
-    let s = sess(p.session.as_opt());
+    let s = &self.session_name(p.session.as_opt());
     let batch = self.annotation_batch(s, p.batch_id.as_deref())?;
     let pin = p
       .pin
@@ -615,7 +615,7 @@ impl McpServer {
     progress_token: Option<ProgressToken>,
     ct: CancellationToken,
   ) -> Result<CallToolResult, ErrorData> {
-    let s = sess(p.session.as_opt()).to_string();
+    let s = self.session_name(p.session.as_opt());
     let store = self.annotation_store(&s);
     // Subscribed before asking, so that a quick answer is not missed.
     let mut events = store.subscribe();
@@ -711,7 +711,7 @@ impl McpServer {
   /// attach the session store to the page's [`AnnotationHub`] in Remote mode
   /// without injecting a local HUD or spawning a loopback event bridge.
   async fn annotate_enable(&self, p: AnnotateToolParams, peer: &Peer<RoleServer>) -> Result<CallToolResult, ErrorData> {
-    let s = sess(p.session.as_opt()).to_string();
+    let s = self.session_name(p.session.as_opt());
     let _guard = self.session_guard(&s).await;
     let target = self
       .ensure_ready_for_annotate(&s, p.url.as_deref(), p.launch_headed.unwrap_or(true))
@@ -742,7 +742,7 @@ impl McpServer {
 
   /// Disable any active Mode B HUD on the session's current page.
   async fn annotate_disable(&self, p: AnnotateToolParams) -> Result<CallToolResult, ErrorData> {
-    let s = sess(p.session.as_opt()).to_string();
+    let s = self.session_name(p.session.as_opt());
     let _guard = self.session_guard(&s).await;
     if let Some(page) = self.existing_page(&s).await {
       page.disable_annotations().await;
@@ -752,7 +752,7 @@ impl McpServer {
 
   /// Mode C: closed-loop verification against a queued batch after code edits.
   async fn annotate_verify(&self, p: AnnotateToolParams) -> Result<CallToolResult, ErrorData> {
-    let s = sess(p.session.as_opt()).to_string();
+    let s = self.session_name(p.session.as_opt());
     let _guard = self.session_guard(&s).await;
     let store = self.annotation_store(&s);
     let batch = self.annotation_batch(&s, p.batch_id.as_deref())?;
@@ -786,7 +786,7 @@ impl McpServer {
 
   /// Dismiss a single batch (`batch_id`) or clear all batches in the session store.
   fn annotate_clear(&self, p: &AnnotateToolParams) -> Result<CallToolResult, ErrorData> {
-    let s = sess(p.session.as_opt());
+    let s = &self.session_name(p.session.as_opt());
     let store = self.annotation_store(s);
     let uri = format!("browser://session/{s}/annotations");
     if let Some(id) = p.batch_id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {

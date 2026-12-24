@@ -7,7 +7,7 @@ pub(super) use state_tests::test_state;
 
 #[cfg(test)]
 mod discovery_tests {
-  use super::{discover_ws_from_http, parse_devtools_active_port};
+  use super::{discover_ws_with_headers, parse_devtools_active_port};
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
   /// Serve one hand-rolled HTTP response, then hold the socket open.
@@ -51,7 +51,7 @@ mod discovery_tests {
 
     let result = tokio::time::timeout(
       std::time::Duration::from_secs(5),
-      discover_ws_from_http(&format!("http://{addr}")),
+      discover_ws_with_headers(&format!("http://{addr}"), None),
     )
     .await
     .expect("discovery must not hang on a keep-alive 404");
@@ -75,7 +75,7 @@ mod discovery_tests {
 
     let ws = tokio::time::timeout(
       std::time::Duration::from_secs(5),
-      discover_ws_from_http(&format!("http://{addr}")),
+      discover_ws_with_headers(&format!("http://{addr}"), None),
     )
     .await
     .expect("discovery must not hang")

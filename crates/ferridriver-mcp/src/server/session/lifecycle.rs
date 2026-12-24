@@ -23,14 +23,13 @@ impl McpServer {
   /// Drop cached `page_wrappers`, `ref_maps`, `log_handles`, and `diagnostics`
   /// for every context belonging to `instance` while keeping per-session
   /// `AnnotationStore` batches intact across browser/mode switches.
-  pub(crate) async fn invalidate_instance(&self, instance: &str) {
-    let known = self.state.known_instances().await;
-    self.state.invalidate_instance_contexts(instance).await;
+  pub(crate) fn invalidate_instance(&self, instance: &str) {
+    self.state.invalidate_instance_contexts(instance);
     let mut cache = self
       .page_wrappers
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.retain(|k, _| ferridriver::state::SessionKey::parse_with(k, &known).instance.as_ref() != instance);
+    cache.retain(|k, _| !self.state.is_of_instance(k, instance));
   }
 
   /// Validate that `instance` is permitted to launch, running the operator's
@@ -53,7 +52,7 @@ impl McpServer {
     session: &str,
     req: ferridriver::state::LaunchInstanceRequest,
   ) -> Result<ferridriver::state::LaunchInstanceOutcome, ErrorData> {
-    let key = self.state.session_key(session).await;
+    let key = self.state.session_key(session);
     let instance = key.instance.to_string();
     self.check_instance_health(&instance).await?;
     let state_arc = self.state.raw_state();
@@ -63,14 +62,14 @@ impl McpServer {
     .await
     .map_err(Self::err)?;
     if outcome.relaunched {
-      self.invalidate_instance(&instance).await;
+      self.invalidate_instance(&instance);
     }
     Ok(outcome)
   }
 
   /// Drop every per-context cache, including page wrappers. Used after
   /// a change that can invalidate more contexts than the caller can
-  /// name (closing a whole instance, shutting the server down).
+  /// name (shutting the server down).
   pub(crate) fn invalidate_all_caches(&self) {
     self.state.invalidate_all();
     self
@@ -89,9 +88,7 @@ impl McpServer {
     self.invalidate_context(context);
     self.state.clear_diagnostics(context);
     self.state.remove_event_bridge(context);
-    let result = self.sessions.remove(context).await.map_err(|error| error.message);
-    self.state.remove_context_lock(context);
-    result
+    self.sessions.remove(context).await.map_err(|error| error.message)
   }
 
   /// Close every browser this server launched and drop all per-context

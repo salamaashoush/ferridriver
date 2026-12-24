@@ -2,10 +2,6 @@
 
 use crate::error::{FerriError, Result};
 
-pub(super) async fn discover_ws_from_http(http_url: &str) -> Result<String> {
-  discover_ws_with_headers(http_url, None).await
-}
-
 pub(super) async fn discover_ws_with_headers(
   http_url: &str,
   headers: Option<&rustc_hash::FxHashMap<String, String>>,

@@ -199,14 +199,18 @@ fn cap_auto_snapshot_truncates_safely_at_utf8_boundary() {
 }
 
 #[tokio::test]
-async fn release_context_removes_context_lock_entry() {
+async fn a_session_lock_goes_once_nobody_has_it_and_not_before() {
   let server = McpServer::new_headless(ConnectMode::Launch, BackendKind::CdpPipe, true);
-  {
-    let _guard = server.session_guard("ephemeral:ctx").await;
-    assert!(server.state.context_locks.contains_key("ephemeral:ctx"));
-  }
-  server.release_context("ephemeral:ctx").await.expect("release context");
-  assert!(!server.state.context_locks.contains_key("ephemeral:ctx"));
+  drop(server.session_guard("idle").await);
+  let held = server.session_guard("busy").await;
+  server.release_context("busy").await.expect("release context");
+  server.invalidate_all_caches();
+  drop(server.session_guard("another").await);
+
+  assert!(!server.state.context_locks.contains_key("idle"));
+  assert!(server.state.context_lock("busy").try_lock_owned().is_err());
+  drop(held);
+  assert!(server.state.context_lock("default:busy").try_lock_owned().is_ok());
 }
 
 #[test]

@@ -21,7 +21,7 @@ use rmcp::{
 use serde::Deserialize;
 
 use crate::params::SessionParam;
-use crate::server::{McpServer, sess};
+use crate::server::McpServer;
 
 // ── Parameter types ─────────────────────────────────────────────────────────
 
@@ -240,7 +240,7 @@ impl McpServer {
 
   /// Collect the code of what `session` does from now on. The session's composite key is the one
   /// every action carries, so concurrent sessions never collect each other's lines.
-  async fn echo_code(&self, session: &str, language: CodeLanguage) -> CodeEchoing {
+  fn echo_code(&self, session: &str, language: CodeLanguage) -> CodeEchoing {
     let lines = std::sync::Arc::<std::sync::Mutex<Vec<String>>>::default();
     let sink = std::sync::Arc::clone(&lines);
     let echo = ferridriver_codegen::echo::CodeEcho::new(language.as_output_language(), move |line| {
@@ -250,7 +250,7 @@ impl McpServer {
     })
     .with_secrets(self.secrets.clone());
     let observer = ferridriver::trace::observe_session_actions(
-      &self.state.session_key(session).await.to_composite(),
+      &self.state.session_key(session).to_composite(),
       std::sync::Arc::new(echo),
     );
     CodeEchoing { lines, observer }
@@ -413,7 +413,7 @@ impl McpServer {
     meta: rmcp::model::RequestMetaObject,
     peer: rmcp::service::Peer<rmcp::RoleServer>,
   ) -> Result<CallToolResult, ErrorData> {
-    let session = sess(p.session.as_opt()).to_string();
+    let session = self.session_name(p.session.as_opt());
     let token = meta.get_progress_token();
 
     let Some(script_root) = self.script_root.clone() else {
@@ -467,13 +467,10 @@ impl McpServer {
     let context = if use_browser {
       self.mcp_run_context(&session).await?
     } else {
-      self.mcp_compute_run_context(&session).await?
+      self.mcp_compute_run_context(&session)?
     };
 
-    let echo = match p.code_language {
-      Some(language) => Some(self.echo_code(&session, language).await),
-      None => None,
-    };
+    let echo = p.code_language.map(|language| self.echo_code(&session, language));
 
     let result = match &prepared {
       PreparedScript::Module { bundle, .. } => {

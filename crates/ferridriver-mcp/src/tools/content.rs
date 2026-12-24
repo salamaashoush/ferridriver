@@ -1,5 +1,5 @@
 use crate::params::{EvaluateParams, ScreenshotParams_, SearchPageParams, SnapshotFormat, SnapshotParams};
-use crate::server::McpServer;
+use crate::server::{McpServer, cut};
 use base64::Engine;
 use ferridriver::Page;
 use ferridriver::options::{AriaSnapshotMode, AriaSnapshotOptions, EvaluateOptions, ScreenshotOptions};
@@ -14,6 +14,9 @@ use rmcp::{
 
 /// Timeout for scoped element snapshots (ms).
 const SCOPED_SNAPSHOT_TIMEOUT_MS: u64 = 5_000;
+
+/// Characters of a value that `evaluate` answers with.
+const EVALUATE_MAX_CHARS: usize = 32_000;
 
 /// Default character budget for `snapshot` output when `max_chars` is omitted.
 const DEFAULT_SNAPSHOT_MAX_CHARS: usize = 32_000;
@@ -245,6 +248,13 @@ impl McpServer {
           || result.as_string_lossy(),
           |v| serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()),
         );
+        let val = match cut(&val, EVALUATE_MAX_CHARS) {
+          Some((kept, omitted)) => format!(
+            "{kept}\n\n... [truncated: {omitted} chars omitted (limit: {EVALUATE_MAX_CHARS}). Select less in the \
+             expression, or write all of it to a file with `run_script` and `artifacts.write`.]"
+          ),
+          None => val,
+        };
         Ok(self.ok_text(self.maybe_wrap_untrusted(&page.url(), val)))
       })
       .await
@@ -546,13 +556,9 @@ pub(crate) fn filter_interactive_snapshot(snapshot: &str) -> String {
 /// footer that reports the omitted char count and suggests narrowing options.
 #[must_use]
 pub(crate) fn truncate_snapshot_output(text: &str, max_chars: usize) -> String {
-  let total_chars = text.chars().count();
-  if total_chars <= max_chars {
+  let Some((prefix, omitted)) = cut(text, max_chars) else {
     return text.to_string();
-  }
-  let cut_byte = text.char_indices().nth(max_chars).map_or(text.len(), |(idx, _)| idx);
-  let prefix = text.get(..cut_byte).unwrap_or("");
-  let omitted = total_chars - max_chars;
+  };
   format!(
     "{prefix}\n\n... [truncated: {omitted} chars omitted (limit: {max_chars}). \
      Narrow the snapshot with `selector`, `depth`, or `interactive_only: true`.]"

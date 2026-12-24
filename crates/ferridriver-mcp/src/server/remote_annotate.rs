@@ -29,7 +29,7 @@ use serde::Deserialize;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
-use crate::server::{McpServer, sess};
+use crate::server::McpServer;
 
 /// SSE keepalive comment interval for `GET /annotate/events`.
 const SSE_KEEPALIVE_INTERVAL_SECS: u64 = 15;
@@ -435,7 +435,7 @@ impl SseStreamState {
 }
 
 async fn handle_events(State(state): State<RemoteAnnotateState>, Query(query): Query<SessionQuery>) -> Response {
-  let session = sess(query.session.as_ref()).to_string();
+  let session = state.server.session_name(query.session.as_ref());
   let page = match resolve_page_for_remote(&state.server, &session, query.page.as_deref()).await {
     Ok(p) => p,
     Err(resp) => return resp,
@@ -452,7 +452,7 @@ async fn handle_events(State(state): State<RemoteAnnotateState>, Query(query): Q
 }
 
 async fn handle_inspect(State(state): State<RemoteAnnotateState>, Json(body): Json<InspectBody>) -> Response {
-  let session = sess(body.session.as_ref()).to_string();
+  let session = state.server.session_name(body.session.as_ref());
   let page = match resolve_page_for_remote(&state.server, &session, body.page.as_deref()).await {
     Ok(p) => p,
     Err(resp) => return resp,
@@ -469,7 +469,7 @@ async fn handle_inspect(State(state): State<RemoteAnnotateState>, Json(body): Js
 }
 
 async fn handle_stage_pin(State(state): State<RemoteAnnotateState>, Json(mut body): Json<StagePinBody>) -> Response {
-  let session = sess(body.session.as_ref()).to_string();
+  let session = state.server.session_name(body.session.as_ref());
   let page = match resolve_page_for_remote(&state.server, &session, body.page.as_deref()).await {
     Ok(p) => p,
     Err(resp) => return resp,
@@ -493,7 +493,7 @@ async fn handle_patch_pin(
   Path(pin_id): Path<String>,
   Json(body): Json<PatchPinBody>,
 ) -> Response {
-  let session = sess(body.session.as_ref()).to_string();
+  let session = state.server.session_name(body.session.as_ref());
   let page = match resolve_page_for_remote(&state.server, &session, body.page.as_deref()).await {
     Ok(p) => p,
     Err(resp) => return resp,
@@ -526,7 +526,7 @@ async fn handle_edits(
   Path(pin_id): Path<String>,
   Json(body): Json<EditsBody>,
 ) -> Response {
-  let session = sess(body.session.as_ref()).to_string();
+  let session = state.server.session_name(body.session.as_ref());
   let page = match resolve_page_for_remote(&state.server, &session, body.page.as_deref()).await {
     Ok(p) => p,
     Err(resp) => return resp,
@@ -540,7 +540,7 @@ async fn handle_reply(
   Path((batch_id, pin_id)): Path<(String, String)>,
   Json(body): Json<ReplyBody>,
 ) -> Response {
-  let session = sess(body.session.as_ref()).to_string();
+  let session = state.server.session_name(body.session.as_ref());
   let store = state.server.annotation_store(&session);
   let posted = store.post_message(&batch_id, &pin_id, MessageRole::Human, &body.text, body.author, None);
   if let Ok(ref pin) = posted {
@@ -557,7 +557,7 @@ async fn handle_reply(
 }
 
 async fn handle_freeze(State(state): State<RemoteAnnotateState>, Json(body): Json<FreezeBody>) -> Response {
-  let session = sess(body.session.as_ref()).to_string();
+  let session = state.server.session_name(body.session.as_ref());
   let page = match resolve_page_for_remote(&state.server, &session, body.page.as_deref()).await {
     Ok(p) => p,
     Err(resp) => return resp,
@@ -570,7 +570,7 @@ async fn handle_freeze(State(state): State<RemoteAnnotateState>, Json(body): Jso
 }
 
 async fn handle_flow(State(state): State<RemoteAnnotateState>, Json(body): Json<FlowBody>) -> Response {
-  let session = sess(body.session.as_ref()).to_string();
+  let session = state.server.session_name(body.session.as_ref());
   let page = match resolve_page_for_remote(&state.server, &session, body.page.as_deref()).await {
     Ok(p) => p,
     Err(resp) => return resp,
@@ -589,7 +589,7 @@ async fn handle_delete_pin(
   Path(pin_id): Path<String>,
   Query(query): Query<SessionQuery>,
 ) -> Response {
-  let session = sess(query.session.as_ref()).to_string();
+  let session = state.server.session_name(query.session.as_ref());
   let deleted = match open_page(&state.server, &session, query.page.as_deref()).await {
     Some(page) => page.delete_staged_annotation_pin(&pin_id).await,
     None => false,
@@ -600,7 +600,7 @@ async fn handle_delete_pin(
 
 async fn handle_submit(State(state): State<RemoteAnnotateState>, body: Option<Json<SubmitBody>>) -> Response {
   let payload = body.map_or_default(|Json(b)| b);
-  let session = sess(payload.session.as_ref()).to_string();
+  let session = state.server.session_name(payload.session.as_ref());
   let page = match resolve_page_for_remote(&state.server, &session, payload.page.as_deref()).await {
     Ok(p) => p,
     Err(resp) => return resp,
@@ -637,7 +637,9 @@ async fn handle_clear(
   body: Option<Json<ClearBody>>,
 ) -> Response {
   let body = body.map_or_default(|Json(b)| b);
-  let session = sess(body.session.as_ref().or(query.session.as_ref())).to_string();
+  let session = state
+    .server
+    .session_name(body.session.as_ref().or(query.session.as_ref()));
   let target = body.page.or(query.page);
   if let Some(page) = open_page(&state.server, &session, target.as_deref()).await {
     page.clear_staged_annotations().await;

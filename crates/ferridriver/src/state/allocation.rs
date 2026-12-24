@@ -14,6 +14,7 @@ pub(super) struct ProducedInstance {
   pub browser_kind: crate::options::BrowserKind,
   pub backend_kind: crate::backend::BackendKind,
   pub channel: Option<String>,
+  pub adoption: super::launch::Adoption,
 }
 
 pub(crate) fn retain_resource<R: AllocationResource + 'static>(resource: &Arc<R>) {
@@ -224,6 +225,7 @@ impl Allocation {
       browser_kind: effective.browser_kind,
       backend_kind,
       channel,
+      adoption: spec.adoption,
     };
     let _ = self.produced.set(produced.clone());
     *self.browser.lock().await = Some(browser);

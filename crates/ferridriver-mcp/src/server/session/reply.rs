@@ -94,7 +94,7 @@ impl McpServer {
       return;
     };
     let within = std::time::Duration::from_millis(page.default_navigation_timeout());
-    let ctx_ref = ferridriver::context::BrowserContext::new_async(self.state.state_arc(), context.to_string()).await;
+    let ctx_ref = ferridriver::context::BrowserContext::new_async(self.state.state_arc(), context.to_owned()).await;
     if let Err(error) = ctx_ref.opened_pages_settled(within).await {
       tracing::debug!(%error, "tabs the call opened are not all listed yet");
     }
@@ -154,17 +154,21 @@ impl McpServer {
   }
 }
 
+/// The first `max_chars` characters of `text` and how many follow, unless it
+/// is no longer than that.
+pub(crate) fn cut(text: &str, max_chars: usize) -> Option<(&str, usize)> {
+  let (end, _) = text.char_indices().nth(max_chars)?;
+  let (kept, rest) = text.split_at(end);
+  Some((kept, rest.chars().count()))
+}
+
 /// Truncate an auto-snapshot cleanly at a UTF-8 char boundary, appending a
 /// concise footer directing the caller to `snapshot(selector=..., interactive_only=true)`.
 #[must_use]
 pub(super) fn cap_auto_snapshot(text: &str, max_chars: usize) -> String {
-  let total_chars = text.chars().count();
-  if total_chars <= max_chars {
+  let Some((prefix, omitted)) = cut(text, max_chars) else {
     return text.to_string();
-  }
-  let cut_byte = text.char_indices().nth(max_chars).map_or(text.len(), |(idx, _)| idx);
-  let prefix = text.get(..cut_byte).unwrap_or("");
-  let omitted = total_chars - max_chars;
+  };
   format!(
     "{prefix}\n\n... [auto-snapshot truncated: {omitted} chars omitted (limit: {max_chars}). \
      Use `snapshot(selector=..., interactive_only=true)` to inspect specific regions.]"

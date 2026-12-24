@@ -6,6 +6,7 @@ mod reply;
 mod untrusted;
 mod vm;
 
+pub(crate) use reply::cut;
 use std::sync::Arc;
 
 use ferridriver::backend::{AnyElement, AnyPage};
@@ -13,7 +14,7 @@ use ferridriver::{Page, actions};
 use ferridriver_annotate::PageAnnotations as _;
 use rmcp::ErrorData;
 
-use super::{McpServer, sess};
+use super::McpServer;
 
 impl McpServer {
   /// The configured instructions, plus the active sandbox posture and
@@ -139,7 +140,7 @@ impl McpServer {
   // Backward-compat alias.
   pub async fn session_guard(&self, context: &str) -> tokio::sync::OwnedMutexGuard<()> {
     let guard = self.context_guard(context).await;
-    self.mark_used(context).await;
+    self.mark_used(context);
     guard
   }
 
@@ -160,10 +161,10 @@ impl McpServer {
     // Parse through `SessionKey` rather than splitting by hand: a bare
     // key that names a configured instance selects that instance, and a
     // hand-rolled split silently sent every bare key to `default`.
-    let key = self.state.session_key(context).await;
+    let key = self.state.session_key(context);
     self.check_instance_health(key.instance.as_ref()).await?;
     self.forget_closed(context);
-    let ctx_ref = ferridriver::context::BrowserContext::new_async(self.state.state_arc(), context.to_string()).await;
+    let ctx_ref = ferridriver::context::BrowserContext::new_async(self.state.state_arc(), context.to_owned()).await;
     let page = Box::pin(ctx_ref.active_or_new_page()).await.map_err(Self::err)?;
     self.invalidate_context(context);
     Ok(page)
@@ -176,6 +177,7 @@ impl McpServer {
   /// Returns an error if the browser instance cannot be launched or the active page
   /// for the given context cannot be retrieved.
   pub async fn page(&self, context: &str) -> Result<Page, ErrorData> {
+    let context = &self.state.session_name(context);
     let any_page = Box::pin(self.ensure_active_page(context)).await?;
     self.heed_other_huds(context).await;
     Ok(self.wrapper_for(context, any_page).await)
@@ -197,7 +199,7 @@ impl McpServer {
       let mut state = self.state.write().await;
       state.open_pages(context).ok()?.0
     };
-    let ctx_ref = ferridriver::context::BrowserContext::new_async(self.state.state_arc(), context.to_string()).await;
+    let ctx_ref = ferridriver::context::BrowserContext::new_async(self.state.state_arc(), context.to_owned()).await;
     let page = pages
       .into_iter()
       .map(|page| Page::with_context(page, ctx_ref.clone()))
@@ -230,7 +232,7 @@ impl McpServer {
         return cached.clone();
       }
     }
-    let ctx_ref = ferridriver::context::BrowserContext::new_async(self.state.state_arc(), context.to_string()).await;
+    let ctx_ref = ferridriver::context::BrowserContext::new_async(self.state.state_arc(), context.to_owned()).await;
     let page = Page::with_context(any_page.clone(), ctx_ref);
     page
       .set_annotation_store_source(self.annotation_store_source(context))
@@ -263,8 +265,9 @@ impl McpServer {
     &self,
     context: &str,
   ) -> Result<(Page, ferridriver::context::BrowserContext), ErrorData> {
+    let context = &self.state.session_name(context);
     let any_page = Box::pin(self.ensure_active_page(context)).await?;
-    let ctx_ref = ferridriver::context::BrowserContext::new_async(self.state.state_arc(), context.to_string()).await;
+    let ctx_ref = ferridriver::context::BrowserContext::new_async(self.state.state_arc(), context.clone()).await;
     let page = self.wrapper_for(context, any_page).await;
     Ok((page, ctx_ref))
   }
@@ -331,7 +334,7 @@ impl McpServer {
     F: FnOnce(Page, String) -> Fut,
     Fut: std::future::Future<Output = Result<T, ErrorData>>,
   {
-    let context = sess(session).to_string();
+    let context = self.session_name(session);
     let _guard = self.session_guard(&context).await;
     self.check_session_open(session).await?;
     let page = Box::pin(self.page(&context)).await?;
@@ -348,7 +351,7 @@ impl McpServer {
     F: FnOnce(Page, String) -> Fut,
     Fut: std::future::Future<Output = Result<T, ErrorData>>,
   {
-    let context = sess(session).to_string();
+    let context = self.session_name(session);
     let _guard = self.session_guard(&context).await;
     let page = Box::pin(self.page(&context)).await?;
     f(page, context).await
@@ -369,7 +372,7 @@ impl McpServer {
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<T, ErrorData>>,
   {
-    let context = sess(session).to_string();
+    let context = self.session_name(session);
     let _guard = self.session_guard(&context).await;
     f(context).await
   }

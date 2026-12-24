@@ -479,9 +479,7 @@ impl McpConfig {
   /// diagnostics.
   #[must_use]
   pub fn instance_names(&self) -> Vec<String> {
-    let mut names: Vec<String> = self.browser.instances.keys().cloned().collect();
-    names.sort();
-    names
+    self.routing().declared_names().into_iter().map(str::to_owned).collect()
   }
 
   fn routing(&self) -> RoutingView<'_> {
@@ -976,6 +974,16 @@ mod tests {
       .browser
       .instances
       .insert("staging".into(), InstanceConfig::default());
+    config.browser.instances.insert("dev".into(), InstanceConfig::default());
+    assert_eq!(config.instance_names(), ["dev", "staging"]);
+  }
+
+  #[test]
+  fn instances_of_the_top_level_registry_are_named_too() {
+    let mut config = McpConfig::default();
+    let mut global = crate::browser::BrowserSectionConfig::default();
+    global.instances.insert("staging".into(), InstanceConfig::default());
+    config.browser.global_browser = Some(global);
     config.browser.instances.insert("dev".into(), InstanceConfig::default());
     assert_eq!(config.instance_names(), ["dev", "staging"]);
   }

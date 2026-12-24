@@ -251,7 +251,6 @@ impl McpServer {
   /// Check whether any cached `Page` wrapper belonging to `instance` currently
   /// has an active visual annotation HUD, without launching a browser.
   pub(crate) async fn is_instance_annotating(&self, instance: &str) -> bool {
-    let known = self.state.known_instances().await;
     let pages: Vec<Page> = {
       let cache = self
         .page_wrappers
@@ -259,7 +258,7 @@ impl McpServer {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
       cache
         .iter()
-        .filter(|(k, _)| ferridriver::state::SessionKey::parse_with(k, &known).instance.as_ref() == instance)
+        .filter(|(k, _)| self.state.is_of_instance(k, instance))
         .map(|(_, p)| p.clone())
         .collect()
     };
@@ -302,7 +301,7 @@ impl McpServer {
   /// Keep the HUD of `ferridriver annotate` out of what this server does in a browser it attached
   /// to. A script may use any page of the session, not only the active one.
   pub(super) async fn heed_other_huds(&self, context: &str) {
-    let instance = self.state.session_key(context).await.instance.to_string();
+    let instance = self.state.session_key(context).instance.to_string();
     if self.state.instance_is_launched(&instance).await {
       return;
     }

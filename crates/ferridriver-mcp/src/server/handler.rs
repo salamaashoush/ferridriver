@@ -373,13 +373,12 @@ impl ServerHandler for McpServer {
         () = context.cancelled() => break,
         recv = rx.recv() => match recv {
           Ok(uri) => {
-            let accepted = context
-              .accepted()
-              .resource_subscriptions
-              .as_ref()
-              .is_some_and(|uris| uris.iter().any(|u| u == &uri));
-            if accepted && context.sink().notify_resource_updated(uri).await.is_err() {
-              break;
+            let accepted = context.accepted();
+            let subscribed = accepted.resource_subscriptions.iter().flatten();
+            for subscribed in subscribed.filter(|subscribed| self.state.canonical_uri(subscribed) == uri) {
+              if context.sink().notify_resource_updated(subscribed.clone()).await.is_err() {
+                return Ok(());
+              }
             }
           },
           Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},

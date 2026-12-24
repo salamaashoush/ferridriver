@@ -142,6 +142,18 @@ impl SessionKey {
     }
   }
 
+  /// The one name callers know the session by: the context alone on the
+  /// `default` instance, unless that would read as something else.
+  #[must_use]
+  pub fn name(&self, known_instances: &[Box<str>]) -> String {
+    let bare = &*self.instance == "default" && Self::parse_with(&self.context, known_instances) == *self;
+    if bare {
+      self.context.to_string()
+    } else {
+      self.to_composite()
+    }
+  }
+
   /// Reconstruct the composite key string.
   #[must_use]
   pub fn to_composite(&self) -> String {
@@ -1588,6 +1600,7 @@ fn http_origin(url: &str) -> Option<String> {
   origin.is_tuple().then(|| origin.ascii_serialization())
 }
 
+mod connect;
 mod discover;
 mod launch;
 mod sessions;
