@@ -578,6 +578,7 @@ impl BidiBrowser {
         user_context: user_context_id,
       })
       .await?;
+    self.session.scopes.forget(&self.session, user_context_id).await;
     let _ = futures::future::join_all(waiters).await;
     Ok(())
   }

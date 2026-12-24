@@ -182,6 +182,18 @@ impl ContextScopes {
         scope.routes.retain(keep);
       }
     }
+    self.stop_unused_intercept(session).await;
+  }
+
+  /// Let go of what a user context that is gone had: its routes would keep
+  /// every request of the browser intercepted.
+  pub(crate) async fn forget(&self, session: &BidiSession, user_context: &str) {
+    if self.lock().contexts.remove(user_context).is_some() {
+      self.stop_unused_intercept(session).await;
+    }
+  }
+
+  async fn stop_unused_intercept(&self, session: &BidiSession) {
     let _change = self.intercept_change.lock().await;
     let unused = {
       let mut inner = self.lock();
@@ -235,5 +247,56 @@ mod tests {
     assert_eq!(scopes.take_script("a", 3).as_deref(), Some("preload"));
     assert_eq!(scopes.take_script("a", 3), None);
     assert_eq!(scopes.take_script("b", 3), None);
+  }
+
+  #[tokio::test]
+  async fn the_routes_of_a_closed_context_stop_intercepting_the_browser() {
+    use futures::{SinkExt as _, StreamExt as _};
+    use serde_json::json;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+      let (stream, _) = listener.accept().await.unwrap();
+      let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+      let mut removed = Vec::new();
+      while let Some(Ok(message)) = socket.next().await {
+        let Ok(request) = serde_json::from_str::<serde_json::Value>(message.to_text().unwrap()) else {
+          break;
+        };
+        let result = match request["method"].as_str().unwrap() {
+          "session.new" => json!({ "sessionId": "session", "capabilities": {} }),
+          "network.addIntercept" => json!({ "intercept": "ours" }),
+          "browsingContext.getTree" => json!({ "contexts": [] }),
+          "network.removeIntercept" => {
+            removed.push(request["params"]["intercept"].clone());
+            json!({})
+          },
+          _ => json!({}),
+        };
+        let answer = json!({ "type": "success", "id": request["id"], "result": result });
+        socket.send(answer.to_string().into()).await.unwrap();
+      }
+      removed
+    });
+
+    let browser = crate::backend::bidi::browser::BidiBrowser::connect(&endpoint)
+      .await
+      .unwrap();
+    let session = &browser.session;
+    let ours = ["ours".to_string()];
+    for context in ["closing", "staying"] {
+      let everything = crate::url_matcher::UrlMatcher::glob("**").unwrap();
+      let route = RegisteredRoute::context_scoped(everything, std::sync::Arc::new(|_| {}), None);
+      session.scopes.add_route(session, context, &route).await.unwrap();
+    }
+    browser.dispose_context("closing").await.unwrap();
+    assert!(session.scopes.routes("closing").is_empty());
+    assert!(session.scopes.blocked_by_session_only(&ours));
+    browser.dispose_context("staying").await.unwrap();
+    assert!(!session.scopes.blocked_by_session_only(&ours));
+
+    browser.close().await.unwrap();
+    assert_eq!(server.await.unwrap(), ["ours"]);
   }
 }
