@@ -992,14 +992,14 @@ mod tests {
     let mut command = tokio::process::Command::new("sh");
     command
       .arg("-c")
-      .arg("(sleep 0.3; touch \"$1\") & wait")
+      .arg("(sleep 1; touch \"$1\") & wait")
       .arg("android-test")
       .arg(&marker);
     let error = output(command, None, Some(Duration::from_millis(100)))
       .await
       .unwrap_err();
     assert!(error.to_string().contains("deadline"));
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
     assert!(!marker.exists());
   }
 

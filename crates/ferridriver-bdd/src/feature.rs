@@ -39,6 +39,43 @@ impl ParsedFeature {
     }
   }
 
+  /// Refuse a tag like `@skip(typo)`: with a condition that never holds it
+  /// would silently do nothing.
+  fn check_conditions(&self) -> Result<()> {
+    let scenario_tags = |scenario: &'_ gherkin::Scenario| {
+      let own = (scenario.position.line, scenario.tags.clone());
+      let examples = scenario
+        .examples
+        .iter()
+        .map(|table| (table.position.line, table.tags.clone()));
+      std::iter::once(own).chain(examples).collect::<Vec<_>>()
+    };
+    let mut written = vec![(self.feature.position.line, self.feature.tags.clone())];
+    written.extend(self.feature.scenarios.iter().flat_map(scenario_tags));
+    for rule in &self.feature.rules {
+      written.push((rule.position.line, rule.tags.clone()));
+      written.extend(rule.scenarios.iter().flat_map(scenario_tags));
+    }
+    for tag in written.iter().flat_map(|(line, tags)| self.tag_lines(*line, tags)) {
+      let condition = ["@skip(", "@fixme(", "@fail(", "@slow("]
+        .iter()
+        .find_map(|kind| tag.name.strip_prefix(kind)?.strip_suffix(')'));
+      if let Some(unknown) = condition.and_then(ferridriver_test::worker::unknown_condition) {
+        return Err(FerriError::invalid_argument(
+          "tag",
+          format!(
+            "{}:{}: `{}` would never apply, as `{unknown}` is no condition. Conditions name a browser, \
+             an operating system, `ci` or `env:NAME`; `!` negates and `+` joins",
+            self.path.display(),
+            tag.line,
+            tag.name
+          ),
+        ));
+      }
+    }
+    Ok(())
+  }
+
   /// The file's `line`th line (1-indexed), if it has one.
   #[must_use]
   pub fn line(&self, line: usize) -> Option<&str> {
@@ -337,9 +374,9 @@ impl FeatureSet {
     let env = build_gherkin_env(language)?;
     let feature = gherkin::Feature::parse(text, env)
       .map_err(|e| FerriError::backend(format!("failed to parse Gherkin text: {e}")))?;
-    Ok(Self {
-      features: vec![ParsedFeature::with_source(PathBuf::from("<inline>"), feature, text)],
-    })
+    let parsed = ParsedFeature::with_source(PathBuf::from("<inline>"), feature, text);
+    parsed.check_conditions()?;
+    Ok(Self { features: vec![parsed] })
   }
 
   /// Discover and parse in one step.
@@ -384,7 +421,9 @@ fn parse_one_file(path: PathBuf, language: Option<&str>) -> Result<ParsedFeature
   let mut feature = gherkin::Feature::parse(&source, env)
     .map_err(|e| FerriError::backend(format!("failed to parse {}: {e}", path.display())))?;
   feature.path = Some(path.clone());
-  Ok(ParsedFeature::with_source(path, feature, &source))
+  let parsed = ParsedFeature::with_source(path, feature, &source);
+  parsed.check_conditions()?;
+  Ok(parsed)
 }
 
 /// Extract tags from a Gherkin feature/scenario as `@tag` strings.
@@ -404,6 +443,21 @@ pub fn table_to_vec(table: &gherkin::Table) -> crate::data_table::DataTable {
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn a_tag_with_an_unknown_condition_is_refused_where_it_is_written() {
+    let source = |tag: &str| format!("Feature: Pay\n\n  {tag}\n  Scenario: Card\n    Given a card\n");
+    for tag in ["@skip(flaky)", "@slow(ci+typo)", "@fixme(!nowhere)", "@fail(env:)"] {
+      let error = FeatureSet::parse_text(&source(tag))
+        .err()
+        .map(|error| error.to_string());
+      let error = error.unwrap_or_default();
+      assert!(error.contains(&format!("<inline>:3: `{tag}`")), "{tag}: {error}");
+    }
+    for tag in ["@skip(webkit)", "@slow(!ci+env:SLOW)", "@skip", "@issue(typo)"] {
+      assert!(FeatureSet::parse_text(&source(tag)).is_ok(), "{tag}");
+    }
+  }
+
   use super::*;
 
   #[test]

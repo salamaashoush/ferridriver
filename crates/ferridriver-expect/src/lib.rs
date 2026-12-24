@@ -8,7 +8,6 @@
 //! on top.
 
 pub mod api_response;
-mod bags;
 pub mod builder;
 mod expected;
 pub mod locator;

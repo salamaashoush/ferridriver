@@ -30,6 +30,7 @@ mod resources;
 #[cfg(test)]
 mod tests;
 
+pub use artifacts::unknown_condition;
 use artifacts::{
   RawResult, absolutize, after_hooks_step, artifact_dir_name, capture_screenshot, describe_pending_calls,
   evaluate_condition, failure_attachments, judge, raw_result, record_failure_in_trace, redact_trace, sanitize_filename,

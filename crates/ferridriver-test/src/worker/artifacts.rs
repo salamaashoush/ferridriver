@@ -726,7 +726,23 @@ pub(super) fn evaluate_condition(condition: &str, browser: &crate::config::Brows
     return condition.split('+').all(|part| evaluate_condition(part, browser));
   }
 
-  match condition {
+  holds(condition, browser).unwrap_or(false)
+}
+
+/// The first part of `condition` that the runner does not know, so that what
+/// it is written on would never apply.
+#[must_use]
+pub fn unknown_condition(condition: &str) -> Option<&str> {
+  let browser = crate::config::BrowserConfig::default();
+  condition
+    .split('+')
+    .map(|part| part.trim().trim_start_matches('!').trim_start())
+    .find(|part| *part == "env:" || holds(part, &browser).is_none())
+}
+
+/// Whether one condition holds, or `None` for one that is not known.
+fn holds(condition: &str, browser: &crate::config::BrowserConfig) -> Option<bool> {
+  let holds = match condition {
     // OS conditions.
     "linux" => cfg!(target_os = "linux"),
     "macos" | "darwin" => cfg!(target_os = "macos"),
@@ -762,7 +778,7 @@ pub(super) fn evaluate_condition(condition: &str, browser: &crate::config::Brows
     // Example: `@skip(env:SKIP_SLOW_TESTS)`, `#[ferritest(skip = "env:NO_GPU")]`
     other if let Some(var_name) = other.strip_prefix("env:") => std::env::var(var_name).is_ok_and(|v| !v.is_empty()),
 
-    // Unknown condition: don't match.
-    _ => false,
-  }
+    _ => return None,
+  };
+  Some(holds)
 }

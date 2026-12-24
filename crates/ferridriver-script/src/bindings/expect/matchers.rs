@@ -74,7 +74,8 @@ fn install_locator_state_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) -> r
             };
             state
               .build(&loc)
-              .to_be_visible_with(want_visible)
+              .to_be_visible()
+              .visible(want_visible)
               .await
               .or_else(|e| state.fail(&ctx, e))
           })
@@ -133,7 +134,8 @@ fn install_locator_state_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) -> r
             };
             state
               .build(&loc)
-              .to_be_enabled_with(want_enabled)
+              .to_be_enabled()
+              .enabled(want_enabled)
               .await
               .or_else(|e| state.fail(&ctx, e))
           })
@@ -199,7 +201,8 @@ fn install_locator_state_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) -> r
             };
             state
               .build(&loc)
-              .to_be_checked_with(checked_opts)
+              .to_be_checked()
+              .options(checked_opts)
               .await
               .or_else(|e| state.fail(&ctx, e))
           })
@@ -231,7 +234,8 @@ fn install_locator_state_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) -> r
             };
             state
               .build(&loc)
-              .to_be_editable_with(want_editable)
+              .to_be_editable()
+              .editable(want_editable)
               .await
               .or_else(|e| state.fail(&ctx, e))
           })
@@ -263,7 +267,8 @@ fn install_locator_state_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) -> r
             };
             state
               .build(&loc)
-              .to_be_attached_with(want_attached)
+              .to_be_attached()
+              .attached(want_attached)
               .await
               .or_else(|e| state.fail(&ctx, e))
           })
@@ -351,7 +356,8 @@ fn install_locator_state_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) -> r
             };
             state
               .build(&loc)
-              .to_be_in_viewport_with(opts)
+              .to_be_in_viewport()
+              .options(opts)
               .await
               .or_else(|e| state.fail(&ctx, e))
           })
@@ -391,10 +397,10 @@ fn install_locator_content_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) ->
               )
             };
             let res = if let Some(list) = parse_string_or_regex_array(&ctx, &expected)? {
-              state.build(&loc).to_have_text_array_with(&list, text_opts).await
+              state.build(&loc).to_have_text(&list[..]).options(text_opts).await
             } else {
               let exp = parse_string_or_regex(&ctx, &expected)?;
-              state.build(&loc).to_have_text_with(exp, text_opts).await
+              state.build(&loc).to_have_text(exp).options(text_opts).await
             };
             res.or_else(|e| state.fail(&ctx, e))
           })
@@ -426,10 +432,10 @@ fn install_locator_content_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) ->
               )
             };
             let res = if let Some(list) = parse_string_or_regex_array(&ctx, &expected)? {
-              state.build(&loc).to_contain_text_array_with(&list, text_opts).await
+              state.build(&loc).to_contain_text(&list[..]).options(text_opts).await
             } else {
               let exp = parse_string_or_regex(&ctx, &expected)?;
-              state.build(&loc).to_contain_text_with(exp, text_opts).await
+              state.build(&loc).to_contain_text(exp).options(text_opts).await
             };
             res.or_else(|e| state.fail(&ctx, e))
           })
@@ -577,7 +583,13 @@ fn install_locator_content_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) ->
               )
             };
             let res = match parsed_exp {
-              Some(exp) => state.build(&loc).to_have_attribute_with(&name, exp, ignore_case).await,
+              Some(exp) => {
+                state
+                  .build(&loc)
+                  .to_have_attribute(&name, exp)
+                  .ignore_case(ignore_case)
+                  .await
+              },
               None => state.build(&loc).to_have_attribute_exists(&name).await,
             };
             res.or_else(|e| state.fail(&ctx, e))
@@ -609,7 +621,7 @@ fn install_locator_content_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) ->
               )
             };
             let res = if let Some(list) = parse_string_or_regex_array(&ctx, &expected)? {
-              state.build(&loc).to_have_class_array(&list).await
+              state.build(&loc).to_have_class(&list[..]).await
             } else {
               let exp = parse_string_or_regex(&ctx, &expected)?;
               state.build(&loc).to_have_class(exp).await
@@ -657,7 +669,7 @@ fn install_locator_content_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) ->
               }
               return state
                 .build(&loc)
-                .to_contain_class_array(&classes)
+                .to_contain_class(&classes[..])
                 .await
                 .or_else(|e| state.fail(&ctx, e));
             }
@@ -715,7 +727,8 @@ fn install_locator_content_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) ->
             };
             state
               .build(&loc)
-              .to_have_css_with(&name, exp, ferridriver_expect::HaveCssOptions { pseudo })
+              .to_have_css(&name, exp)
+              .options(ferridriver_expect::HaveCssOptions { pseudo })
               .await
               .or_else(|e| state.fail(&ctx, e))
           })
@@ -844,7 +857,8 @@ fn install_locator_content_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) ->
             };
             state
               .build(&loc)
-              .to_have_accessible_name_with(exp, ignore_case)
+              .to_have_accessible_name(exp)
+              .ignore_case(ignore_case)
               .await
               .or_else(|e| state.fail(&ctx, e))
           })
@@ -878,7 +892,8 @@ fn install_locator_content_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) ->
             };
             state
               .build(&loc)
-              .to_have_accessible_description_with(exp, ignore_case)
+              .to_have_accessible_description(exp)
+              .ignore_case(ignore_case)
               .await
               .or_else(|e| state.fail(&ctx, e))
           })
@@ -912,7 +927,8 @@ fn install_locator_content_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) ->
             };
             state
               .build(&loc)
-              .to_have_accessible_error_message_with(exp, ignore_case)
+              .to_have_accessible_error_message(exp)
+              .ignore_case(ignore_case)
               .await
               .or_else(|e| state.fail(&ctx, e))
           })
@@ -983,7 +999,8 @@ fn install_page_and_api_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) -> rq
             };
             state
               .build(&page)
-              .to_have_url_with(exp, ignore_case)
+              .to_have_url(exp)
+              .ignore_case(ignore_case)
               .await
               .or_else(|e| state.fail(&ctx, e))
           })

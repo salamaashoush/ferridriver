@@ -246,9 +246,9 @@ pub(crate) struct RustTestArgs {
 
   /// UI mode: serve a localhost web app that lists ferritest harness
   /// tests, streams live results, and refreshes on file changes or
-  /// in-app commands. Each cycle respawns `cargo test` (nextest cannot
-  /// enumerate ferritest harness binaries); harness binaries stream
-  /// events back over a unix socket. Filtering happens in-app, so
+  /// in-app commands. Each cycle respawns `cargo test`, which runs a
+  /// harness binary as one process that streams its events back over a
+  /// unix socket; nextest starts one per test. Filtering happens in-app, so
   /// --grep and positional filters conflict with this flag.
   #[arg(
     long,
