@@ -62,6 +62,7 @@ pub fn merge_runs(inputs: Vec<Vec<ReporterEvent>>) -> Vec<ReporterEvent> {
       }
     }
   }
+  let lost = lost_tests(&inputs, &finished_in);
   let folded: FxHashSet<TestKey> = finished_in
     .iter()
     .filter(|(_, inputs)| inputs.len() > 1)
@@ -144,8 +145,41 @@ pub fn merge_runs(inputs: Vec<Vec<ReporterEvent>>) -> Vec<ReporterEvent> {
     }
   }
 
+  if !lost.is_empty() {
+    run_errors = true;
+    body.push(ReporterEvent::RunError {
+      error: Box::new(crate::model::TestFailure::msg(format!(
+        "{} test(s) of a report that ends early never finished: {}",
+        lost.len(),
+        lost.join(", ")
+      ))),
+      worker_info: None,
+    });
+  }
+
   let tally = Tally::of(&body);
   wrap_in_boundary(body, boundaries, &tally, &finished_in, run_errors)
+}
+
+/// The tests an input planned, that no input finished, where that input
+/// stops before its run does: its machine was lost and nothing ran them
+/// again. A run that ended says itself how it went.
+fn lost_tests(inputs: &[Vec<ReporterEvent>], finished_in: &FxHashMap<TestKey, FxHashSet<usize>>) -> Vec<String> {
+  let finished: FxHashSet<&str> = finished_in.keys().map(|(_, id)| id.as_str()).collect();
+  let mut lost = Vec::new();
+  for events in inputs {
+    if events.iter().any(|e| matches!(e, ReporterEvent::RunFinished { .. })) {
+      continue;
+    }
+    for event in events {
+      if let ReporterEvent::RunStarted { preamble, .. } = event {
+        let cases = preamble.suite.all_cases();
+        let missing = cases.into_iter().filter(|case| !finished.contains(case.id.as_str()));
+        lost.extend(missing.map(|case| case.title.clone()));
+      }
+    }
+  }
+  lost
 }
 
 /// Number a folded test's attempts 1..n in the order they ran; every one
@@ -470,6 +504,55 @@ mod tests {
       panic!("RunStarted first");
     };
     assert_eq!(*total_tests, 2);
+  }
+
+  #[test]
+  fn a_shard_lost_midway_fails_the_merge_unless_its_tests_ran_elsewhere() {
+    let planned = |names: &[&str]| {
+      let mut preamble = super::super::api::RunPreamble::empty();
+      preamble.suite.tests = names
+        .iter()
+        .map(|name| super::super::api::Case {
+          id: id(name).stable_id("chromium"),
+          title: (*name).into(),
+          ..Default::default()
+        })
+        .collect();
+      let ReporterEvent::RunStarted { start_time, .. } = started(names.len()) else {
+        panic!("a start");
+      };
+      ReporterEvent::RunStarted {
+        total_tests: names.len(),
+        num_workers: 1,
+        metadata: serde_json::Value::Null,
+        start_time,
+        preamble: Arc::new(preamble),
+      }
+    };
+    let cut_short = [
+      vec![planned(&["a", "b"])],
+      attempt(id("a"), TestStatus::Passed, 1, 1, 1),
+    ]
+    .concat();
+    let status_of = |events: &[ReporterEvent]| match events.last() {
+      Some(ReporterEvent::RunFinished { status, .. }) => *status,
+      other => panic!("RunFinished last, not {other:?}"),
+    };
+
+    let merged = merge_runs(vec![cut_short.clone()]);
+    assert_eq!(status_of(&merged), RunStatus::Failed);
+    assert!(merged.iter().any(|event| matches!(
+      event,
+      ReporterEvent::RunError { error, .. } if error.message.ends_with("never finished: b")
+    )));
+
+    let rerun = [
+      vec![planned(&["b"])],
+      attempt(id("b"), TestStatus::Passed, 1, 1, 2),
+      vec![finished(1, 1, 0)],
+    ]
+    .concat();
+    assert_eq!(status_of(&merge_runs(vec![cut_short, rerun])), RunStatus::Passed);
   }
 
   #[test]
