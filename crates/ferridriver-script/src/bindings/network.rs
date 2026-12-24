@@ -1184,7 +1184,10 @@ impl RouteJs {
         .ok_or_else(|| throw_named(&ctx, "Error", "Route already handled"))?;
       (route.request().clone(), route.fetch_client().into_js_with(&ctx)?)
     };
-    let response = request.fetch(&client, fetch, Some(guard)).await.into_js_with(&ctx)?;
+    let response = request
+      .fetch_through(&client, fetch, Some(guard))
+      .await
+      .into_js_with(&ctx)?;
     Ok(crate::bindings::http_client::HttpResponseJs::new(response))
   }
 
@@ -1225,7 +1228,7 @@ impl RouteJs {
       .ok()
       .and_then(|mut g| g.take())
       .ok_or_else(|| throw_named(&ctx, "Error", "Route already handled"))?;
-    route.continue_route(ContinueOverrides {
+    route.continue_with(ContinueOverrides {
       url: opts.url,
       method: opts.method,
       headers: opts.headers.map(|m| m.into_iter().collect()),
@@ -1266,7 +1269,7 @@ impl RouteJs {
       .ok()
       .and_then(|mut g| g.take())
       .ok_or_else(|| throw_named(&ctx, "Error", "Route already handled"))?;
-    route.fallback(ContinueOverrides {
+    route.fallback_with(ContinueOverrides {
       url: opts.url,
       method: opts.method,
       headers: opts.headers.map(|m| m.into_iter().collect()),
@@ -1288,10 +1291,6 @@ impl RouteJs {
       reason = "rquickjs hands a method its `Ctx` by value"
     )]
     ctx: Ctx<'_>,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs extracts JS arguments by value; a `&T` parameter would mean a borrowed class instance"
-    )]
     error_code: rquickjs::function::Opt<String>,
   ) -> rquickjs::Result<()> {
     let route = self
@@ -1300,7 +1299,8 @@ impl RouteJs {
       .ok()
       .and_then(|mut g| g.take())
       .ok_or_else(|| throw_named(&ctx, "Error", "Route already handled"))?;
-    route.abort(error_code.0.as_deref());
+    let reason = error_code.0.unwrap_or_else(|| "failed".to_owned());
+    route.answer(ferridriver::route::RouteAction::Abort(reason));
     Ok(())
   }
 }

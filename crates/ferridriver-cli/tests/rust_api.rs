@@ -401,6 +401,85 @@ async fn builders(context: &BrowserContext) -> anyhow::Result<()> {
   Ok(())
 }
 
+/// Each way to resolve a route, against a server that says what reached it.
+async fn verbs(context: &BrowserContext) -> anyhow::Result<()> {
+  use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+  let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+  let origin = format!("http://{}", listener.local_addr()?);
+  let server = tokio::spawn(async move {
+    while let Ok((mut stream, _)) = listener.accept().await {
+      tokio::spawn(async move {
+        let mut head = vec![0; 8192];
+        let read = stream.read(&mut head).await.unwrap_or(0);
+        let head = String::from_utf8_lossy(&head[..read]).to_lowercase();
+        let line = head.lines().next().unwrap_or_default();
+        let tag = head.lines().find(|line| line.starts_with("x-tag")).unwrap_or("no tag");
+        let body = format!("{line} | {tag}");
+        let answer = format!(
+          "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+          body.len()
+        );
+        let _ = stream.write_all(answer.as_bytes()).await;
+      });
+    }
+  });
+
+  let page = context.new_page().await?;
+  page.goto(&format!("{origin}/")).await?;
+  page
+    .route("**/changed", |route| {
+      let change = ContinueOverrides::default();
+      route.continue_with(change.with_method("PUT").with_headers([("x-tag", "changed")]));
+    })
+    .await?;
+  let changed = answered(&page, "/changed").await?;
+  ensure!(
+    changed.starts_with("put /changed") && changed.ends_with("x-tag: changed"),
+    "{changed}"
+  );
+
+  page.route("**/passed", Route::continue_route).await?;
+  page
+    .route("**/passed", |route| {
+      route.fallback_with(ContinueOverrides::default().with_headers([("x-tag", "passed")]));
+    })
+    .await?;
+  page.route("**/passed", Route::fallback).await?;
+  let passed = answered(&page, "/passed").await?;
+  ensure!(passed.ends_with("x-tag: passed"), "{passed}");
+
+  page
+    .route_async("**/fetched", |route| async move {
+      let fetched = route.fetch().headers([("x-tag", "fetched")]).timeout(WAIT).await;
+      let answer = fetched.and_then(|fetched| FulfillResponse::from_response(&fetched));
+      match answer {
+        Ok(answer) => route.fulfill(answer.with_status(203).with_header("x-seen", "yes")),
+        Err(_) => route.abort(),
+      }
+    })
+    .await?;
+  let (status, seen, body): (u16, String, String) = page
+    .evaluate(
+      "() => fetch('/fetched').then(async answer =>
+        [answer.status, answer.headers.get('x-seen'), await answer.text()])",
+    )
+    .await?;
+  ensure!((status, seen.as_str()) == (203, "yes"));
+  ensure!(body.ends_with("x-tag: fetched"), "{body}");
+
+  page.route("**/failed", Route::abort).await?;
+  page
+    .route("**/blocked", |route| route.abort_with(AbortReason::BlockedByClient))
+    .await?;
+  for path in ["/failed", "/blocked"] {
+    ensure!(answered(&page, path).await? == "nothing", "{path}");
+  }
+  page.close().await?;
+  server.abort();
+  Ok(())
+}
+
 /// What brings an event about and the event, from a page, its context and the
 /// browser. A dialog waited for is left to the caller, and only that one.
 async fn expectations(browser: &Browser, context: &BrowserContext) -> anyhow::Result<()> {
@@ -734,6 +813,7 @@ async fn drives(browser: BrowserType) -> anyhow::Result<()> {
   expectations(&browser, &context).await.context("expectations")?;
   Box::pin(options(&browser)).await.context("options")?;
   Box::pin(builders(&context)).await.context("builders")?;
+  Box::pin(verbs(&context)).await.context("verbs")?;
   browser.close().await?;
   Ok(())
 }

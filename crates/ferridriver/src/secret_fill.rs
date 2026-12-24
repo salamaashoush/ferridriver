@@ -792,7 +792,7 @@ pub fn build_secret_headers_route(store: Arc<ScopedSecretStore>) -> Option<Regis
       .iter()
       .any(|(k, _)| bound_header_names.iter().any(|bound| bound.eq_ignore_ascii_case(k)));
     if injected.is_empty() && !had_bound_header {
-      route.fallback(ContinueOverrides::default());
+      route.fallback();
       return;
     }
     let mut headers: Vec<(String, String)> = req
@@ -802,7 +802,7 @@ pub fn build_secret_headers_route(store: Arc<ScopedSecretStore>) -> Option<Regis
       .map(|(k, v)| (k.clone(), v.clone()))
       .collect();
     headers.extend(injected);
-    route.fallback(ContinueOverrides {
+    route.fallback_with(ContinueOverrides {
       headers: Some(headers),
       ..Default::default()
     });
@@ -1495,7 +1495,7 @@ mod tests {
         if route.request().header("authorization").is_some() {
           seen_flag.store(true, Ordering::SeqCst);
         }
-        route.continue_default();
+        route.continue_route();
       }),
       None,
     );

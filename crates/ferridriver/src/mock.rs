@@ -642,7 +642,7 @@ impl MockRouter {
           });
         },
         Err(_) => {
-          route.fallback(ContinueOverrides::default());
+          route.fallback();
         },
       }
     })
@@ -817,7 +817,7 @@ impl MockRouter {
     let req = route.request().clone();
     if self.should_fast_skip_host(&req.url) {
       self.misses.fetch_add(1, Ordering::Relaxed);
-      route.fallback(ContinueOverrides::default());
+      route.fallback();
       return;
     }
 
@@ -828,12 +828,12 @@ impl MockRouter {
           self.canaries.apply(&req.url, &mut resp);
           route.fulfill(resp);
         },
-        Some(RouteAction::Abort(reason)) => route.abort(Some(&reason)),
+        Some(RouteAction::Abort(reason)) => route.answer(RouteAction::Abort(reason)),
         _ => {
           if self.canaries.matches_url(&req.url) {
             self.execute_passthrough_canary(route, &req).await;
           } else {
-            route.fallback(ContinueOverrides::default());
+            route.fallback();
           }
         },
       }
@@ -854,11 +854,11 @@ impl MockRouter {
         },
         Some(RouteAction::Abort(reason)) => {
           self.network_errors.fetch_add(1, Ordering::Relaxed);
-          route.abort(Some(&reason));
+          route.answer(RouteAction::Abort(reason));
         },
         _ => {
           self.network_errors.fetch_add(1, Ordering::Relaxed);
-          route.abort(Some("failed"));
+          route.abort();
         },
       },
       MockAction::PatchUpstream {
@@ -891,23 +891,24 @@ impl MockRouter {
       // Includes `MockAction::NetworkError` and any future non-exhaustive variants.
       _ => {
         self.network_errors.fetch_add(1, Ordering::Relaxed);
-        route.abort(Some("failed"));
+        route.abort();
       },
     }
   }
 
   async fn execute_passthrough_canary(&self, route: Route, req: &InterceptedRequest) {
-    if route.fetch_client().is_err() {
+    let Ok(client) = route.fetch_client() else {
       tracing::warn!(url = %req.url, "canary passthrough requires a context-bound route client; falling back");
-      route.fallback(ContinueOverrides::default());
+      route.fallback();
       return;
-    }
+    };
     let net_guard = self.effective_net_guard(route.net_guard());
-    let upstream = match route.fetch(RouteFetchOptions::default(), Some(net_guard)).await {
+    let fetched = req.fetch_through(&client, RouteFetchOptions::default(), Some(net_guard));
+    let upstream = match fetched.await {
       Ok(resp) => resp,
       Err(err) => {
         tracing::warn!(url = %req.url, error = %err, "canary passthrough route.fetch failed");
-        route.abort(Some("failed"));
+        route.abort();
         return;
       },
     };
@@ -915,7 +916,7 @@ impl MockRouter {
       Ok(resp) => resp,
       Err(err) => {
         tracing::warn!(url = %req.url, error = %err, "canary passthrough response conversion failed");
-        route.abort(Some("failed"));
+        route.abort();
         return;
       },
     };
@@ -975,7 +976,7 @@ impl MockRouter {
       Ok(pair) => pair,
       Err(err) => {
         tracing::warn!(mock_id = %plan.mock_id, error = %err, "ferrimock PatchUpstream prepare_request failed");
-        route.abort(Some("failed"));
+        route.abort();
         return;
       },
     };
@@ -1000,11 +1001,15 @@ impl MockRouter {
     };
 
     let net_guard = self.effective_net_guard(route.net_guard());
-    let upstream = match route.fetch(fetch_opts, Some(net_guard)).await {
+    let fetched = match route.fetch_client() {
+      Ok(client) => req.fetch_through(&client, fetch_opts, Some(net_guard)).await,
+      Err(error) => Err(error),
+    };
+    let upstream = match fetched {
       Ok(resp) => resp,
       Err(err) => {
         tracing::warn!(mock_id = %plan.mock_id, error = %err, "ferrimock PatchUpstream route.fetch failed");
-        route.abort(Some("failed"));
+        route.abort();
         return;
       },
     };
@@ -1013,7 +1018,7 @@ impl MockRouter {
       Ok(resp) => resp,
       Err(err) => {
         tracing::warn!(mock_id = %plan.mock_id, error = %err, "ferrimock PatchUpstream response conversion failed");
-        route.abort(Some("failed"));
+        route.abort();
         return;
       },
     };
@@ -1025,7 +1030,7 @@ impl MockRouter {
       Ok(resp) => resp,
       Err(err) => {
         tracing::warn!(mock_id = %plan.mock_id, error = %err, "ferrimock PatchUpstream apply_response failed");
-        route.abort(Some("failed"));
+        route.abort();
         return;
       },
     };

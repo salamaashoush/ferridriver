@@ -80,10 +80,6 @@ pub struct RouteFetchOptions {
 }
 
 #[napi]
-#[expect(
-  clippy::needless_pass_by_value,
-  reason = "napi-derive takes JS strings, functions and option bags only by value"
-)]
 impl Route {
   /// The URL of the intercepted request.
   #[napi(getter)]
@@ -202,7 +198,7 @@ impl Route {
       )
     };
     let inner = request
-      .fetch(&client, fetch, None)
+      .fetch_through(&client, fetch, None)
       .await
       .map_err(crate::error::to_napi)?;
     Ok(crate::http_client::HttpResponse { inner })
@@ -216,7 +212,7 @@ impl Route {
       .take()
       .ok_or_else(|| napi::Error::from_reason("Route already handled"))?;
 
-    inner.continue_route(options.map_or_default(ContinueOptions::into_core));
+    inner.continue_with(options.map_or_default(ContinueOptions::into_core));
     Ok(())
   }
 
@@ -234,7 +230,7 @@ impl Route {
       .take()
       .ok_or_else(|| napi::Error::from_reason("Route already handled"))?;
 
-    inner.fallback(options.map_or_default(ContinueOptions::into_core));
+    inner.fallback_with(options.map_or_default(ContinueOptions::into_core));
     Ok(())
   }
 
@@ -246,7 +242,8 @@ impl Route {
       .take()
       .ok_or_else(|| napi::Error::from_reason("Route already handled"))?;
 
-    inner.abort(error_code.as_deref());
+    let reason = error_code.unwrap_or_else(|| "failed".to_owned());
+    inner.answer(ferridriver::route::RouteAction::Abort(reason));
     Ok(())
   }
 }

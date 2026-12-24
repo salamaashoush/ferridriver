@@ -400,7 +400,7 @@ pub mod prelude {
     FilePayload, LoadState, MediaOverride, Modifier, MouseButton, Role, ScreenshotFormat, SelectOptionValue,
     StorageStateInput, StringOrRegex, ViewportConfig, ViewportOption, WaitState,
   };
-  pub use ferridriver::route::{FulfillResponse, Route};
+  pub use ferridriver::route::{AbortReason, ContinueOverrides, FulfillResponse, Route};
   pub use ferridriver::{Browser, BrowserContext, FerriError, Frame, FrameLocator, Locator, Page};
   pub use ferridriver_expect::{
     CheckedOptions, CssPseudo, HaveCssOptions, InViewportOptions, Matcher, TextMatchOptions,

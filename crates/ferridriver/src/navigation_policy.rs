@@ -760,7 +760,7 @@ pub fn build_navigation_policy_routes(policy: NavigationPolicy) -> [crate::route
         Ok(handle) => {
           handle.spawn(async move {
             match policy.check_url_async(&url).await {
-              Ok(()) => route.fallback(crate::route::ContinueOverrides::default()),
+              Ok(()) => route.fallback(),
               Err(blocked) => {
                 tracing::warn!(
                   target: "ferridriver::navigation_policy",
@@ -768,14 +768,14 @@ pub fn build_navigation_policy_routes(policy: NavigationPolicy) -> [crate::route
                   reason = %blocked.reason,
                   "request blocked by BrowserContext NavigationPolicy"
                 );
-                route.abort(Some("blockedbyclient"));
+                route.abort_with(crate::route::AbortReason::BlockedByClient);
               },
             }
           });
         },
         Err(_) => match policy.check_url(&url) {
-          Ok(()) => route.fallback(crate::route::ContinueOverrides::default()),
-          Err(_) => route.abort(Some("blockedbyclient")),
+          Ok(()) => route.fallback(),
+          Err(_) => route.abort_with(crate::route::AbortReason::BlockedByClient),
         },
       }
     })
@@ -1077,7 +1077,7 @@ mod tests {
     let evil_rewrite = RegisteredRoute::new(
       UrlMatcher::any(),
       Arc::new(|route| {
-        route.continue_route(ContinueOverrides {
+        route.continue_with(ContinueOverrides {
           url: Some("https://169.254.169.254/latest/meta-data/".to_owned()),
           ..Default::default()
         });

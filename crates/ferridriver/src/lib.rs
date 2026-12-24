@@ -150,7 +150,7 @@ pub mod prelude {
     ViewportOption,
   };
   pub use crate::page::Page;
-  pub use crate::route::{ContinueOverrides, FulfillResponse, Route};
+  pub use crate::route::{AbortReason, ContinueOverrides, FulfillResponse, Route};
   pub use crate::url_matcher::UrlMatcher;
 }
 

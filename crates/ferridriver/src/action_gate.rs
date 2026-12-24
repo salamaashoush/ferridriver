@@ -309,7 +309,7 @@ pub fn request_from_intercepted(request: &InterceptedRequest) -> ActionGateReque
 pub fn build_action_gate_route(gate: Arc<dyn ActionGate>) -> RegisteredRoute {
   let handler: crate::route::RouteHandler = Arc::new(move |route| {
     if !is_mutating_http_method(&route.request().method) {
-      route.fallback(ContinueOverrides::default());
+      route.fallback();
       return;
     }
     let gate = Arc::clone(&gate);
@@ -320,11 +320,11 @@ pub fn build_action_gate_route(gate: Arc<dyn ActionGate>) -> RegisteredRoute {
           let decision = gate.evaluate(gate_req).await;
           match decision {
             ActionGateDecision::Allow => {
-              route.fallback(ContinueOverrides::default());
+              route.fallback();
             },
             ActionGateDecision::Deny(reason) => {
               tracing::warn!(target: "ferridriver::action_gate", %reason, "outbound request denied by ActionGate");
-              route.abort(Some("blockedbyclient"));
+              route.abort_with(crate::route::AbortReason::BlockedByClient);
             },
             ActionGateDecision::RequireOutOfBandApproval { approval_id, reason } => {
               tracing::warn!(
@@ -333,14 +333,14 @@ pub fn build_action_gate_route(gate: Arc<dyn ActionGate>) -> RegisteredRoute {
                 %reason,
                 "outbound request blocked pending out-of-band ActionGate approval"
               );
-              route.abort(Some("blockedbyclient"));
+              route.abort_with(crate::route::AbortReason::BlockedByClient);
             },
           }
         });
       },
       Err(_) => {
         // Fail closed when no async runtime is available to evaluate the gate.
-        route.abort(Some("blockedbyclient"));
+        route.abort_with(crate::route::AbortReason::BlockedByClient);
       },
     }
   });

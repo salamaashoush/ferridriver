@@ -267,6 +267,16 @@ action_options!(crate::options::AddLocatorHandlerOptions {
   opt no_wait_after: bool,
 });
 
+action_options!(crate::route::RouteFetchOptions {
+  opt url: String,
+  opt method: String,
+  pairs headers: String,
+  opt post_data: Vec<u8>,
+  num max_redirects: u32,
+  num max_retries: u32,
+  ms timeout: u64,
+});
+
 action_options!(crate::options::GrantPermissionsOptions {
   opt origin: String,
 });

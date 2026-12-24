@@ -674,7 +674,7 @@ pub fn build_web_bot_auth_route(signer: std::sync::Arc<WebBotAuthSigner>) -> cra
       for (name, value) in signed.as_pairs() {
         headers.push((name.to_owned(), value.to_owned()));
       }
-      route.fallback(crate::route::ContinueOverrides {
+      route.fallback_with(crate::route::ContinueOverrides {
         headers: Some(headers),
         ..Default::default()
       });
@@ -685,12 +685,12 @@ pub fn build_web_bot_auth_route(signer: std::sync::Arc<WebBotAuthSigner>) -> cra
         .filter(|(k, _)| !is_web_bot_auth_header(k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-      route.fallback(crate::route::ContinueOverrides {
+      route.fallback_with(crate::route::ContinueOverrides {
         headers: Some(stripped),
         ..Default::default()
       });
     } else {
-      route.fallback(crate::route::ContinueOverrides::default());
+      route.fallback();
     }
   });
   crate::route::RegisteredRoute::internal_egress(crate::url_matcher::UrlMatcher::any(), handler)

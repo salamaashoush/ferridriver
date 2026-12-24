@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::step::StepError;
 use crate::world::BrowserWorld;
-use ferridriver::route::{ContinueOverrides, FulfillResponse, InterceptedRequest};
+use ferridriver::route::{FulfillResponse, InterceptedRequest};
 use ferridriver::url_matcher::UrlMatcher;
 use ferridriver_bdd_macros::{given, then, when};
 use ferridriver_test::expect::expect_poll;
@@ -167,7 +167,7 @@ async fn block_requests(world: &mut BrowserWorld, pattern: String) {
   world
     .page()?
     .route(matcher, |route| {
-      route.abort(Some("BlockedByClient"));
+      route.abort_with(ferridriver::route::AbortReason::BlockedByClient);
     })
     .await
     .map_err(|e| StepError::wrap(format!("block requests to \"{pattern}\""), &e))?;
@@ -182,7 +182,7 @@ async fn intercept_requests(world: &mut BrowserWorld, pattern: String) {
     .page()?
     .route(matcher, move |route| {
       tracker.push(route.request().clone());
-      route.continue_route(ContinueOverrides::default());
+      route.continue_route();
     })
     .await
     .map_err(|e| StepError::wrap(format!("intercept requests to \"{pattern}\""), &e))?;
