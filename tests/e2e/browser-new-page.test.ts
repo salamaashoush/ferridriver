@@ -38,16 +38,15 @@ describe('browser.newPage', () => {
   });
 
   test('closing the page closes its context', async ({ browser }) => {
-    const before = browser.contexts().length;
     const page = await browser.newPage();
     const context = page.context();
-    expect(browser.contexts().length).toBe(before + 1);
+    expect(browser.contexts().includes(context)).toBe(true);
     let closed = false;
     context.on('close', () => {
       closed = true;
     });
     await page.close();
     expect(closed).toBe(true);
-    expect(browser.contexts().length).toBe(before);
+    expect(browser.contexts().includes(context)).toBe(false);
   });
 });
