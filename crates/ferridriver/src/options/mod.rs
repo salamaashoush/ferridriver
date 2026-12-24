@@ -1030,9 +1030,8 @@ pub use launch::{
   ConnectOverCdpOptions, GotoOptions, IgnoreDefaultArgs, InstanceOverrides, LaunchOptions,
   LaunchPersistentContextOptions, LaunchPlan, NavigationOptions, RecordVideoOptions, VideoSize,
 };
-pub use tls::{
-  ClientCertificate, LoadedClientCertificate, append_chromium_spki_flag, chromium_spki_flag, spki_sha256_from_pem,
-};
+pub use tls::{ClientCertificate, LoadedClientCertificate, append_chromium_spki_flag};
+pub use tls::{chromium_spki_flag, spki_sha256_from_pem};
 pub(crate) use tls::{matching_client_certificate, reqwest_root_certificates, spki_list_from_ca_certs};
 
 #[cfg(test)]

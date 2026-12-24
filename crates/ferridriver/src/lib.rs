@@ -140,7 +140,7 @@ pub use video::Video;
 /// What an ordinary program names: the entry points, the handles they lead to
 /// and the values its calls take.
 pub mod prelude {
-  pub use crate::backend::CookieData;
+  pub use crate::backend::{CookieData, SameSite};
   pub use crate::browser::Browser;
   #[cfg(feature = "firefox")]
   pub use crate::browser_type::firefox;

@@ -880,30 +880,5 @@ impl<E: EmitterEvent> EventSubscription<E> {
   }
 }
 
-/// Drain a pre-acquired subscription until `predicate` matches an
-/// event, the emitter is dropped, or `timeout_ms` elapses.
-///
-/// Pairs with [`Emitter::subscribe`]: callers that need a synchronous
-/// subscription point (so a downstream `.await` in JS can't race the
-/// listener registration) call `subscribe()` first and then
-/// `drain_until` inside the spawned future. Playwright implements
-/// `helper.waitForEvent` with the same shape — listener registered
-/// before the Promise is returned to JS, see
-/// `packages/playwright-core/src/server/helper.ts`.
-///
-/// # Errors
-///
-/// Returns an error if the timeout elapses or the emitter is dropped.
-pub async fn drain_until<F>(
-  rx: &mut EventSubscription<PageEvent>,
-  predicate: F,
-  timeout_ms: u64,
-) -> crate::error::Result<PageEvent>
-where
-  F: Fn(&PageEvent) -> bool,
-{
-  rx.drain_until(predicate, timeout_ms).await
-}
-
 /// Broadcast-style page-event emitter. See [`Emitter`].
 pub type EventEmitter = Emitter<PageEvent>;

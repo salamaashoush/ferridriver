@@ -588,7 +588,7 @@ impl std::fmt::Debug for Route {
 impl Route {
   /// Create a new Route with its response channel (fail-open on drop).
   #[must_use]
-  pub fn new(mut request: InterceptedRequest, action_tx: tokio::sync::oneshot::Sender<RouteAction>) -> Self {
+  pub(crate) fn new(mut request: InterceptedRequest, action_tx: tokio::sync::oneshot::Sender<RouteAction>) -> Self {
     request.headers = crate::network::lowercase_names(&request.headers);
     Self {
       request,
@@ -603,7 +603,7 @@ impl Route {
   /// Create a new Route that fails closed (`RouteAction::Abort("blockedbyclient")`)
   /// if dropped without an explicit decision (used for internal security/egress routes).
   #[must_use]
-  pub fn new_fail_closed(
+  pub(crate) fn new_fail_closed(
     mut request: InterceptedRequest,
     action_tx: tokio::sync::oneshot::Sender<RouteAction>,
   ) -> Self {

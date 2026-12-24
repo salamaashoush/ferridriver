@@ -334,6 +334,7 @@ impl std::fmt::Debug for Dialog {
 /// Opaque id returned by [`DialogManager::add_handler`] and consumed by
 /// [`DialogManager::remove_handler`]. Monotonically increasing per
 /// manager — no collisions within the same page.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DialogHandlerId(pub u64);
 
@@ -369,6 +370,7 @@ struct DialogHandlerEntry {
 /// Handlers that return `true` are promising to drive
 /// `accept` / `dismiss` themselves (potentially from an async task),
 /// so the manager does nothing further.
+#[doc(hidden)]
 #[derive(Clone, Default)]
 pub struct DialogManager {
   inner: Arc<DialogManagerState>,

@@ -319,6 +319,7 @@ pub(crate) fn spki_sha256_from_der(der: &[u8]) -> Result<String> {
 ///
 /// Returns [`FerriError::InvalidArgument`] if the PEM or any embedded X.509
 /// certificate is malformed.
+#[doc(hidden)]
 pub fn spki_sha256_from_pem(pem: &str) -> Result<Vec<String>> {
   extract_pem_certificates(pem)?
     .iter()
@@ -380,6 +381,7 @@ pub(crate) fn spki_list_from_ca_certs(entries: &[String]) -> Result<Vec<String>>
 ///
 /// Returns [`FerriError::InvalidArgument`] when any CA entry cannot be read or
 /// parsed.
+#[doc(hidden)]
 pub fn chromium_spki_flag(entries: &[String]) -> Result<Option<String>> {
   if entries.is_empty() {
     return Ok(None);
@@ -399,6 +401,7 @@ pub fn chromium_spki_flag(entries: &[String]) -> Result<Option<String>> {
 ///
 /// Returns [`FerriError::InvalidArgument`] when any CA entry cannot be read or
 /// parsed.
+#[doc(hidden)]
 pub fn append_chromium_spki_flag(args: &mut Vec<String>, entries: &[String]) -> Result<()> {
   if entries.is_empty() {
     return Ok(());

@@ -58,10 +58,13 @@ pub use ferridriver_process::windows_spawn;
 pub use common::js_escape;
 pub use hold::HeldHover;
 pub(crate) use shared_page::ErasedWeakPage;
+#[doc(hidden)]
 pub use shared_page::SharedPageState;
+pub(crate) use types::PageBackref;
 
 pub use any_browser::AnyBrowser;
 pub use any_element::AnyElement;
+#[doc(hidden)]
 pub use any_page::{AnyPage, element_from_remote, element_handle_remote};
 pub(crate) use binding::{BindingCalls, ExposedBindings, PageBinding, answer_binding};
 pub(crate) use media::{DEFAULT_COLOR_SCHEME, SharedMediaEmulation};
@@ -72,7 +75,7 @@ pub use popups::{Opened, PopupInfo};
 pub(crate) use scroll::SCROLL_INTO_VIEW_IF_NEEDED;
 pub use types::{
   AxNodeData, AxProperty, BackendClickArgs, BackendHoverArgs, BackendKind, BackgroundColor, ClearCookieOptions,
-  CompiledCookieFilter, CookieData, FrameInfo, ImageFormat, MetricData, NavLifecycle, PageBackref, Protocol, SameSite,
+  CompiledCookieFilter, CookieData, FrameInfo, ImageFormat, MetricData, NavLifecycle, Protocol, SameSite,
   ScreenshotCapture, ScreenshotScale, SetCookieParams, WebDriverProtocol,
 };
 pub(crate) use types::{deadline_for, ensure_user_data_dir};
