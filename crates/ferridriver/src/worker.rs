@@ -11,6 +11,8 @@ use std::sync::Arc;
 use crate::action::Action;
 use crate::error::{FerriError, Result};
 use crate::evaluate::PageCall;
+use crate::event::EventKey;
+use crate::events::{EventWait, ListenerId};
 use crate::js_handle::{EvaluateResult, HandleRemote, JSHandle};
 use crate::protocol::{HandleId, SerializedArgument, SerializedValue};
 
@@ -30,6 +32,14 @@ impl crate::events::EmitterEvent for WorkerEvent {
       ("close", WorkerEvent::Close(_)) | ("console", WorkerEvent::Console(_))
     )
   }
+
+  fn ends(_: &str, event: &Self) -> Option<FerriError> {
+    matches!(event, WorkerEvent::Close(_)).then(worker_closed)
+  }
+}
+
+fn worker_closed() -> FerriError {
+  FerriError::target_closed(Some("Worker was closed".into()))
 }
 
 /// Emitter for [`WorkerEvent`]s.
@@ -60,6 +70,7 @@ struct WorkerInner {
   realm: Arc<dyn WorkerSession>,
   closed: tokio::sync::watch::Sender<bool>,
   events: WorkerEventEmitter,
+  timeouts: crate::timeout_settings::OwnerTimeouts,
 }
 
 /// A dedicated web worker. Cheap to clone; clones are the same worker.
@@ -77,8 +88,15 @@ impl Worker {
         realm,
         closed: tokio::sync::watch::channel(false).0,
         events: WorkerEventEmitter::default(),
+        timeouts: crate::timeout_settings::OwnerTimeouts::default(),
       }),
     }
+  }
+
+  /// The page or, of a service worker, the context whose default timeout its
+  /// waits go by.
+  pub(crate) fn belongs_to(&self, owner: &Arc<crate::timeout_settings::TimeoutSettings>) {
+    self.inner.timeouts.belongs_to(owner);
   }
 
   /// Whether `other` is this same worker.
@@ -123,48 +141,68 @@ impl Worker {
     let _ = closed.wait_for(|closed| *closed).await;
   }
 
-  /// Playwright: `worker.waitForEvent('close' | 'console', { timeout? })`.
-  /// Listens from this call on, not from the first poll. Zero waits
-  /// forever.
+  /// Call `listener` with what each `event` brings. Returns an id for
+  /// [`Self::off`].
   ///
-  /// # Errors
-  ///
-  /// An event a worker does not have, the timeout, or the worker closing
-  /// before it logged anything.
-  pub fn wait_for_event(
+  /// ```ignore
+  /// worker.on(event::Console, |message| println!("{}", message.text()));
+  /// ```
+  pub fn on<K: EventKey<WorkerEvent>>(
     &self,
-    event: &str,
-    timeout_ms: u64,
-  ) -> impl std::future::Future<Output = Result<WorkerEvent>> + Send + use<> {
-    let worker = self.clone();
-    let next = match event {
-      "close" => Ok(None),
-      "console" => Ok(Some(self.inner.events.wait_for_event(event, 0))),
-      other => Err(FerriError::invalid_argument(
+    event: K,
+    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+  ) -> ListenerId {
+    self.inner.events.on(event, listener)
+  }
+
+  /// [`Self::on`] with an async `listener`, each call a task of its own.
+  pub fn on_async<K: EventKey<WorkerEvent>, Fut: std::future::Future<Output = ()> + Send + 'static>(
+    &self,
+    event: K,
+    listener: impl Fn(K::Payload) -> Fut + Send + Sync + 'static,
+  ) -> ListenerId {
+    self.inner.events.on_async(event, listener)
+  }
+
+  /// [`Self::on`], for the next `event` alone.
+  pub fn once<K: EventKey<WorkerEvent>>(
+    &self,
+    event: K,
+    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+  ) -> ListenerId {
+    self.inner.events.once(event, listener)
+  }
+
+  /// Remove a listener.
+  pub fn off(&self, id: ListenerId) {
+    self.inner.events.off(id);
+  }
+
+  /// Playwright: `worker.waitForEvent('close' | 'console', { timeout? })`,
+  /// for the default timeout of its page or context unless told otherwise.
+  /// Listens from this call, so what the caller triggers before awaiting is
+  /// not missed.
+  ///
+  /// ```ignore
+  /// let logged = worker.wait_for_event(event::Console).timeout(5_000);
+  /// ```
+  ///
+  /// Fails for an event a worker does not have, at the timeout, and when the
+  /// worker closes first.
+  pub fn wait_for_event<K: EventKey<WorkerEvent>>(&self, event: K) -> EventWait<WorkerEvent, K::Payload> {
+    let name = event.name().to_owned();
+    let wait = self.inner.events.wait_for_event(event, self.inner.timeouts.timeout());
+    match name.as_str() {
+      "close" | "console" if !self.is_closed() => wait,
+      "close" => match K::payload(WorkerEvent::Close(self.clone())) {
+        Some(closed) => wait.settled(Ok(closed)),
+        None => wait,
+      },
+      "console" => wait.settled(Err(worker_closed())),
+      other => wait.settled(Err(FerriError::invalid_argument(
         "event",
         format!("a worker emits \"close\" and \"console\", not {other:?}"),
-      )),
-    };
-    let name = event.to_string();
-    async move {
-      let next = next?;
-      let wait = async {
-        let Some(message) = next else {
-          worker.closed().await;
-          return Ok(WorkerEvent::Close(worker.clone()));
-        };
-        tokio::select! {
-          biased;
-          message = message => message,
-          () = worker.closed() => Err(FerriError::target_closed(Some("Worker was closed".into()))),
-        }
-      };
-      if timeout_ms == 0 {
-        return wait.await;
-      }
-      tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), wait)
-        .await
-        .unwrap_or_else(|_| Err(FerriError::timeout(format!("waiting for event \"{name}\""), timeout_ms)))
+      ))),
     }
   }
 
@@ -179,13 +217,13 @@ impl Worker {
     return_by_value: bool,
   ) -> Result<EvaluateResult> {
     if self.is_closed() {
-      return Err(FerriError::target_closed(Some("Worker was closed".into())));
+      return Err(worker_closed());
     }
     let mut closed = self.inner.closed.subscribe();
     tokio::select! {
       res = self.inner.realm.call_utility_evaluate(fn_source, args, handles, is_function, return_by_value) => res,
       _ = closed.wait_for(|closed| *closed) => {
-        Err(FerriError::target_closed(Some("Worker was closed".into())))
+        Err(worker_closed())
       },
     }
   }
@@ -433,6 +471,44 @@ mod tests {
       SerializedValue::Number(n) if (n - 42.0).abs() < f64::EPSILON
     ));
     assert!(decode_evaluation(serde_json::json!(42)).is_err());
+  }
+
+  fn worker() -> Worker {
+    let realm: Arc<dyn WorkerSession> = Arc::new(MockWorkerSession::default());
+    Worker::new("w-1".into(), "https://example.test/worker.js".into(), realm)
+  }
+
+  #[tokio::test]
+  async fn a_wait_fails_once_the_worker_closes() {
+    let worker = worker();
+    let logged = worker.wait_for_event(crate::event::Console).timeout(0);
+    let closed = worker.wait_for_event(crate::event::Close).timeout(0);
+    worker.did_close();
+    assert!(logged.await.unwrap_err().is_target_closed_error());
+    assert!(closed.await.unwrap().is_same(&worker));
+
+    let late = worker.wait_for_event(crate::event::Console).timeout(0);
+    assert!(late.await.unwrap_err().is_target_closed_error());
+    let late = worker.wait_for_event(crate::event::Close).timeout(0);
+    assert!(late.await.unwrap().is_same(&worker));
+  }
+
+  #[tokio::test]
+  async fn a_wait_lasts_as_long_as_the_page_says() {
+    let (worker, page) = (worker(), Arc::default());
+    worker.belongs_to(&page);
+    page.set_timeout(20);
+    let error = worker.wait_for_event("console").await.err();
+    assert!(
+      matches!(error, Some(FerriError::Timeout { timeout_ms: 20, .. })),
+      "{error:?}"
+    );
+    assert!(
+      worker
+        .wait_for_event("message")
+        .await
+        .is_err_and(|e| !e.is_timeout_error())
+    );
   }
 
   #[tokio::test]

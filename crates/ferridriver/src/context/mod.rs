@@ -300,19 +300,13 @@ pub struct BrowserContext {
   pub(crate) name: Arc<str>,
   /// Pre-parsed session key (avoids re-parsing on every operation).
   pub(crate) key: SessionKey,
-  /// Default timeout for actions in this context (ms). 0 = no override.
-  /// `Arc<AtomicU64>` so the Playwright `setDefaultTimeout` setter can
-  /// mutate through a shared `&self` handle (the `QuickJS` binding holds
-  /// the context behind an `Arc` and cannot offer `&mut self`).
-  default_timeout_ms: Arc<std::sync::atomic::AtomicU64>,
+  /// The default timeouts, shared per composite session key like
+  /// [`Self::test_id_attribute`].
+  timeouts: Arc<crate::timeout_settings::TimeoutSettings>,
   /// `testIdAttribute` for this context (`None` = the process default
   /// `selectors.setTestIdAttribute` set). Shared per composite session
   /// key, so every handle to one context reads the same value.
   test_id_attribute: crate::state::TestIdAttributeSlot,
-  /// Default navigation timeout in this context (ms). 0 = no override.
-  /// Shared via `Arc<AtomicU64>` for the same reason as
-  /// [`Self::default_timeout_ms`].
-  default_navigation_timeout_ms: Arc<std::sync::atomic::AtomicU64>,
   /// Context-scoped event emitter. Shared across every `BrowserContext`
   /// clone with the same composite session key via the per-state
   /// [`BrowserState::get_or_create_context_events`] registry — without
@@ -381,38 +375,26 @@ impl BrowserContext {
     name: String,
     registries: &crate::state::ContextRegistries,
   ) -> Self {
-    let key = registries.session_key(&name);
-    let composite = key.to_composite();
-    let events = registries.events(&composite);
-    let closed = registries.closed(&composite);
-    let test_id_attribute = registries.test_id_attribute(&composite);
-    let debugger = registries.debugger(&composite);
-    let pages = registries.pages();
-    let context = Self::from_parts(state, name, key, events, closed, test_id_attribute, debugger);
-    let _ = context.pages.set(pages);
+    let context = Self::detached(state, name, registries);
+    let _ = context.pages.set(registries.pages());
     context
   }
 
-  fn from_parts(
-    state: Arc<RwLock<BrowserState>>,
-    name: String,
-    key: SessionKey,
-    events: crate::events::ContextEventEmitter,
-    closed: Arc<std::sync::atomic::AtomicBool>,
-    test_id_attribute: Arc<std::sync::RwLock<Option<String>>>,
-    debugger: Arc<crate::debugger::ContextDebugger>,
-  ) -> Self {
+  /// [`Self::from_registries`] without the page registry, for registries that
+  /// may not be the state's own.
+  fn detached(state: Arc<RwLock<BrowserState>>, name: String, registries: &crate::state::ContextRegistries) -> Self {
+    let key = registries.session_key(&name);
+    let composite = key.to_composite();
     Self {
       state,
       name: Arc::from(name),
       key,
-      default_timeout_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-      test_id_attribute,
-      default_navigation_timeout_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-      events,
+      timeouts: registries.timeouts(&composite),
+      test_id_attribute: registries.test_id_attribute(&composite),
+      events: registries.events(&composite),
       browser: None,
-      closed,
-      debugger,
+      closed: registries.closed(&composite),
+      debugger: registries.debugger(&composite),
       pages: Arc::new(std::sync::OnceLock::new()),
     }
   }
@@ -437,38 +419,14 @@ impl BrowserContext {
     // if `try_read` fails (concurrent writer) we fall back to a
     // transient per-instance emitter so the handle is still usable —
     // event delivery would then be scoped to this `BrowserContext` clone
-    // only, matching the old behaviour. `get_or_create_context_events`
-    // itself uses a `std::sync::Mutex` so it doesn't need the tokio
-    // read guard to stay alive beyond the call.
-    let (key, events, closed, test_id_attribute, debugger, pages) = match state.try_read() {
-      Ok(s) => {
-        let key = s.session_key(&name);
-        let composite = key.to_composite();
-        (
-          key,
-          s.get_or_create_context_events(&composite),
-          s.get_or_create_context_closed(&composite),
-          s.get_or_create_context_test_id_attribute(&composite),
-          s.get_or_create_context_debugger(&composite),
-          Some(s.context_pages.clone()),
-        )
-      },
-      Err(_) => (
-        SessionKey::parse(&name),
-        crate::events::ContextEventEmitter::new(),
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        Arc::new(std::sync::RwLock::new(None)),
-        Arc::new(crate::debugger::ContextDebugger::new()),
-        // The page registry is the state's own: there is no stand-in,
-        // and `page_registry` reaches it once the lock is free.
-        None,
-      ),
-    };
-    let context = Self::from_parts(state, name, key, events, closed, test_id_attribute, debugger);
-    if let Some(pages) = pages {
-      let _ = context.pages.set(pages);
+    // only.
+    let registries = state.try_read().ok().map(|state| state.context_registries());
+    match registries {
+      Some(registries) => Self::from_registries(state, name, &registries),
+      // The page registry is the state's own: there is no stand-in, and
+      // `page_registry` reaches it once the lock is free.
+      None => Self::detached(state, name, &crate::state::ContextRegistries::default()),
     }
-    context
   }
 
   /// Attach the parent [`crate::Browser`] handle so [`Self::browser`]
@@ -1070,26 +1028,27 @@ impl BrowserContext {
       .map(|c| Arc::clone(&c.network_log))
   }
 
-  /// Set the default timeout for actions in this context (ms). Mirrors
-  /// Playwright's `browserContext.setDefaultTimeout(timeout)`. Takes
-  /// `&self` (interior mutability via `Arc<AtomicU64>`) so it works
-  /// behind a shared handle.
-  pub fn set_default_timeout(&self, ms: u64) {
-    self.default_timeout_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
+  pub(crate) fn timeouts(&self) -> &Arc<crate::timeout_settings::TimeoutSettings> {
+    &self.timeouts
   }
 
-  /// Set the default navigation timeout for this context (ms). Mirrors
-  /// Playwright's `browserContext.setDefaultNavigationTimeout(timeout)`.
-  pub fn set_default_navigation_timeout(&self, ms: u64) {
-    self
-      .default_navigation_timeout_ms
-      .store(ms, std::sync::atomic::Ordering::Relaxed);
+  /// Playwright: `browserContext.setDefaultTimeout(timeout)`, in milliseconds
+  /// or as a `Duration`, for every page that has none of its own. 0 is no
+  /// timeout.
+  pub fn set_default_timeout(&self, timeout: impl Into<crate::options::TimeoutMs>) {
+    self.timeouts.set_timeout(timeout.into().0);
   }
 
-  /// Current default action timeout (ms). 0 = no override.
+  /// Playwright: `browserContext.setDefaultNavigationTimeout(timeout)`:
+  /// [`Self::set_default_timeout`] for navigations alone.
+  pub fn set_default_navigation_timeout(&self, timeout: impl Into<crate::options::TimeoutMs>) {
+    self.timeouts.set_navigation_timeout(timeout.into().0);
+  }
+
+  /// The default timeout (ms), thirty seconds until one is set.
   #[must_use]
   pub fn default_timeout(&self) -> u64 {
-    self.default_timeout_ms.load(std::sync::atomic::Ordering::Relaxed)
+    self.timeouts.timeout()
   }
 
   /// `testIdAttribute` for this context — what `getByTestId` builds its
@@ -1117,12 +1076,11 @@ impl BrowserContext {
       .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(name.into());
   }
 
-  /// Current default navigation timeout (ms). 0 = no override.
+  /// The default navigation timeout (ms), [`Self::default_timeout`] until one
+  /// is set.
   #[must_use]
   pub fn default_navigation_timeout(&self) -> u64 {
-    self
-      .default_navigation_timeout_ms
-      .load(std::sync::atomic::Ordering::Relaxed)
+    self.timeouts.navigation_timeout()
   }
 
   /// Mutate the stored [`crate::options::BrowserContextOptions`] bag

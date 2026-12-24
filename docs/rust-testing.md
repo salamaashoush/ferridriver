@@ -394,6 +394,16 @@ page.click("#save").await?;
 let saved = saved.await?;
 ```
 
+A context, a browser, a worker and a `WebSocket` have the same methods. A wait
+lasts as long as the default timeout of the page, and one on a worker or a
+socket fails when that closes first:
+
+```rust
+let worker = page.wait_for_event(event::Worker).await?;
+worker.on(event::Console, |message| println!("{}", message.text()));
+let ready = worker.wait_for_event(event::Console).timeout(5_000).await?;
+```
+
 A function the page calls takes its arguments as a tuple and answers anything
 serde can write:
 

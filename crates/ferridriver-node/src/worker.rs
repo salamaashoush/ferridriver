@@ -274,9 +274,10 @@ impl Worker {
       None => None,
     };
     // Listening from the call, before the promise is returned.
-    let next = self
-      .inner
-      .wait_for_event(&event, timeout_ms.map_or(30_000, crate::types::f64_to_u64));
+    let mut next = self.inner.wait_for_event(&event);
+    if let Some(timeout) = timeout_ms {
+      next = next.timeout(crate::types::f64_to_u64(timeout));
+    }
     napi::bindgen_prelude::AsyncBlockBuilder::new(async move { Ok(WorkerEventArg(next.await.into_napi()?)) })
       .build(&env)
   }

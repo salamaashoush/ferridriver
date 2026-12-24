@@ -30,15 +30,8 @@ use crate::frame_cache::FrameCache;
 use crate::snapshot;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use tokio::sync::Mutex as AsyncMutex;
-
-/// No page-level default has been set, so the next level answers.
-/// Playwright models the same thing as `undefined` in `TimeoutSettings`.
-const UNSET_TIMEOUT: u64 = u64::MAX;
-
-/// Playwright's floor when nothing in the chain sets a timeout.
-const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
 /// One `locator.highlight()` in force.
 #[derive(Debug, Clone)]
@@ -87,12 +80,6 @@ impl WeakPage {
 
 pub(crate) struct PageShared {
   inner: AnyPage,
-  default_timeout: AtomicU64,
-  /// Per Playwright: split from `default_timeout`. Navigation-family APIs
-  /// (`goto`, `reload`, `go_back`, `go_forward`, `wait_for_url`) use this
-  /// when explicitly set. The `u64::MAX` sentinel means "not set — fall
-  /// back to `default_timeout`"; `0` means "infinite" (Playwright parity).
-  default_navigation_timeout: AtomicU64,
   snapshot_tracker: Arc<AsyncMutex<snapshot::SnapshotTracker>>,
   /// Screenshots of one page run one at a time, as Playwright's
   /// `Screenshotter` queues them: each prepares and restores the page.
@@ -193,10 +180,11 @@ impl Page {
 
   fn over(inner: AnyPage, context_ref: Option<crate::context::BrowserContext>) -> Self {
     let frame_cache = Arc::clone(inner.frame_cache());
+    if let Some(context) = &context_ref {
+      inner.shared().timeouts.inherit(Arc::clone(context.timeouts()));
+    }
     let shared = Arc::new(PageShared {
       inner,
-      default_timeout: AtomicU64::new(UNSET_TIMEOUT),
-      default_navigation_timeout: AtomicU64::new(UNSET_TIMEOUT),
       snapshot_tracker: Arc::new(AsyncMutex::new(snapshot::SnapshotTracker::new())),
       screenshot_queue: AsyncMutex::new(()),
       highlights: Mutex::new(Vec::new()),
@@ -275,6 +263,15 @@ impl Page {
       Arc::clone(self.shared.inner.observed()),
       self.shared.inner.network_idle().cloned(),
     );
+    let timeouts = Arc::clone(&self.shared.inner.shared().timeouts);
+    let observer = move |event: &PageEvent| {
+      match event {
+        PageEvent::Worker(worker) => worker.belongs_to(&timeouts),
+        PageEvent::WebSocket(socket) => socket.belongs_to(&timeouts),
+        _ => {},
+      }
+      observer(event);
+    };
     // Frame and observation state must be current before public event delivery.
     let installed = self.shared.inner.events().set_state_observer(Arc::new(observer));
     debug_assert!(installed, "a backend page installs its state observer once");
@@ -648,59 +645,32 @@ impl Page {
     self.shared.inner.shared().extensions()
   }
 
-  /// Set the default timeout for all operations (milliseconds).
-  pub fn set_default_timeout(&self, ms: u64) {
-    self.shared.default_timeout.store(ms, Ordering::Relaxed);
+  /// Playwright: `page.setDefaultTimeout(timeout)`, in milliseconds or as a
+  /// `Duration`. 0 is no timeout.
+  pub fn set_default_timeout(&self, timeout: impl Into<crate::options::TimeoutMs>) {
+    self.shared.inner.shared().timeouts.set_timeout(timeout.into().0);
   }
 
-  /// Get the default timeout (milliseconds).
+  /// The default timeout (ms): the page's own, the one of its context, or
+  /// thirty seconds.
   #[must_use]
   pub fn default_timeout(&self) -> u64 {
-    match self.shared.default_timeout.load(Ordering::Relaxed) {
-      UNSET_TIMEOUT => self
-        .shared
-        .context_ref
-        .as_ref()
-        .map(crate::context::BrowserContext::default_timeout)
-        .filter(|ms| *ms != 0)
-        .unwrap_or(DEFAULT_TIMEOUT_MS),
-      v => v,
-    }
+    self.shared.inner.shared().timeouts.timeout()
   }
 
-  /// Set the default timeout for navigation-family operations
-  /// (`goto`, `reload`, `go_back`, `go_forward`, `wait_for_url`). Mirrors
-  /// Playwright's `page.setDefaultNavigationTimeout(timeout)`. Overrides
-  /// the non-navigation default returned by [`Self::default_timeout`] for
-  /// navigation calls only. Passing `0` means "no timeout" (Playwright
-  /// parity).
-  pub fn set_default_navigation_timeout(&self, ms: u64) {
-    self.shared.default_navigation_timeout.store(ms, Ordering::Relaxed);
+  /// Playwright: `page.setDefaultNavigationTimeout(timeout)`:
+  /// [`Self::set_default_timeout`] for `goto`, `reload`, `go_back`,
+  /// `go_forward` and `wait_for_url` alone.
+  pub fn set_default_navigation_timeout(&self, timeout: impl Into<crate::options::TimeoutMs>) {
+    let timeouts = &self.shared.inner.shared().timeouts;
+    timeouts.set_navigation_timeout(timeout.into().0);
   }
 
-  /// Current effective navigation timeout (milliseconds). If
-  /// [`Self::set_default_navigation_timeout`] was not called, returns the
-  /// same value as [`Self::default_timeout`].
+  /// The default navigation timeout (ms), [`Self::default_timeout`] until one
+  /// is set.
   #[must_use]
   pub fn default_navigation_timeout(&self) -> u64 {
-    let page_nav = self.shared.default_navigation_timeout.load(Ordering::Relaxed);
-    if page_nav != UNSET_TIMEOUT {
-      return page_nav;
-    }
-    let page_default = self.shared.default_timeout.load(Ordering::Relaxed);
-    if page_default != UNSET_TIMEOUT {
-      return page_default;
-    }
-    let context = self.shared.context_ref.as_ref();
-    context
-      .map(crate::context::BrowserContext::default_navigation_timeout)
-      .filter(|ms| *ms != 0)
-      .or_else(|| {
-        context
-          .map(crate::context::BrowserContext::default_timeout)
-          .filter(|ms| *ms != 0)
-      })
-      .unwrap_or(DEFAULT_TIMEOUT_MS)
+    self.shared.inner.shared().timeouts.navigation_timeout()
   }
 
   /// Playwright: `page.viewportSize(): null | { width: number, height:

@@ -76,6 +76,70 @@ async fn events(page: &Page) -> anyhow::Result<()> {
   Ok(())
 }
 
+async fn workers(page: &Page) -> anyhow::Result<()> {
+  let started = page.wait_for_event(event::Worker).timeout(WAIT);
+  page
+    .evaluate::<()>(
+      "() => {
+        const source = 'onmessage = message => console.log(message.data)';
+        window.worker = new Worker(URL.createObjectURL(new Blob([source])));
+      }",
+    )
+    .await?;
+  let worker = started.await?;
+
+  let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+  let every = worker.on(event::Console, {
+    let tell = tell.clone();
+    move |message| {
+      let _ = tell.send(format!("every {}", message.text()));
+    }
+  });
+  worker.once(event::Console, move |message| {
+    let _ = tell.send(format!("once {}", message.text()));
+  });
+  for said in ["one", "two", "three"] {
+    if said == "three" {
+      worker.off(every);
+    }
+    let logged = worker
+      .wait_for_event(event::Console)
+      .matching(move |message| message.text() == said)
+      .timeout(WAIT);
+    page
+      .evaluate::<()>("said => window.worker.postMessage(said)")
+      .arg(&said)
+      .await?;
+    logged.await?;
+  }
+  let mut heard = Vec::new();
+  while let Ok(line) = told.try_recv() {
+    heard.push(line);
+  }
+  ensure!(heard == ["every one", "once one", "every two"], "{heard:?}");
+
+  page.set_default_timeout(Duration::from_millis(50));
+  let silent = worker.wait_for_event(event::Console).await.err();
+  page.set_default_timeout(WAIT);
+  ensure!(
+    matches!(silent, Some(FerriError::Timeout { timeout_ms: 50, .. })),
+    "{silent:?}"
+  );
+
+  let (logged, closed) = (
+    worker.wait_for_event(event::Console),
+    worker.wait_for_event(event::Close),
+  );
+  page.evaluate::<()>("() => window.worker.terminate()").await?;
+  ensure!(closed.await?.is_same(&worker));
+  let error = logged.await.err();
+  ensure!(
+    error.as_ref().is_some_and(FerriError::is_target_closed_error),
+    "{error:?}"
+  );
+  Ok(())
+}
+
 async fn values(context: &BrowserContext, page: &Page) -> anyhow::Result<()> {
   page
     .expose_function("add", |(a, b): (f64, f64)| async move {
@@ -268,6 +332,7 @@ async fn drives(browser: BrowserType) -> anyhow::Result<()> {
   page.goto(&format!("{ORIGIN}/")).await?;
   routes(&page).await.context("routes")?;
   events(&page).await.context("events")?;
+  workers(&page).await.context("workers")?;
   values(&context, &page).await.context("values")?;
   page_functions(&page).await.context("page functions")?;
   waits(&page).await.context("waits")?;

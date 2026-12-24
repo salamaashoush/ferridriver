@@ -110,6 +110,8 @@ pub struct SharedPageState {
   pub(crate) keyboard: Arc<KeyboardState>,
   /// Where the mouse is.
   pub(crate) pointer: Arc<Pointer>,
+  /// The default timeouts, one set for every wrapper of the page.
+  pub(crate) timeouts: Arc<crate::timeout_settings::TimeoutSettings>,
   /// Whether this page has been closed.
   pub(crate) closed: Arc<AtomicBool>,
   /// What [`Self::announce_close`] stops.
@@ -148,6 +150,7 @@ impl SharedPageState {
       frame_listener_started: Arc::new(AtomicBool::new(false)),
       keyboard: Arc::default(),
       pointer: Arc::default(),
+      timeouts: Arc::default(),
       closed: Arc::new(AtomicBool::new(false)),
       tasks: Arc::default(),
       scoped_secrets: Arc::new(arc_swap::ArcSwapOption::empty()),

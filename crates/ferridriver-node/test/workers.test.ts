@@ -57,6 +57,19 @@ for (const backend of BACKENDS) {
       await page.evaluate("window.__worker.terminate()");
     });
 
+    it("waits for as long as the page says", async () => {
+      await page.setContent("<p>workers</p>");
+      const [worker] = (await Promise.all([page.waitForEvent("worker"), page.evaluate(START)])) as any[];
+      page.setDefaultTimeout(150);
+      try {
+        await expect(worker.waitForEvent("console")).rejects.toThrow(/Timeout 150ms/);
+        await expect(worker.waitForEvent("console", { timeout: 60 })).rejects.toThrow(/Timeout 60ms/);
+      } finally {
+        page.setDefaultTimeout(30_000);
+        await page.evaluate("window.__worker.terminate()");
+      }
+    });
+
     it("close listeners hear the worker until removed", async () => {
       await page.setContent("<p>workers</p>");
       const [worker] = (await Promise.all([page.waitForEvent("worker"), page.evaluate(START)])) as any[];

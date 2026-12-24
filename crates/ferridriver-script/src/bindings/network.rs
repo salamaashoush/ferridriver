@@ -767,7 +767,7 @@ impl WebSocketJs {
         }
       }
       Ok((
-        timeout_ms.map_or(30_000, crate::bindings::convert::ms_f64_to_u64),
+        timeout_ms.map_or_else(|| socket.default_timeout(), crate::bindings::convert::ms_f64_to_u64),
         predicate,
       ))
     });

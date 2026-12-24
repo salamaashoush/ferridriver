@@ -635,7 +635,7 @@ impl WebSocket {
         }
       },
     }
-    let timeout = crate::types::f64_to_u64(timeout_ms.unwrap_or(30000.0));
+    let timeout = timeout_ms.map_or_else(|| self.inner.default_timeout(), crate::types::f64_to_u64);
     let socket = self.inner.clone();
     let mut events = self.inner.subscribe();
     AsyncBlockBuilder::new(crate::abort::race(signal, async move {

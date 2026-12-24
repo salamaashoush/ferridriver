@@ -76,6 +76,19 @@ test.describe('workers', () => {
     expect(heard).toEqual(['same worker', 'once']);
   });
 
+  test('a wait lasts as long as the page says, or its context', async ({ page, context }) => {
+    await page.goto(`${ORIGIN}/empty.html`);
+    const [worker] = await Promise.all([
+      page.waitForEvent('worker') as Promise<Worker>,
+      page.evaluate(start('self.onmessage = () => {};')),
+    ]);
+    context.setDefaultTimeout(170);
+    await expect(worker.waitForEvent('close')).rejects.toThrow(/Timeout 170ms/);
+    page.setDefaultTimeout(150);
+    await expect(worker.waitForEvent('close')).rejects.toThrow(/Timeout 150ms/);
+    await expect(worker.waitForEvent('close', { timeout: 60 })).rejects.toThrow(/Timeout 60ms/);
+  });
+
   test('workers close when the page navigates away', async ({ page }) => {
     await page.goto(`${ORIGIN}/empty.html`);
     const [worker] = await Promise.all([

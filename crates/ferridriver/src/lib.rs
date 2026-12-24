@@ -161,6 +161,7 @@ pub mod route;
 mod screenshotter;
 pub mod snapshot;
 pub mod state;
+mod timeout_settings;
 pub mod trace;
 pub use ferridriver_driver::trace_categories;
 pub mod tracing;

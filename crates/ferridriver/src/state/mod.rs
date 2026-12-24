@@ -600,6 +600,9 @@ pub struct BrowserState {
   /// context must not disagree about what `getByTestId` reads. Absent
   /// until something overrides the process default.
   pub context_test_id_attribute: Arc<std::sync::Mutex<HashMap<String, TestIdAttributeSlot>>>,
+  /// Default timeouts per composite session key, shared like the slot above:
+  /// what one handle to a context sets, every page of it goes by.
+  pub(crate) context_timeouts: TimeoutsByContext,
   /// Per-context programmatic debugger (`context.debugger`), shared by every
   /// `BrowserContext` clone with the same composite key.
   pub context_debuggers: Arc<std::sync::Mutex<HashMap<String, Arc<crate::debugger::ContextDebugger>>>>,
@@ -757,6 +760,8 @@ pub enum ConnectMode {
 /// that context. `None` = whatever the process default is.
 pub type TestIdAttributeSlot = Arc<std::sync::RwLock<Option<String>>>;
 
+type TimeoutsByContext = Arc<std::sync::Mutex<HashMap<String, Arc<crate::timeout_settings::TimeoutSettings>>>>;
+
 impl BrowserState {
   /// Construct a `BrowserState` from an internal
   /// [`LaunchPlan`](crate::options::LaunchPlan). This is the single
@@ -829,6 +834,7 @@ impl BrowserState {
       context_events: Arc::new(std::sync::Mutex::new(HashMap::default())),
       context_closed: Arc::new(std::sync::Mutex::new(HashMap::default())),
       context_test_id_attribute: Arc::new(std::sync::Mutex::new(HashMap::default())),
+      context_timeouts: Arc::default(),
       context_debuggers: Arc::new(std::sync::Mutex::new(HashMap::default())),
       record_video: Arc::new(std::sync::Mutex::new(HashMap::default())),
       context_options: Arc::new(std::sync::Mutex::new(HashMap::default())),
@@ -1341,6 +1347,7 @@ impl BrowserState {
       events: Arc::clone(&self.context_events),
       closed: Arc::clone(&self.context_closed),
       test_id_attribute: Arc::clone(&self.context_test_id_attribute),
+      timeouts: Arc::clone(&self.context_timeouts),
       debuggers: Arc::clone(&self.context_debuggers),
       pages: self.context_pages.clone(),
       known_instances: Arc::clone(&self.known_instances),
@@ -1407,11 +1414,12 @@ impl BrowserState {
 /// Every field is `Arc`-backed behind a sync mutex or immutable slice, so a
 /// [`crate::Browser`] holding a clone can construct [`crate::BrowserContext`]
 /// handles synchronously without touching `RwLock<BrowserState>`.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct ContextRegistries {
   events: Arc<std::sync::Mutex<HashMap<String, crate::events::ContextEventEmitter>>>,
   closed: Arc<std::sync::Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
   test_id_attribute: Arc<std::sync::Mutex<HashMap<String, TestIdAttributeSlot>>>,
+  timeouts: TimeoutsByContext,
   debuggers: Arc<std::sync::Mutex<HashMap<String, Arc<crate::debugger::ContextDebugger>>>>,
   pages: ContextPages,
   known_instances: KnownInstances,
@@ -1453,6 +1461,11 @@ impl ContextRegistries {
     let slot = Arc::new(std::sync::RwLock::new(None));
     map.insert(composite.to_string(), Arc::clone(&slot));
     slot
+  }
+
+  pub(crate) fn timeouts(&self, composite: &str) -> Arc<crate::timeout_settings::TimeoutSettings> {
+    let mut map = self.timeouts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(map.entry(composite.to_string()).or_default())
   }
 
   pub(crate) fn debugger(&self, composite: &str) -> Arc<crate::debugger::ContextDebugger> {

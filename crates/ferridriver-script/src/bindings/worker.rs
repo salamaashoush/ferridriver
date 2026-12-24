@@ -321,8 +321,10 @@ impl WorkerJs {
         .and_then(|bag| bag.get::<_, Option<f64>>("timeout").ok().flatten()),
       None => None,
     };
-    let timeout = timeout_ms.map_or(30_000, crate::bindings::convert::ms_f64_to_u64);
-    let next = self.inner.wait_for_event(&event, timeout);
+    let mut next = self.inner.wait_for_event(&event);
+    if let Some(timeout) = timeout_ms {
+      next = next.timeout(crate::bindings::convert::ms_f64_to_u64(timeout));
+    }
     rquickjs::promise::Promised::from(async move { worker_event_to_js(&ctx, next.await.into_js_with(&ctx)?) })
   }
 }

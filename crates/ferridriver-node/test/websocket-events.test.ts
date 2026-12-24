@@ -64,6 +64,10 @@ for (const backend of BACKENDS) {
       await page.evaluate("window.__ws.send(new Uint8Array([1, 2, 255]))");
       expect(Buffer.isBuffer((await binary).payload)).toBe(true);
 
+      page.setDefaultTimeout(150);
+      await expect(ws.waitForEvent("framereceived")).rejects.toThrow(/Timeout 150ms/);
+      page.setDefaultTimeout(30_000);
+
       const closed = ws.waitForEvent("close");
       const pending = ws.waitForEvent("framesent").then(() => "frame", (e: Error) => e.message);
       await page.evaluate("window.__ws.close()");

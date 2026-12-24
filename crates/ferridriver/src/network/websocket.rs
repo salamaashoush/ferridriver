@@ -2,6 +2,9 @@
 
 use std::sync::Arc;
 
+use crate::event::EventKey;
+use crate::events::{EventWait, ListenerId};
+
 /// WebSocket payload — text frames stay as `String`, binary frames carry bytes.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -53,8 +56,17 @@ impl crate::events::EmitterEvent for WebSocketEvent {
         | ("close", WebSocketEvent::Close)
     )
   }
+
+  fn ends(_: &str, event: &Self) -> Option<crate::error::FerriError> {
+    matches!(event, WebSocketEvent::Close).then(socket_closed)
+  }
 }
 
+fn socket_closed() -> crate::error::FerriError {
+  crate::error::FerriError::target_closed(Some("Socket closed".into()))
+}
+
+/// A `WebSocket` a page opened, as Playwright's `WebSocket`.
 #[derive(Clone)]
 pub struct WebSocket {
   inner: Arc<WebSocketState>,
@@ -73,6 +85,7 @@ pub(crate) struct WebSocketState {
   url: String,
   closed: std::sync::atomic::AtomicBool,
   events: crate::events::Emitter<WebSocketEvent>,
+  timeouts: crate::timeout_settings::OwnerTimeouts,
 }
 
 impl WebSocket {
@@ -83,6 +96,7 @@ impl WebSocket {
         url,
         closed: std::sync::atomic::AtomicBool::new(false),
         events: crate::events::Emitter::new(),
+        timeouts: crate::timeout_settings::OwnerTimeouts::default(),
       }),
     }
   }
@@ -102,6 +116,58 @@ impl WebSocket {
   #[must_use]
   pub fn events(&self) -> &crate::events::Emitter<WebSocketEvent> {
     &self.inner.events
+  }
+
+  /// The page whose default timeout the socket's waits go by.
+  pub(crate) fn belongs_to(&self, page: &Arc<crate::timeout_settings::TimeoutSettings>) {
+    self.inner.timeouts.belongs_to(page);
+  }
+
+  /// How long a wait lasts when its caller does not say (ms): the default
+  /// timeout of the page.
+  #[must_use]
+  pub fn default_timeout(&self) -> u64 {
+    self.inner.timeouts.timeout()
+  }
+
+  /// Call `listener` with what each `event` brings. Returns an id for
+  /// [`Self::off`].
+  ///
+  /// ```ignore
+  /// socket.on(event::FrameReceived, |payload| println!("{payload:?}"));
+  /// ```
+  pub fn on<K: EventKey<WebSocketEvent>>(
+    &self,
+    event: K,
+    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+  ) -> ListenerId {
+    self.inner.events.on(event, listener)
+  }
+
+  /// [`Self::on`], for the next `event` alone.
+  pub fn once<K: EventKey<WebSocketEvent>>(
+    &self,
+    event: K,
+    listener: impl Fn(K::Payload) + Send + Sync + 'static,
+  ) -> ListenerId {
+    self.inner.events.once(event, listener)
+  }
+
+  /// Remove a listener.
+  pub fn off(&self, id: ListenerId) {
+    self.inner.events.off(id);
+  }
+
+  /// Playwright: `webSocket.waitForEvent(event, { timeout? })`, for the
+  /// default timeout of the page unless told otherwise. Listens from this
+  /// call. Fails when the socket closes first.
+  pub fn wait_for_event<K: EventKey<WebSocketEvent>>(&self, event: K) -> EventWait<WebSocketEvent, K::Payload> {
+    let awaits_close = event.name() == "close";
+    let wait = self.inner.events.wait_for_event(event, self.default_timeout());
+    if self.is_closed() && !awaits_close {
+      return wait.settled(Err(socket_closed()));
+    }
+    wait
   }
 
   /// Subscribe to frame / error / close events. Subscribers see only

@@ -74,6 +74,7 @@ fn register_service_worker(
     return;
   };
   let composite = crate::state::SessionKey::parse(&format!("{instance}:{name}")).to_composite();
+  worker.belongs_to(&state.context_registries().timeouts(&composite));
   state.context_pages.service_workers.add(&composite, worker.clone());
   let events = state.get_or_create_context_events(&composite);
   let (pages, scope, context) = (

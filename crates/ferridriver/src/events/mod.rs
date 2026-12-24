@@ -60,6 +60,13 @@ pub async fn recv_tolerant<T: Clone>(rx: &mut broadcast::Receiver<T>) -> Option<
 pub trait EmitterEvent: Clone + Send + 'static {
   /// Whether `event` is the variant named by `name`.
   fn matches_name(name: &str, event: &Self) -> bool;
+
+  /// Why no event of `name` comes after `event`, when none does: what emits
+  /// them has closed.
+  fn ends(name: &str, event: &Self) -> Option<crate::error::FerriError> {
+    let _ = (name, event);
+    None
+  }
 }
 
 struct ListenerSlot<E> {

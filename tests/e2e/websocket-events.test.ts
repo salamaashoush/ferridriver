@@ -46,6 +46,13 @@ describe('websocket events', () => {
     expect(log).toEqual(['sent:one', 'received:one', 'once:one', 'received:two']);
   });
 
+  test('a wait lasts as long as the page says', async ({ page, baseURL }) => {
+    const ws = await openSocket(page, baseURL);
+    page.setDefaultTimeout(150);
+    await expect(ws.waitForEvent('framereceived')).rejects.toThrow(/Timeout 150ms/);
+    await expect(ws.waitForEvent('framereceived', { timeout: 60 })).rejects.toThrow(/Timeout 60ms/);
+  });
+
   test('a binary frame carries its bytes', async ({ page, baseURL }) => {
     const ws = await openSocket(page, baseURL);
     const received = ws.waitForEvent('framereceived');

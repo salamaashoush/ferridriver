@@ -526,6 +526,7 @@ impl BrowserState {
     drop_key(&self.context_events, composite);
     drop_key(&self.context_closed, composite);
     drop_key(&self.context_test_id_attribute, composite);
+    drop_key(&self.context_timeouts, composite);
     drop_key(&self.record_video, composite);
     drop_key(&self.context_options, composite);
     drop_key(&self.har_recorders, composite);

@@ -1,5 +1,5 @@
-//! The events of a page, a context and a browser, each by a name that
-//! knows what it brings:
+//! The events of a page, a context, a browser, a worker and a `WebSocket`,
+//! each by a name that knows what it brings:
 //!
 //! ```ignore
 //! use ferridriver::event;
@@ -14,6 +14,7 @@
 //! brings the whole [`PageEvent`], [`ContextEvent`] or [`BrowserEvent`].
 
 use crate::events::{BrowserEvent, ContextEvent, PageEvent};
+use crate::network::WebSocketEvent;
 use crate::worker::WorkerEvent;
 
 /// The name of an event of `E`: one of this module's, or text.
@@ -120,6 +121,18 @@ events! {
   WebSocket = "websocket" {
     PageEvent: PageEvent::WebSocket(socket) => crate::network::WebSocket = socket;
   }
+  /// A page sent a message through its `WebSocket`.
+  FrameSent = "framesent" {
+    WebSocketEvent: WebSocketEvent::FrameSent(payload) => crate::network::WebSocketPayload = payload;
+  }
+  /// A message arrived on a `WebSocket`.
+  FrameReceived = "framereceived" {
+    WebSocketEvent: WebSocketEvent::FrameReceived(payload) => crate::network::WebSocketPayload = payload;
+  }
+  /// A `WebSocket` failed. Brings what the browser says of it.
+  SocketError = "socketerror" {
+    WebSocketEvent: WebSocketEvent::Error(message) => String = message;
+  }
   /// A dialog opened. With a listener, the page waits until it is accepted
   /// or dismissed; without one, it is dismissed.
   Dialog = "dialog" {
@@ -159,11 +172,12 @@ events! {
   DomContentLoaded = "domcontentloaded" {
     PageEvent: PageEvent::DomContentLoaded => () = ();
   }
-  /// The page, the context or the worker closed.
+  /// The page, the context, the worker or the `WebSocket` closed.
   Close = "close" {
     PageEvent: PageEvent::Close => () = ();
     ContextEvent: ContextEvent::Close(context) => crate::context::BrowserContext = context;
     WorkerEvent: WorkerEvent::Close(worker) => crate::worker::Worker = worker;
+    WebSocketEvent: WebSocketEvent::Close => () = ();
   }
   /// The page's process crashed.
   Crash = "crash" {

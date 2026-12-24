@@ -27,6 +27,7 @@ pub struct EventWait<E, T> {
   payload: fn(E) -> Option<T>,
   matching: Option<Matching<T>>,
   timeout_ms: u64,
+  settled: Option<Result<T>>,
 }
 
 impl<E: EmitterEvent, T: Send + 'static> EventWait<E, T> {
@@ -44,7 +45,14 @@ impl<E: EmitterEvent, T: Send + 'static> EventWait<E, T> {
       payload,
       matching: None,
       timeout_ms,
+      settled: None,
     }
+  }
+
+  /// The wait for something there is no more waiting for.
+  pub(crate) fn settled(mut self, outcome: Result<T>) -> Self {
+    self.settled = Some(outcome);
+    self
   }
 
   /// How long to wait, in milliseconds or as a `Duration`; 0 is forever.
@@ -60,20 +68,21 @@ impl<E: EmitterEvent, T: Send + 'static> EventWait<E, T> {
   }
 
   async fn next(mut self) -> Result<T> {
-    let found = self
-      .events
-      .first_accepted("event", self.timeout_ms, |event| {
-        let found = E::matches_name(&self.name, &event)
-          .then(|| (self.payload)(event))
-          .flatten()
-          .filter(|payload| self.matching.as_ref().is_none_or(|matching| matching(payload)));
-        std::future::ready(Ok::<_, std::convert::Infallible>(found))
-      })
-      .await?;
-    match found {
-      Ok(payload) => Ok(payload),
-      Err(never) => match never {},
+    if let Some(outcome) = self.settled {
+      return outcome;
     }
+    let awaited = format!("event \"{}\"", self.name);
+    self
+      .events
+      .first_accepted(&awaited, self.timeout_ms, |event| {
+        std::future::ready(if E::matches_name(&self.name, &event) {
+          let payload = (self.payload)(event);
+          Ok(payload.filter(|payload| self.matching.as_ref().is_none_or(|matching| matching(payload))))
+        } else {
+          E::ends(&self.name, &event).map_or(Ok(None), Err)
+        })
+      })
+      .await?
   }
 }
 
