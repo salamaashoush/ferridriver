@@ -299,7 +299,7 @@ impl Credentials {
       let reply = answering.handle(args.first().unwrap_or(&serde_json::Value::Null));
       Box::pin(async move { Ok(reply.into()) })
     });
-    let binding = self.context.expose_binding(BINDING, binding).await?;
+    let binding = self.context.add_binding(BINDING, binding).await?;
     let script = self.context.add_init_script_source(WEBAUTHN_JS.to_string()).await?;
     *installed = Some((binding, script));
     drop(installed);

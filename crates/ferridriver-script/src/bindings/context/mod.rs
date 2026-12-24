@@ -624,7 +624,7 @@ crate::bindings::macros::qjs_impl! {
       crate::bindings::page::routing::prepare_ws_route(&ctx, vm, self.route_owner(), &url, handler)?;
     let inner = Arc::clone(&self.inner);
     Ok(rquickjs::promise::Promised::from(async move {
-      inner.route_web_socket(matcher, rust_handler).await.into_js_with(&ctx)
+      inner.add_web_socket_route(matcher, rust_handler).await.into_js_with(&ctx)
     }))
   }
 
@@ -1068,7 +1068,7 @@ crate::bindings::macros::qjs_impl! {
     let disposable = self.make_disposable(&ctx, name.clone())?;
     let inner = Arc::clone(&self.inner);
     Ok(rquickjs::promise::Promised::from(call_site.scope(async move {
-      inner.expose_binding(&name, binding).await.into_js_with(&ctx)?;
+      inner.add_binding(&name, binding).await.into_js_with(&ctx)?;
       Ok(disposable)
     })))
   }
@@ -1097,7 +1097,7 @@ crate::bindings::macros::qjs_impl! {
     let disposable = self.make_disposable(&ctx, name.clone())?;
     let inner = Arc::clone(&self.inner);
     Ok(rquickjs::promise::Promised::from(call_site.scope(async move {
-      inner.expose_binding(&name, binding).await.into_js_with(&ctx)?;
+      inner.add_binding(&name, binding).await.into_js_with(&ctx)?;
       Ok(disposable)
     })))
   }

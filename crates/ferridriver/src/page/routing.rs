@@ -115,7 +115,7 @@ impl Page {
     }
     let ws_active = Arc::new(std::sync::atomic::AtomicBool::new(true));
     if let Err(err) = self
-      .route_web_socket(matcher, router.into_ws_handler(Arc::clone(&ws_active)))
+      .add_web_socket_route(matcher, router.into_ws_handler(Arc::clone(&ws_active)))
       .await
     {
       let _ = http_disp.dispose().await;
@@ -228,21 +228,47 @@ impl Page {
       .await
   }
 
-  /// Intercept WebSocket connections on this page that match `matcher`.
-  /// Playwright: `page.routeWebSocket(url, handler)`. The handler is
-  /// invoked with a live [`crate::web_socket_route::WebSocketRoute`] when
-  /// a matching `new WebSocket(...)` is created in the page.
+  /// Playwright: `page.routeWebSocket(url, handler)`. A `WebSocket` of the page opens
+  /// to a URL `matcher` takes goes to `handler`, which answers for the server
+  /// or connects to it. The page waits for the handler before the socket opens.
+  ///
+  /// ```ignore
+  /// page
+  ///   .route_web_socket("**/chat", |socket| async move {
+  ///     let answers = socket.clone();
+  ///     socket.on_message(move |_| {
+  ///       let answers = answers.clone();
+  ///       async move { answers.send("hello").await }
+  ///     });
+  ///   })
+  ///   .await?;
+  /// ```
+  ///
+  /// # Errors
+  ///
+  /// As [`Self::add_web_socket_route`].
+  pub async fn route_web_socket<Fut: std::future::Future<Output = ()> + Send + 'static>(
+    &self,
+    matcher: impl Into<crate::url_matcher::UrlMatcher>,
+    handler: impl Fn(crate::web_socket_route::WebSocketRoute) -> Fut + Send + Sync + 'static,
+  ) -> Result<()> {
+    let handler = crate::web_socket_route::ws_handler(handler);
+    self.add_web_socket_route(matcher, handler).await
+  }
+
+  /// [`Self::route_web_socket`] for a handler already shared, as a binding
+  /// layer holds one.
   ///
   /// # Errors
   ///
   /// Returns an error if installing the page mock / binding fails.
-  pub async fn route_web_socket(
+  pub async fn add_web_socket_route(
     &self,
-    matcher: crate::url_matcher::UrlMatcher,
+    matcher: impl Into<crate::url_matcher::UrlMatcher>,
     handler: crate::web_socket_route::WsHandler,
   ) -> Result<()> {
     self
-      .route_web_socket_scoped(matcher, handler, crate::web_socket_route::WsRouteScope::Page)
+      .route_web_socket_scoped(matcher.into(), handler, crate::web_socket_route::WsRouteScope::Page)
       .await
   }
 
@@ -463,17 +489,45 @@ impl Page {
     self.shared.inner.expose_function(name, func).await
   }
 
-  /// Expose a Rust binding to the page as `window.<name>(...)`. Like
-  /// [`Self::expose_function`], but the callback additionally receives a
-  /// [`crate::events::BindingSource`] identifying the calling context,
-  /// page, and frame (Playwright: `page.exposeBinding(name, callback)`,
-  /// `client/page.ts:371`). The page still calls it as an async function
-  /// receiving the return value.
+  /// Playwright: `page.exposeBinding(name, callback)`.
+  /// [`Self::expose_function`] with a callback that is also told where the
+  /// call came from.
+  ///
+  /// ```ignore
+  /// page
+  ///   .expose_binding("save", |source, (name,): (String,)| async move {
+  ///     let from = source.live_frame().map(|frame| frame.url());
+  ///     Ok::<_, std::convert::Infallible>(format!("{name} from {from:?}"))
+  ///   })
+  ///   .await?;
+  /// // in the page: await window.save("Ada")
+  /// ```
+  ///
+  /// # Errors
+  ///
+  /// As [`Self::add_binding`].
+  pub async fn expose_binding<A, R, E, Fut>(
+    &self,
+    name: &str,
+    binding: impl Fn(crate::events::BindingSource, A) -> Fut + Send + Sync + 'static,
+  ) -> Result<()>
+  where
+    A: serde::de::DeserializeOwned,
+    R: serde::Serialize,
+    E: std::fmt::Display,
+    Fut: std::future::Future<Output = std::result::Result<R, E>> + Send + 'static,
+  {
+    let binding = crate::events::exposed_binding(binding);
+    self.add_binding(name, binding).await
+  }
+
+  /// [`Self::expose_binding`] for a callback already shared that takes its
+  /// arguments as JSON, as a binding layer holds one.
   ///
   /// # Errors
   ///
   /// Returns an error if the binding cannot be installed on the page.
-  pub async fn expose_binding(&self, name: &str, binding: crate::events::ExposedBinding) -> Result<()> {
+  pub async fn add_binding(&self, name: &str, binding: crate::events::ExposedBinding) -> Result<()> {
     self.shared.inner.expose_binding(name, binding).await
   }
 

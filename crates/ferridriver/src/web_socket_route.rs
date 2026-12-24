@@ -11,6 +11,7 @@
 //! plus the default-forwarding logic from the client `WebSocketRoute`
 //! (`client/network.ts`).
 
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -32,6 +33,57 @@ pub const WS_MOCK_SOURCE: &str = include_str!("injected/dist/websocket-mock.min.
 pub enum WsMessage {
   Text(String),
   Binary(Vec<u8>),
+}
+
+impl From<&str> for WsMessage {
+  fn from(text: &str) -> Self {
+    Self::Text(text.to_owned())
+  }
+}
+
+impl From<String> for WsMessage {
+  fn from(text: String) -> Self {
+    Self::Text(text)
+  }
+}
+
+impl From<Vec<u8>> for WsMessage {
+  fn from(bytes: Vec<u8>) -> Self {
+    Self::Binary(bytes)
+  }
+}
+
+impl From<&[u8]> for WsMessage {
+  fn from(bytes: &[u8]) -> Self {
+    Self::Binary(bytes.to_vec())
+  }
+}
+
+/// Playwright's `webSocketRoute.close({ code?, reason? })` options. A code,
+/// or a code and a reason, convert into it.
+#[derive(Clone, Debug, Default)]
+pub struct WebSocketCloseOptions {
+  /// The [close code](https://developer.mozilla.org/en-US/docs/Web/API/WebSocket/close#code).
+  pub code: Option<u32>,
+  pub reason: Option<String>,
+}
+
+impl From<u32> for WebSocketCloseOptions {
+  fn from(code: u32) -> Self {
+    Self {
+      code: Some(code),
+      reason: None,
+    }
+  }
+}
+
+impl<S: Into<String>> From<(u32, S)> for WebSocketCloseOptions {
+  fn from((code, reason): (u32, S)) -> Self {
+    Self {
+      code: Some(code),
+      reason: Some(reason.into()),
+    }
+  }
 }
 
 impl WsMessage {
@@ -64,7 +116,7 @@ impl WsMessage {
 
 /// Future returned by a [`WsHandler`] — resolves once the handler's
 /// synchronous setup (onMessage / connectToServer / etc.) has run.
-pub type WsHandlerFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+pub type WsHandlerFuture = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Handler invoked when a WebSocket matches a registered route. Receives
 /// the live [`WebSocketRoute`]. Async so the driver can await the
@@ -73,6 +125,29 @@ pub type WsHandlerFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()
 pub type WsHandler = Arc<dyn Fn(WebSocketRoute) -> WsHandlerFuture + Send + Sync>;
 type WsMsgCb = Arc<dyn Fn(WsMessage) + Send + Sync>;
 type WsCloseCb = Arc<dyn Fn(Option<u32>, Option<String>) + Send + Sync>;
+
+/// `handler` as a [`WsHandler`].
+pub(crate) fn ws_handler<Fut: Future<Output = ()> + Send + 'static>(
+  handler: impl Fn(WebSocketRoute) -> Fut + Send + Sync + 'static,
+) -> WsHandler {
+  Arc::new(move |route| Box::pin(handler(route)))
+}
+
+/// `handler` for one message after the other: the next waits for what the
+/// one before does, and the page for neither.
+fn in_order<T: Send + 'static, Fut: Future<Output = ()> + Send + 'static>(
+  handler: impl Fn(T) -> Fut + Send + Sync + 'static,
+) -> impl Fn(T) + Send + Sync + 'static {
+  let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+  tokio::spawn(async move {
+    while let Some(message) = told.recv().await {
+      handler(message).await;
+    }
+  });
+  move |message| {
+    let _ = tell.send(message);
+  }
+}
 
 #[derive(Default)]
 struct WsCallbacks {
@@ -157,7 +232,8 @@ impl WebSocketRoute {
 
   /// Send a message to the page (as if from the server). Playwright:
   /// `webSocketRoute.send(message)`.
-  pub async fn send(&self, message: WsMessage) {
+  pub async fn send(&self, message: impl Into<WsMessage>) {
+    let message = message.into();
     self
       .inner
       .dispatch(json!({ "id": self.inner.id, "type": "sendToPage", "data": message.to_wsdata() }))
@@ -166,7 +242,14 @@ impl WebSocketRoute {
 
   /// Close the page side of the socket. Playwright:
   /// `webSocketRoute.close({ code?, reason? })`.
-  pub async fn close(&self, code: Option<u32>, reason: Option<String>) {
+  pub async fn close(&self) {
+    self.close_with(WebSocketCloseOptions::default()).await;
+  }
+
+  /// [`Self::close`] with a code, or a code and a reason:
+  /// `route.close_with((1001, "going away"))`.
+  pub async fn close_with(&self, options: impl Into<WebSocketCloseOptions>) {
+    let WebSocketCloseOptions { code, reason } = options.into();
     self
       .inner
       .dispatch(json!({
@@ -176,16 +259,45 @@ impl WebSocketRoute {
       .await;
   }
 
-  /// Register a page-message handler. Playwright:
-  /// `webSocketRoute.onMessage(handler)`. When set, page messages are
-  /// delivered here instead of auto-forwarded to the server.
-  pub fn on_message(&self, cb: WsMsgCb) {
-    self.lock().page_message = Some(cb);
+  /// Playwright: `webSocketRoute.onMessage(handler)`. What the page sends
+  /// goes to `handler`, one message after the other, instead of on to the
+  /// server.
+  ///
+  /// ```ignore
+  /// let echo = socket.clone();
+  /// socket.on_message(move |message| {
+  ///   let echo = echo.clone();
+  ///   async move { echo.send(message).await }
+  /// });
+  /// ```
+  pub fn on_message<Fut: Future<Output = ()> + Send + 'static>(
+    &self,
+    handler: impl Fn(WsMessage) -> Fut + Send + Sync + 'static,
+  ) {
+    self.add_message_handler(Arc::new(in_order(handler)));
   }
 
-  /// Register a page-close handler. Playwright: `webSocketRoute.onClose`.
-  pub fn on_close(&self, cb: WsCloseCb) {
-    self.lock().page_close = Some(cb);
+  /// [`Self::on_message`] for a handler already shared, as a binding layer
+  /// holds one. It must not block.
+  pub fn add_message_handler(&self, handler: WsMsgCb) {
+    self.lock().page_message = Some(handler);
+  }
+
+  /// Playwright: `webSocketRoute.onClose(handler)`. `handler` is told of the
+  /// code and the reason the page closed the socket with, instead of the
+  /// server.
+  pub fn on_close<Fut: Future<Output = ()> + Send + 'static>(
+    &self,
+    handler: impl Fn(Option<u32>, Option<String>) -> Fut + Send + Sync + 'static,
+  ) {
+    let close = in_order(move |(code, reason)| handler(code, reason));
+    self.add_close_handler(Arc::new(move |code, reason| close((code, reason))));
+  }
+
+  /// [`Self::on_close`] for a handler already shared, as a binding layer
+  /// holds one. It must not block.
+  pub fn add_close_handler(&self, handler: WsCloseCb) {
+    self.lock().page_close = Some(handler);
   }
 
   /// Connect to the real upstream server and return the server-side
@@ -322,7 +434,8 @@ impl WebSocketRouteServer {
   }
 
   /// Send a message to the upstream server. Playwright: server `send`.
-  pub async fn send(&self, message: WsMessage) {
+  pub async fn send(&self, message: impl Into<WsMessage>) {
+    let message = message.into();
     self
       .inner
       .dispatch(json!({ "id": self.inner.id, "type": "sendToServer", "data": message.to_wsdata() }))
@@ -330,7 +443,14 @@ impl WebSocketRouteServer {
   }
 
   /// Close the upstream connection. Playwright: server `close`.
-  pub async fn close(&self, code: Option<u32>, reason: Option<String>) {
+  pub async fn close(&self) {
+    self.close_with(WebSocketCloseOptions::default()).await;
+  }
+
+  /// [`Self::close`] with a code, or a code and a reason:
+  /// `route.close_with((1001, "going away"))`.
+  pub async fn close_with(&self, options: impl Into<WebSocketCloseOptions>) {
+    let WebSocketCloseOptions { code, reason } = options.into();
     self
       .inner
       .dispatch(json!({
@@ -340,24 +460,43 @@ impl WebSocketRouteServer {
       .await;
   }
 
-  /// Register a server-message handler. Playwright: server `onMessage`.
-  pub fn on_message(&self, cb: WsMsgCb) {
-    self
-      .inner
-      .callbacks
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .server_message = Some(cb);
+  /// Playwright: server `onMessage`. What the server sends goes to `handler`,
+  /// one message after the other, instead of on to the page.
+  pub fn on_message<Fut: Future<Output = ()> + Send + 'static>(
+    &self,
+    handler: impl Fn(WsMessage) -> Fut + Send + Sync + 'static,
+  ) {
+    self.add_message_handler(Arc::new(in_order(handler)));
   }
 
-  /// Register a server-close handler. Playwright: server `onClose`.
-  pub fn on_close(&self, cb: WsCloseCb) {
+  /// [`Self::on_message`] for a handler already shared, as a binding layer
+  /// holds one. It must not block.
+  pub fn add_message_handler(&self, handler: WsMsgCb) {
+    self.lock().server_message = Some(handler);
+  }
+
+  /// Playwright: server `onClose`. `handler` is told of the code and the
+  /// reason the server closed the socket with, instead of the page.
+  pub fn on_close<Fut: Future<Output = ()> + Send + 'static>(
+    &self,
+    handler: impl Fn(Option<u32>, Option<String>) -> Fut + Send + Sync + 'static,
+  ) {
+    let close = in_order(move |(code, reason)| handler(code, reason));
+    self.add_close_handler(Arc::new(move |code, reason| close((code, reason))));
+  }
+
+  /// [`Self::on_close`] for a handler already shared, as a binding layer
+  /// holds one. It must not block.
+  pub fn add_close_handler(&self, handler: WsCloseCb) {
+    self.lock().server_close = Some(handler);
+  }
+
+  fn lock(&self) -> std::sync::MutexGuard<'_, WsCallbacks> {
     self
       .inner
       .callbacks
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .server_close = Some(cb);
   }
 }
 

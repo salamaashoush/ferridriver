@@ -731,7 +731,7 @@ impl MockRouter {
     let ws_msg = ws.clone();
     let msg_script = script;
     let msg_ctx = Arc::clone(&req_ctx);
-    ws.on_message(Arc::new(move |incoming: crate::web_socket_route::WsMessage| {
+    ws.add_message_handler(Arc::new(move |incoming: crate::web_socket_route::WsMessage| {
       let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
       };
@@ -1661,7 +1661,11 @@ async fn execute_ws_actions(
         }
       },
       ferrimock::types::WsAction::Close { code, reason } => {
-        ws.close(code.map(u32::from), reason.clone()).await;
+        ws.close_with(crate::web_socket_route::WebSocketCloseOptions {
+          code: code.map(u32::from),
+          reason: reason.clone(),
+        })
+        .await;
         break;
       },
     }

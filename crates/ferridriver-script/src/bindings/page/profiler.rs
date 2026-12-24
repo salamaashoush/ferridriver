@@ -106,14 +106,13 @@ impl PageJs {
     handler: Function<'js>,
     options: &Opt<Value<'js>>,
   ) -> rquickjs::Result<()> {
-    let mut times: Option<u32> = None;
-    let mut no_wait_after = false;
+    let mut opts = ferridriver::options::AddLocatorHandlerOptions::default();
     if let Some(bag) = options.0.as_ref().and_then(Value::as_object) {
       if let Ok(Some(t)) = bag.get::<_, Option<f64>>("times") {
-        times = Some(crate::bindings::convert::f64_to_u32(t));
+        opts.times = Some(crate::bindings::convert::f64_to_u32(t));
       }
       if let Ok(Some(n)) = bag.get::<_, Option<bool>>("noWaitAfter") {
-        no_wait_after = n;
+        opts.no_wait_after = Some(n);
       }
     }
     let vm = self.vm.clone().ok_or_else(|| {
@@ -166,7 +165,7 @@ impl PageJs {
 
     self
       .inner
-      .add_locator_handler(&core_locator, rust_handler, times, no_wait_after)
+      .register_locator_handler(&core_locator, rust_handler, opts)
       .into_js_with(ctx)?;
     self
       .locator_handler_ids

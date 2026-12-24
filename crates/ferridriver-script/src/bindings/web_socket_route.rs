@@ -147,9 +147,9 @@ fn ws_message_to_js<'js>(ctx: &Ctx<'js>, msg: WsMessage) -> rquickjs::Result<Val
   }
 }
 
-fn parse_close(options: &Opt<Value<'_>>) -> (Option<u32>, Option<String>) {
+fn parse_close(options: &Opt<Value<'_>>) -> ferridriver::web_socket_route::WebSocketCloseOptions {
   let Some(obj) = options.0.as_ref().and_then(rquickjs::Value::as_object) else {
-    return (None, None);
+    return ferridriver::web_socket_route::WebSocketCloseOptions::default();
   };
   let code = obj
     .get::<_, Option<f64>>("code")
@@ -157,7 +157,7 @@ fn parse_close(options: &Opt<Value<'_>>) -> (Option<u32>, Option<String>) {
     .flatten()
     .map(crate::bindings::convert::f64_to_u32);
   let reason = obj.get::<_, Option<String>>("reason").ok().flatten();
-  (code, reason)
+  ferridriver::web_socket_route::WebSocketCloseOptions { code, reason }
 }
 
 /// Stash a JS message callback and return a core handler that forwards
@@ -235,8 +235,7 @@ impl WebSocketRouteJs {
 
   #[qjs(rename = "close")]
   pub async fn close<'js>(&self, _ctx: Ctx<'js>, options: Opt<Value<'js>>) {
-    let (code, reason) = parse_close(&options);
-    self.inner.close(code, reason).await;
+    self.inner.close_with(parse_close(&options)).await;
   }
 
   /// # Errors
@@ -253,7 +252,7 @@ impl WebSocketRouteJs {
     handler: Function<'js>,
   ) -> rquickjs::Result<()> {
     let cb = make_msg_cb(&ctx, handler, self.owner.clone())?;
-    self.inner.on_message(cb);
+    self.inner.add_message_handler(cb);
     Ok(())
   }
 
@@ -271,7 +270,7 @@ impl WebSocketRouteJs {
     handler: Function<'js>,
   ) -> rquickjs::Result<()> {
     let cb = make_close_cb(&ctx, handler, self.owner.clone())?;
-    self.inner.on_close(cb);
+    self.inner.add_close_handler(cb);
     Ok(())
   }
 
@@ -309,8 +308,7 @@ impl WebSocketRouteServerJs {
 
   #[qjs(rename = "close")]
   pub async fn close<'js>(&self, _ctx: Ctx<'js>, options: Opt<Value<'js>>) {
-    let (code, reason) = parse_close(&options);
-    self.inner.close(code, reason).await;
+    self.inner.close_with(parse_close(&options)).await;
   }
 
   /// # Errors
@@ -327,7 +325,7 @@ impl WebSocketRouteServerJs {
     handler: Function<'js>,
   ) -> rquickjs::Result<()> {
     let cb = make_msg_cb(&ctx, handler, self.owner.clone())?;
-    self.inner.on_message(cb);
+    self.inner.add_message_handler(cb);
     Ok(())
   }
 
@@ -345,7 +343,7 @@ impl WebSocketRouteServerJs {
     handler: Function<'js>,
   ) -> rquickjs::Result<()> {
     let cb = make_close_cb(&ctx, handler, self.owner.clone())?;
-    self.inner.on_close(cb);
+    self.inner.add_close_handler(cb);
     Ok(())
   }
 }

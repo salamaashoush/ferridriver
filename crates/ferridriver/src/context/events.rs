@@ -721,7 +721,7 @@ impl BrowserContext {
     }
     let ws_active = Arc::new(std::sync::atomic::AtomicBool::new(true));
     if let Err(err) = self
-      .route_web_socket(matcher, router.into_ws_handler(Arc::clone(&ws_active)))
+      .add_web_socket_route(matcher, router.into_ws_handler(Arc::clone(&ws_active)))
       .await
     {
       let _ = http_disp.dispose().await;
@@ -779,23 +779,50 @@ impl BrowserContext {
     Ok(())
   }
 
-  /// Playwright: `browserContext.routeWebSocket(url, handler)`. Intercepts
-  /// WebSocket connections matching `matcher` on every page in this
-  /// context — current AND future (the route is registered in the
-  /// per-context registry and re-applied by [`Self::new_page`], matching
-  /// Playwright's context-scoped interception patterns). Page-level
-  /// routes take precedence over context-level routes at socket
-  /// creation.
+  /// Playwright: `browserContext.routeWebSocket(url, handler)`. A `WebSocket` any page of the context opens
+  /// to a URL `matcher` takes goes to `handler`, which answers for the server
+  /// or connects to it. The page waits for the handler before the socket opens.
+  ///
+  /// ```ignore
+  /// context
+  ///   .route_web_socket("**/chat", |socket| async move {
+  ///     let answers = socket.clone();
+  ///     socket.on_message(move |_| {
+  ///       let answers = answers.clone();
+  ///       async move { answers.send("hello").await }
+  ///     });
+  ///   })
+  ///   .await?;
+  /// ```
+  ///
+  /// It holds for the pages open now and the ones opened later. A route of
+  /// the page itself comes first.
+  ///
+  /// # Errors
+  ///
+  /// As [`Self::add_web_socket_route`].
+  pub async fn route_web_socket<Fut: std::future::Future<Output = ()> + Send + 'static>(
+    &self,
+    matcher: impl Into<crate::url_matcher::UrlMatcher>,
+    handler: impl Fn(crate::web_socket_route::WebSocketRoute) -> Fut + Send + Sync + 'static,
+  ) -> Result<()> {
+    let handler = crate::web_socket_route::ws_handler(handler);
+    self.add_web_socket_route(matcher, handler).await
+  }
+
+  /// [`Self::route_web_socket`] for a handler already shared, as a binding
+  /// layer holds one.
   ///
   /// # Errors
   ///
   /// Returns an error if the context does not exist or installing the page
   /// mock / binding fails on any page.
-  pub async fn route_web_socket(
+  pub async fn add_web_socket_route(
     &self,
-    matcher: crate::url_matcher::UrlMatcher,
+    matcher: impl Into<crate::url_matcher::UrlMatcher>,
     handler: crate::web_socket_route::WsHandler,
   ) -> Result<()> {
+    let matcher = matcher.into();
     {
       let registry = self.state.read().await.context_ws_routes_handle();
       let mut guard = registry.write().await;

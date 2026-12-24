@@ -9,8 +9,40 @@ use super::{BrowserContext, bind_source};
 impl BrowserContext {
   // ── Exposed bindings / functions (apply to all pages) ───────────────────
 
-  /// Playwright: `browserContext.exposeBinding(name, callback)` from
-  /// `/tmp/playwright/packages/playwright-core/src/client/browserContext.ts:364`.
+  /// Playwright: `browserContext.exposeBinding(name, callback)`.
+  /// [`Self::expose_function`] with a callback that is also told where the
+  /// call came from.
+  ///
+  /// ```ignore
+  /// context
+  ///   .expose_binding("save", |source, (name,): (String,)| async move {
+  ///     let from = source.live_frame().map(|frame| frame.url());
+  ///     Ok::<_, std::convert::Infallible>(format!("{name} from {from:?}"))
+  ///   })
+  ///   .await?;
+  /// // in the page: await window.save("Ada")
+  /// ```
+  ///
+  /// # Errors
+  ///
+  /// As [`Self::add_binding`].
+  pub async fn expose_binding<A, R, E, Fut>(
+    &self,
+    name: &str,
+    binding: impl Fn(crate::events::BindingSource, A) -> Fut + Send + Sync + 'static,
+  ) -> Result<crate::disposable::Disposable>
+  where
+    A: serde::de::DeserializeOwned,
+    R: serde::Serialize,
+    E: std::fmt::Display,
+    Fut: std::future::Future<Output = std::result::Result<R, E>> + Send + 'static,
+  {
+    let binding = crate::events::exposed_binding(binding);
+    self.add_binding(name, binding).await
+  }
+
+  /// [`Self::expose_binding`] for a callback already shared that takes its
+  /// arguments as JSON, as a binding layer holds one.
   ///
   /// Registers `window[name]` on every page in this context (current +
   /// future). The page-side call routes back into `callback`, which
@@ -26,7 +58,7 @@ impl BrowserContext {
   ///
   /// Returns an error if the context does not exist or injection fails
   /// on any page.
-  pub async fn expose_binding(
+  pub async fn add_binding(
     &self,
     name: &str,
     callback: crate::events::ExposedBinding,
@@ -105,7 +137,7 @@ impl BrowserContext {
     callback: crate::events::ExposedFn,
   ) -> Result<crate::disposable::Disposable> {
     let binding: crate::events::ExposedBinding = Arc::new(move |_source, args| callback(args));
-    self.expose_binding(name, binding).await
+    self.add_binding(name, binding).await
   }
 
   /// Remove a previously exposed binding/function from the registry and

@@ -249,6 +249,11 @@ action_options!(crate::options::RouteOptions {
   num times: u32,
 });
 
+action_options!(crate::options::AddLocatorHandlerOptions {
+  num times: u32,
+  opt no_wait_after: bool,
+});
+
 action_options!(crate::options::GrantPermissionsOptions {
   opt origin: String,
 });

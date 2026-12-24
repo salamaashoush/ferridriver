@@ -1341,7 +1341,7 @@ crate::bindings::macros::qjs_impl! {
     let (matcher, rust_handler) = routing::prepare_ws_route(&ctx, vm, self.route_owner(), &url, handler)?;
     let inner = self.inner.clone();
     Ok(rquickjs::promise::Promised::from(async move {
-      inner.route_web_socket(matcher, rust_handler).await.into_js_with(&ctx)
+      inner.add_web_socket_route(matcher, rust_handler).await.into_js_with(&ctx)
     }))
   }
 
@@ -1987,7 +1987,7 @@ crate::bindings::macros::qjs_impl! {
     )?;
     let inner = self.inner.clone();
     Ok(rquickjs::promise::Promised::from(async move {
-      inner.expose_binding(&name, cb).await.into_js_with(&ctx)
+      inner.add_binding(&name, cb).await.into_js_with(&ctx)
     }))
   }
 

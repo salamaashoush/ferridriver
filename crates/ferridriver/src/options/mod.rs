@@ -737,6 +737,16 @@ impl From<(f64, f64)> for Point {
   }
 }
 
+/// Playwright: `page.addLocatorHandler(locator, handler, options?: { times?,
+/// noWaitAfter? })`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AddLocatorHandlerOptions {
+  /// How often the handler runs before it is removed. `None` is no limit.
+  pub times: Option<u32>,
+  /// Go on without waiting for the overlay to be hidden.
+  pub no_wait_after: Option<bool>,
+}
+
 /// Milliseconds accepted by action-builder timeout/delay setters. Converts
 /// from a bare integer (`u64`, `u32`, `i32` with negatives clamped to `0`) or
 /// a [`std::time::Duration`].

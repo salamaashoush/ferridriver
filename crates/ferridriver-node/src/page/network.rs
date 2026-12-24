@@ -68,7 +68,7 @@ impl Page {
     let inner = self.inner.clone();
     napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
       inner
-        .route_web_socket(matcher, rust_handler)
+        .add_web_socket_route(matcher, rust_handler)
         .await
         .map_err(crate::error::to_napi)
     })
@@ -182,9 +182,11 @@ impl Page {
     handler: napi::bindgen_prelude::Function<'_, Locator, LocatorHandlerReturn>,
     options: Option<AddLocatorHandlerOptions>,
   ) -> Result<()> {
-    let times = options.as_ref().and_then(|o| o.times);
-    let no_wait_after = options.as_ref().and_then(|o| o.no_wait_after).unwrap_or(false);
-    if times == Some(0) {
+    let options = options.map_or_default(|o| ferridriver::options::AddLocatorHandlerOptions {
+      times: o.times,
+      no_wait_after: o.no_wait_after,
+    });
+    if options.times == Some(0) {
       return Ok(());
     }
     let tsfn = handler
@@ -206,7 +208,7 @@ impl Page {
     });
     self
       .inner
-      .add_locator_handler(locator.core(), cb, times, no_wait_after)
+      .register_locator_handler(locator.core(), cb, options)
       .map_err(crate::error::to_napi)
   }
 

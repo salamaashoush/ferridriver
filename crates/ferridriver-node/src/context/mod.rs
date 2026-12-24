@@ -443,7 +443,7 @@ impl BrowserContext {
     let inner = self.inner.clone();
     napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
       inner
-        .route_web_socket(matcher, rust_handler)
+        .add_web_socket_route(matcher, rust_handler)
         .await
         .map_err(crate::error::to_napi)
     })
@@ -597,7 +597,7 @@ impl BrowserContext {
     let binding = crate::exposed::binding(env, callback, true)?;
     let inner = self.inner.clone();
     napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
-      let d = inner.expose_binding(&name, binding).await.into_napi()?;
+      let d = inner.add_binding(&name, binding).await.into_napi()?;
       Ok(crate::disposable::Disposable::wrap(d))
     })
     .build(&env)
@@ -620,7 +620,7 @@ impl BrowserContext {
     let binding = crate::exposed::binding(env, callback, false)?;
     let inner = self.inner.clone();
     napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
-      let d = inner.expose_binding(&name, binding).await.into_napi()?;
+      let d = inner.add_binding(&name, binding).await.into_napi()?;
       Ok(crate::disposable::Disposable::wrap(d))
     })
     .build(&env)

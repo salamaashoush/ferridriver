@@ -41,6 +41,11 @@ type MessageTsfn = ThreadsafeFunction<WsMessageArg, (), WsMessageArg, napi::Stat
 type CloseArgs = FnArgs<(Option<u32>, Option<String>)>;
 type CloseTsfn = ThreadsafeFunction<CloseArgs, (), CloseArgs, napi::Status, false, true, 0>;
 
+fn close_options(options: Option<WebSocketCloseOptions>) -> ferridriver::web_socket_route::WebSocketCloseOptions {
+  let (code, reason) = options.map_or((None, None), |o| (o.code, o.reason));
+  ferridriver::web_socket_route::WebSocketCloseOptions { code, reason }
+}
+
 fn to_ws_message(message: Either<String, Buffer>) -> WsMessage {
   match message {
     Either::A(s) => WsMessage::Text(s),
@@ -84,15 +89,14 @@ impl WebSocketRoute {
   /// Playwright: `webSocketRoute.close({ code?, reason? })`.
   #[napi]
   pub async fn close(&self, options: Option<WebSocketCloseOptions>) {
-    let (code, reason) = options.map_or((None, None), |o| (o.code, o.reason));
-    self.inner.close(code, reason).await;
+    self.inner.close_with(close_options(options)).await;
   }
 
   /// Playwright: `webSocketRoute.onMessage(handler)`.
   #[napi(ts_args_type = "handler: (message: string | Buffer) => void")]
   pub fn on_message(&self, handler: MessageTsfn) {
     let tsfn = Arc::new(handler);
-    self.inner.on_message(Arc::new(move |msg| {
+    self.inner.add_message_handler(Arc::new(move |msg| {
       tsfn.call(WsMessageArg(msg), ThreadsafeFunctionCallMode::NonBlocking);
     }));
   }
@@ -101,7 +105,7 @@ impl WebSocketRoute {
   #[napi(ts_args_type = "handler: (code: number | undefined, reason: string | undefined) => void")]
   pub fn on_close(&self, handler: CloseTsfn) {
     let tsfn = Arc::new(handler);
-    self.inner.on_close(Arc::new(move |code, reason| {
+    self.inner.add_close_handler(Arc::new(move |code, reason| {
       let arg: CloseArgs = (code, reason).into();
       tsfn.call(arg, ThreadsafeFunctionCallMode::NonBlocking);
     }));
@@ -139,15 +143,14 @@ impl WebSocketRouteServer {
   /// Close the upstream connection.
   #[napi]
   pub async fn close(&self, options: Option<WebSocketCloseOptions>) {
-    let (code, reason) = options.map_or((None, None), |o| (o.code, o.reason));
-    self.inner.close(code, reason).await;
+    self.inner.close_with(close_options(options)).await;
   }
 
   /// Server-side `onMessage(handler)`.
   #[napi(ts_args_type = "handler: (message: string | Buffer) => void")]
   pub fn on_message(&self, handler: MessageTsfn) {
     let tsfn = Arc::new(handler);
-    self.inner.on_message(Arc::new(move |msg| {
+    self.inner.add_message_handler(Arc::new(move |msg| {
       tsfn.call(WsMessageArg(msg), ThreadsafeFunctionCallMode::NonBlocking);
     }));
   }
@@ -156,7 +159,7 @@ impl WebSocketRouteServer {
   #[napi(ts_args_type = "handler: (code: number | undefined, reason: string | undefined) => void")]
   pub fn on_close(&self, handler: CloseTsfn) {
     let tsfn = Arc::new(handler);
-    self.inner.on_close(Arc::new(move |code, reason| {
+    self.inner.add_close_handler(Arc::new(move |code, reason| {
       let arg: CloseArgs = (code, reason).into();
       tsfn.call(arg, ThreadsafeFunctionCallMode::NonBlocking);
     }));

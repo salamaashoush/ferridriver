@@ -419,6 +419,27 @@ page.expose_function("add", |(a, b): (f64, f64)| async move { Ok::<_, FerriError
     .await?;
 ```
 
+`expose_binding` is the same with the page and frame the call came from. A
+`WebSocket` is answered in the test the same way, and an overlay that gets in
+the way of an action is dealt with when it does:
+
+```rust
+page.route_web_socket("**/chat", |socket| async move {
+    let answers = socket.clone();
+    socket.on_message(move |message| {
+        let answers = answers.clone();
+        async move { answers.send(message).await }
+    });
+})
+.await?;
+
+page.add_locator_handler(&page.get_by_text("Subscribe?"), |overlay| async move {
+    overlay.get_by_role("button").name("No thanks").click().await
+})
+.times(1)
+.await?;
+```
+
 ## Assertions
 
 `expect()` gives auto-retrying, Playwright-scheduled assertions. Subjects are

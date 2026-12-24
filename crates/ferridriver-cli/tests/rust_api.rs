@@ -9,6 +9,7 @@ use anyhow::{Context as _, ensure};
 use ferridriver::JSHandle;
 use ferridriver::backend::CookieData;
 use ferridriver::prelude::*;
+use ferridriver::web_socket_route::WsMessage;
 
 const ORIGIN: &str = "http://rust-api.test";
 
@@ -73,6 +74,97 @@ async fn events(page: &Page) -> anyhow::Result<()> {
   });
   let named: String = page.evaluate("() => prompt('Who?')").await?;
   ensure!(named == "Ada", "the prompt was answered {named:?}");
+  Ok(())
+}
+
+/// Handlers written as closures: for a `WebSocket`, a call from the page and
+/// an overlay in the way.
+async fn handlers(context: &BrowserContext) -> anyhow::Result<()> {
+  let page = context.new_page().await?;
+  let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+  page
+    .route_web_socket("**/chat", move |socket| {
+      let tell = tell.clone();
+      async move {
+        let answers = socket.clone();
+        socket.on_message(move |message| {
+          let answers = answers.clone();
+          async move {
+            // The first answer takes longest, and still comes first.
+            let WsMessage::Text(text) = message else { return };
+            if text == "slow" {
+              tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            answers.send(format!("re: {text}")).await;
+            if text == "bye" {
+              answers.close_with((4001, "done")).await;
+            }
+          }
+        });
+        socket.on_close(move |code, _| {
+          let _ = tell.send(code);
+          async {}
+        });
+        socket.send("welcome").await;
+      }
+    })
+    .await?;
+  page.goto(&format!("{ORIGIN}/")).await?;
+  let heard: Vec<String> = page
+    .evaluate(
+      "() => new Promise(done => {
+        const heard = [];
+        const socket = new WebSocket('ws://rust-api.test/chat');
+        socket.onopen = () => ['slow', 'fast', 'bye'].forEach(text => socket.send(text));
+        socket.onmessage = message => heard.push(message.data);
+        socket.onclose = event => done([...heard, `${event.code} ${event.reason}`]);
+      })",
+    )
+    .await?;
+  ensure!(
+    heard == ["welcome", "re: slow", "re: fast", "re: bye", "4001 done"],
+    "{heard:?}"
+  );
+  page
+    .evaluate::<()>(
+      "() => { const socket = new WebSocket('ws://rust-api.test/chat'); socket.onopen = () => socket.close(4002); }",
+    )
+    .await?;
+  let codes = tokio::time::timeout(Duration::from_millis(WAIT), async {
+    [told.recv().await, told.recv().await]
+  });
+  let codes = codes.await?;
+  ensure!(codes == [Some(Some(4001)), Some(Some(4002))], "{codes:?}");
+
+  page
+    .expose_binding("whoami", |source, (name,): (String,)| async move {
+      let page = source.live_page().ok_or("no page")?;
+      Ok::<_, &str>(format!("{name} at {}", page.url()))
+    })
+    .await?;
+  let told: String = page.evaluate("() => window.whoami('Ada')").await?;
+  ensure!(told == format!("Ada at {ORIGIN}/"), "{told:?}");
+
+  page
+    .set_content(
+      "<style>#ad { position: fixed; inset: 0 }</style><button onclick='window.clicks = (window.clicks ?? 0) + 1'>Go</button>
+      <div id=ad hidden onclick='this.hidden = true; window.adsClosed = (window.adsClosed ?? 0) + 1'>ad</div>",
+    )
+    .await?;
+  page
+    .add_locator_handler(&page.locator("#ad"), |ad| async move { ad.click().await })
+    .times(1)
+    .await?;
+  for expected in [Some(1), None] {
+    page
+      .evaluate::<()>("() => { document.querySelector('#ad').hidden = false }")
+      .await?;
+    let clicked = page.click("button").timeout(1_500).await;
+    ensure!(clicked.is_ok() == expected.is_some(), "{clicked:?}");
+  }
+  let counts: (u32, u32) = page.evaluate("() => [window.clicks, window.adsClosed]").await?;
+  ensure!(counts == (1, 1), "{counts:?}");
+  page.close().await?;
   Ok(())
 }
 
@@ -404,6 +496,7 @@ async fn drives(browser: BrowserType) -> anyhow::Result<()> {
   values(&context, &page).await.context("values")?;
   page_functions(&page).await.context("page functions")?;
   waits(&page).await.context("waits")?;
+  handlers(&context).await.context("handlers")?;
   expectations(&browser, &context).await.context("expectations")?;
   browser.close().await?;
   Ok(())

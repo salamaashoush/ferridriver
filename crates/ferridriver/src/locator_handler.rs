@@ -18,11 +18,77 @@ use std::sync::Mutex;
 
 use crate::error::Result;
 use crate::locator::Locator;
+use crate::options::AddLocatorHandlerOptions;
 
 /// Callback invoked when a registered handler's locator becomes visible.
 /// Receives a [`Locator`] bound to the handler's selector (matching
 /// Playwright's `handler(locator)` signature).
 pub type LocatorHandlerFn = Arc<dyn Fn(Locator) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync>;
+
+impl crate::page::Page {
+  /// Playwright: `page.addLocatorHandler(locator, handler, options?: {
+  /// times?, noWaitAfter? })`. `handler` runs whenever `locator`, an overlay
+  /// for one, is visible as something on the page is about to be acted on.
+  /// The action goes on once the overlay is hidden.
+  ///
+  /// ```ignore
+  /// page
+  ///   .add_locator_handler(&page.get_by_text("Subscribe?"), |overlay| async move {
+  ///     overlay.get_by_role("button").name("No thanks").click().await
+  ///   })
+  ///   .times(1)
+  ///   .await?;
+  /// ```
+  ///
+  /// # Errors
+  ///
+  /// As [`Self::register_locator_handler`].
+  #[track_caller]
+  pub fn add_locator_handler<Fut: Future<Output = Result<()>> + Send + 'static>(
+    &self,
+    locator: &Locator,
+    handler: impl Fn(Locator) -> Fut + Send + Sync + 'static,
+  ) -> crate::action::Action<'_, AddLocatorHandlerOptions, ()> {
+    let locator = locator.clone();
+    crate::action::Action::new(move |options| {
+      let handler: LocatorHandlerFn = Arc::new(move |overlay| Box::pin(handler(overlay)));
+      Box::pin(async move { self.register_locator_handler(&locator, handler, options) })
+    })
+  }
+
+  /// [`Self::add_locator_handler`] for a handler already shared, as a binding
+  /// layer holds one. `times: Some(0)` registers nothing.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if `locator` is not of this page's main frame, or its
+  /// selector does not parse.
+  pub fn register_locator_handler(
+    &self,
+    locator: &Locator,
+    handler: LocatorHandlerFn,
+    options: AddLocatorHandlerOptions,
+  ) -> Result<()> {
+    if !locator.frame.is_main_frame() {
+      return Err(crate::error::FerriError::protocol(
+        "addLocatorHandler",
+        "Locator must belong to the main frame of this page",
+      ));
+    }
+    let selector = locator.query_selector()?.into_owned();
+    self.locator_handlers().register(selector, handler, options);
+    Ok(())
+  }
+
+  /// Playwright: `page.removeLocatorHandler(locator)`: every handler added
+  /// for `locator`.
+  pub fn remove_locator_handler(&self, locator: &Locator) {
+    // A selector that does not parse was never registered.
+    if let Ok(selector) = locator.query_selector() {
+      self.locator_handlers().remove_by_selector(&selector);
+    }
+  }
+}
 
 struct LocatorHandlerEntry {
   uid: u64,
@@ -60,9 +126,9 @@ impl LocatorHandlerRegistry {
     &self,
     selector: String,
     callback: LocatorHandlerFn,
-    times: Option<u32>,
-    no_wait_after: bool,
+    options: AddLocatorHandlerOptions,
   ) -> Option<u64> {
+    let AddLocatorHandlerOptions { times, no_wait_after } = options;
     if times == Some(0) {
       return None;
     }
@@ -74,7 +140,7 @@ impl LocatorHandlerRegistry {
       selector,
       callback,
       times,
-      no_wait_after,
+      no_wait_after: no_wait_after == Some(true),
     });
     Some(uid)
   }

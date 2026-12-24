@@ -36,48 +36,6 @@ impl Page {
     &self.shared.locator_handlers
   }
 
-  /// Register a handler that runs when `locator` becomes visible during an
-  /// actionability wait. Mirrors Playwright
-  /// `page.addLocatorHandler(locator, handler, options?: { times?, noWaitAfter? })`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/page.ts:397`).
-  ///
-  /// The handler must belong to the main frame of this page. `times: Some(0)`
-  /// registers nothing. When `times` runs out the handler auto-removes.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`crate::error::FerriError`] if `locator` is not bound to this
-  /// page's main frame.
-  pub fn add_locator_handler(
-    &self,
-    locator: &Locator,
-    handler: crate::locator_handler::LocatorHandlerFn,
-    times: Option<u32>,
-    no_wait_after: bool,
-  ) -> Result<()> {
-    if !locator.frame.is_main_frame() {
-      return Err(crate::error::FerriError::protocol(
-        "addLocatorHandler",
-        "Locator must belong to the main frame of this page",
-      ));
-    }
-    self
-      .shared
-      .locator_handlers
-      .register(locator.query_selector()?.into_owned(), handler, times, no_wait_after);
-    Ok(())
-  }
-
-  /// Remove all handlers registered for `locator`. Mirrors Playwright
-  /// `page.removeLocatorHandler(locator)`
-  /// (`/tmp/playwright/packages/playwright-core/src/client/page.ts:423`).
-  pub fn remove_locator_handler(&self, locator: &Locator) {
-    // A selector that does not parse was never registered.
-    if let Ok(selector) = locator.query_selector() {
-      self.shared.locator_handlers.remove_by_selector(&selector);
-    }
-  }
-
   #[must_use]
   pub fn get_by_role(
     &self,

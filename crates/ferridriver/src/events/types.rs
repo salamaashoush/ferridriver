@@ -209,6 +209,26 @@ pub type ExposedFnFuture = Pin<Box<dyn Future<Output = Result<BindingReturn, Str
 /// dispatch must `await` this before resolving the page binding.
 pub type ExposedFn = Arc<dyn Fn(Vec<serde_json::Value>) -> ExposedFnFuture + Send + Sync>;
 
+/// What the page passed, read as `A`, a tuple.
+fn arguments<A: serde::de::DeserializeOwned>(passed: Vec<serde_json::Value>) -> Result<A, String> {
+  serde_json::from_value(serde_json::Value::Array(passed))
+    .map_err(|error| format!("the arguments are not what the function takes: {error}"))
+}
+
+/// What `answer` comes to, sent back to the page.
+fn sent_back<R, E, Fut>(answer: Result<Fut, String>) -> ExposedFnFuture
+where
+  R: serde::Serialize,
+  E: std::fmt::Display,
+  Fut: Future<Output = Result<R, E>> + Send + 'static,
+{
+  Box::pin(async move {
+    let answer = answer?.await.map_err(|error| error.to_string())?;
+    let answer = serde_json::to_value(answer).map_err(|error| error.to_string())?;
+    Ok(answer.into())
+  })
+}
+
 /// `function` as the page calls it: its arguments read as `A`, a tuple, and
 /// its answer or error sent back.
 pub(crate) fn exposed<A, R, E, Fut>(function: impl Fn(A) -> Fut + Send + Sync + 'static) -> ExposedFn
@@ -218,15 +238,20 @@ where
   E: std::fmt::Display,
   Fut: Future<Output = Result<R, E>> + Send + 'static,
 {
-  Arc::new(move |arguments| {
-    let answer = serde_json::from_value(serde_json::Value::Array(arguments)).map(&function);
-    Box::pin(async move {
-      let answer = answer.map_err(|error| format!("the arguments are not what the function takes: {error}"))?;
-      let answer = answer.await.map_err(|error| error.to_string())?;
-      let answer = serde_json::to_value(answer).map_err(|error| error.to_string())?;
-      Ok(answer.into())
-    })
-  })
+  Arc::new(move |passed| sent_back(arguments(passed).map(&function)))
+}
+
+/// [`exposed`] for a function that is told where the call came from.
+pub(crate) fn exposed_binding<A, R, E, Fut>(
+  function: impl Fn(BindingSource, A) -> Fut + Send + Sync + 'static,
+) -> ExposedBinding
+where
+  A: serde::de::DeserializeOwned,
+  R: serde::Serialize,
+  E: std::fmt::Display,
+  Fut: Future<Output = Result<R, E>> + Send + 'static,
+{
+  Arc::new(move |source, passed| sent_back(arguments(passed).map(|passed| function(source, passed))))
 }
 
 /// The `source` Playwright passes as the first argument to an

@@ -28,11 +28,11 @@ pub use expect::ExpectEvent;
 pub(crate) use expect::expect_events;
 pub use wait::EventWait;
 
-pub(crate) use types::exposed;
 pub use types::{
   BindingReturn, BindingSource, BrowserEvent, BrowserEventEmitter, ContextEvent, ContextEventEmitter, ExposedBinding,
   ExposedFn, ExposedFnFuture, ListenerId, PageEvent, event_name_matches,
 };
+pub(crate) use types::{exposed, exposed_binding};
 
 /// Receive the next value from a broadcast receiver, surviving
 /// `Lagged`. A lapped receiver loses the dropped events but keeps the
