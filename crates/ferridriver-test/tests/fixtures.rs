@@ -10,6 +10,8 @@ use std::sync::Arc;
 use ferridriver_test::fixture::{FixturePool, FixtureScope};
 use ferridriver_test::prelude::*;
 
+ferridriver_test::inventory::submit!(ferridriver_test::app::WithoutHarness);
+
 /// A plain data fixture — no browser needed.
 #[expect(
   clippy::unnecessary_wraps,

@@ -142,6 +142,40 @@ pub fn collect_rust_fixtures() -> rustc_hash::FxHashMap<String, crate::fixture::
   defs
 }
 
+/// Refuse a `#[ferritest]` of `plan` that takes a fixture which is not one of
+/// `known`, before anything runs.
+///
+/// # Errors
+///
+/// The test and the fixture, with the fixtures there are.
+pub(crate) fn check_requested_fixtures(
+  plan: &TestPlan,
+  known: &std::collections::BTreeSet<&str>,
+) -> Result<(), String> {
+  let selected = |reg: &TestRegistration| {
+    let mut tests = plan.suites.iter().flat_map(|suite| &suite.tests);
+    tests.any(|test| {
+      test.id.file == reg.file && test.id.name == reg.name && test.id.line == usize::try_from(reg.line).ok()
+    })
+  };
+  for reg in inventory::iter::<TestRegistration> {
+    let unknown = reg.fixture_requests.iter().find(|name| !known.contains(**name));
+    if let Some(unknown) = unknown
+      && selected(reg)
+    {
+      let known: Vec<&str> = known.iter().copied().collect();
+      return Err(format!(
+        "test '{}' ({}:{}) takes a fixture '{unknown}', and there is none of that name. There are: {}",
+        reg.name,
+        reg.file,
+        reg.line,
+        known.join(", ")
+      ));
+    }
+  }
+  Ok(())
+}
+
 /// Refuse two `#[fixture]` functions of one name: a parameter names its
 /// fixture and nothing else, so only one of them could ever be meant.
 ///

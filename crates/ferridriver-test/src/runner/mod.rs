@@ -1001,7 +1001,7 @@ impl TestRunner {
     // Custom `#[fixture]` definitions, collected once and seeded into every
     // worker's fixture pool so tests can resolve them via `ctx.get`.
     let custom_fixtures = crate::discovery::collect_rust_fixtures();
-    if let Err(summary) = self.check_fixtures(&custom_fixtures, &event_bus, total_tests) {
+    if let Err(summary) = self.check_fixtures(&plan, &custom_fixtures, &event_bus) {
       return summary;
     }
 
@@ -1236,13 +1236,15 @@ impl TestRunner {
   /// # Errors
   ///
   /// Returns the summary of a run that cannot start: a browser selection
-  /// the built-in fixtures reject, or fixtures that do not form a DAG.
+  /// the built-in fixtures reject, fixtures that do not form a DAG, or a
+  /// test that takes one there is not.
   fn check_fixtures(
     &self,
+    plan: &TestPlan,
     custom_fixtures: &FxHashMap<String, crate::fixture::FixtureDef>,
     event_bus: &EventBus,
-    total_tests: usize,
   ) -> Result<(), ExecuteSummary> {
+    let total_tests = plan.total_tests;
     let mut fixture_defs = match builtin_fixtures(&self.config.browser) {
       Ok(definitions) => definitions,
       Err(error) => {
@@ -1260,8 +1262,14 @@ impl TestRunner {
       fixture_defs.insert(name.clone(), def.clone());
     }
     let seeded_names: Vec<String> = self.seeded_global_fixtures.keys().cloned().collect();
-    let valid =
-      crate::discovery::check_fixture_names().and_then(|()| validate_dag_with_globals(&fixture_defs, &seeded_names));
+    let valid = crate::discovery::check_fixture_names()
+      .and_then(|()| validate_dag_with_globals(&fixture_defs, &seeded_names))
+      .and_then(|()| {
+        let mut known: std::collections::BTreeSet<&str> = fixture_defs.keys().map(String::as_str).collect();
+        known.extend(crate::fixture::INJECTED_FIXTURES.iter().map(|(name, _)| *name));
+        known.extend(seeded_names.iter().map(String::as_str));
+        crate::discovery::check_requested_fixtures(plan, &known)
+      });
     if let Err(e) = valid {
       tracing::error!(target: "ferridriver::fixture", "fixture DAG error: {e}");
       // Nothing has run yet; without this the run exits non-zero with

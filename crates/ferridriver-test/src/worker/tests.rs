@@ -806,3 +806,31 @@ mocks:
     "close() must dispose mounted mock routes"
   );
 }
+
+#[test]
+fn a_panic_shows_the_frames_of_the_test_alone() {
+  let backtrace = "   0: std::backtrace::Backtrace::force_capture
+             at /rustc/abc/library/std/src/backtrace.rs:312:9
+   1: ferridriver_test::worker::artifacts::install_panic_capture::{{closure}}
+             at /home/me/.cargo/registry/src/x/ferridriver-test-0.9.0/src/worker/artifacts.rs:590:25
+   2: core::panicking::panic_fmt
+             at /rustc/abc/library/core/src/panicking.rs:75:14
+   3: e2e::cart::total
+             at ./tests/e2e.rs:12:3
+   4: e2e::cart::adds::{{closure}}
+             at ./tests/e2e.rs:20:5
+   5: e2e::cart::adds::{{closure}}::{{closure}}
+             at ./tests/e2e.rs:20:5
+   6: <core::pin::Pin<P> as core::future::future::Future>::poll
+             at /rustc/abc/library/core/src/future/future.rs:124:9
+   7: e2e::main
+             at ./tests/e2e.rs:40:1
+   8: __pthread_start";
+  assert_eq!(
+    super::artifacts::own_frames(backtrace),
+    "  e2e::cart::total
+             at ./tests/e2e.rs:12:3
+  e2e::cart::adds::{{closure}}
+             at ./tests/e2e.rs:20:5"
+  );
+}

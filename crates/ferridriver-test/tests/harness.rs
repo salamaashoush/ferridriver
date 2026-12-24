@@ -31,6 +31,16 @@ mod suite {
     println!("ran ignored");
   }
 
+  #[ferritest]
+  async fn panics() {
+    assert_eq!(1 + 1, 3, "arithmetic");
+  }
+
+  #[ferritest]
+  async fn lost(nobody: &String) {
+    println!("ran lost with {nobody}");
+  }
+
   #[ferritest_suite(mode = "serial")]
   mod cart {
     use ferridriver_test::prelude::*;
@@ -140,7 +150,9 @@ mod checks {
         "suite::ignored",
         "suite::locked::first",
         "suite::locked::second",
+        "suite::lost",
         "suite::not_on_webkit",
+        "suite::panics",
         "suite::plain"
       ]
     );
@@ -214,6 +226,29 @@ mod checks {
     }
   }
 
+  fn a_panic_is_shown_with_the_frames_of_the_test(cwd: &Path) {
+    let output = run(cwd, &["--exact", "suite::panics"]);
+    let text = format!("{}{}", stdout(&output), String::from_utf8_lossy(&output.stderr));
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("arithmetic") && text.contains("harness.rs:"), "{text}");
+    for foreign in ["library/core", "library/std", "tokio::", "ferridriver_test::worker"] {
+      assert!(!text.contains(foreign), "{foreign}: {text}");
+    }
+  }
+
+  fn an_unknown_fixture_is_refused_before_anything_runs(cwd: &Path) {
+    let output = run(cwd, &["suite::lost", "suite::plain", "--nocapture"]);
+    let text = format!("{}{}", stdout(&output), String::from_utf8_lossy(&output.stderr));
+    assert!(!output.status.success(), "{text}");
+    assert!(
+      text.contains("test 'lost'")
+        && text.contains("takes a fixture 'nobody'")
+        && text.contains("There are: browser, context, page, request, test_info"),
+      "{text}"
+    );
+    assert!(!text.contains("ran plain"), "{text}");
+  }
+
   type Check = fn(&Path);
 
   pub(crate) fn run_all() -> ExitCode {
@@ -224,13 +259,15 @@ mod checks {
       }
       return ExitCode::SUCCESS;
     }
-    let checks: [(&str, Check); 6] = [
+    let checks: [(&str, Check); 8] = [
       ("listing", the_listing_names_what_a_process_can_run_alone),
       ("conditional skip", a_conditional_skip_is_ignored_on_its_browser_alone),
       ("run alone", every_listed_name_runs_alone),
       ("locks", a_named_lock_holds_across_processes),
       ("served", an_app_server_runs_only_around_tests),
       ("server failure", an_app_server_that_stops_or_never_starts_fails_the_run),
+      ("panic", a_panic_is_shown_with_the_frames_of_the_test),
+      ("unknown fixture", an_unknown_fixture_is_refused_before_anything_runs),
     ];
     for (name, check) in checks {
       println!("check: {name}");

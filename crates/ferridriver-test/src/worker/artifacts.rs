@@ -588,7 +588,8 @@ pub(super) fn install_panic_capture() {
           |l| format!("{}:{}:{}", l.file(), l.line(), l.column()),
         );
         let backtrace = std::backtrace::Backtrace::force_capture();
-        LAST_PANIC_STACK.with(|cell| *cell.borrow_mut() = Some(format!("at {location}\n{backtrace}")));
+        LAST_PANIC_STACK
+          .with(|cell| *cell.borrow_mut() = Some(format!("at {location}\n{}", own_frames(&backtrace.to_string()))));
       } else {
         previous(info);
       }
@@ -613,6 +614,43 @@ where
       Err((message, stack))
     },
   }
+}
+
+/// The frames of `backtrace` that are the user's: not those of the runner,
+/// of a dependency or of the standard library, which are the same for every
+/// panic and bury the one that matters.
+pub(super) fn own_frames(backtrace: &str) -> String {
+  const FOREIGN_CODE: [&str; 8] = [
+    "std::",
+    "core::",
+    "alloc::",
+    "tokio::",
+    "futures",
+    "ferridriver::",
+    "ferridriver_test::",
+    "ferridriver_expect::",
+  ];
+  const FOREIGN_FILES: [&str; 3] = ["/rustc/", "/.cargo/registry/", "/.cargo/git/"];
+  let mut own = String::new();
+  let mut lines = backtrace.lines().peekable();
+  while let Some(line) = lines.next() {
+    let Some(place) = lines.next_if(|next| next.trim_start().starts_with("at ")) else {
+      continue;
+    };
+    let symbol = line.split_once(": ").map_or(line, |(_, symbol)| symbol);
+    let code = symbol.trim_start_matches(['<', '&']);
+    let foreign = FOREIGN_CODE.iter().any(|root| code.starts_with(root))
+      || FOREIGN_FILES.iter().any(|root| place.contains(root))
+      || place.contains("/library/")
+      || symbol.ends_with("::main");
+    if !foreign && !own.ends_with(place) {
+      if !own.is_empty() {
+        own.push('\n');
+      }
+      own.push_str(&format!("  {}\n{place}", symbol.trim()));
+    }
+  }
+  own
 }
 
 /// Await a test, fixture, or hook future, converting a panic (`assert!`,

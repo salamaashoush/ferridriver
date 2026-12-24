@@ -152,7 +152,9 @@ pub fn ferritest(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
   };
 
+  let needs_main = needs_main(fn_name);
   let expanded = quote! {
+    #needs_main
     #(#attrs)*
     #vis async fn #fn_name(__pool: ::ferridriver_test::fixture::FixturePool) -> ::std::result::Result<(), ::ferridriver_test::model::TestFailure> {
       #fn_body
@@ -177,6 +179,21 @@ pub fn ferritest(attr: TokenStream, item: TokenStream) -> TokenStream {
   };
 
   expanded.into()
+}
+
+/// A `#[test]` that only the default harness compiles, where it stands in for
+/// a test that harness does not see: a file without `main!()` would report 0
+/// tests and pass.
+fn needs_main(fn_name: &syn::Ident) -> proc_macro2::TokenStream {
+  let guard = quote::format_ident!("{}_needs_ferridriver_main", fn_name);
+  let name = fn_name.to_string();
+  quote! {
+    #[cfg(test)]
+    #[test]
+    fn #guard() -> ::std::result::Result<(), ::ferridriver_test::app::DefaultHarness> {
+      ::ferridriver_test::app::DefaultHarness::without_main(#name, ::core::file!(), ::core::module_path!())
+    }
+  }
 }
 
 /// `#[ferritest_each(data = [("a", 1), ("b", 2)])]` — parameterized test macro.
@@ -280,7 +297,9 @@ pub fn ferritest_each(attr: TokenStream, item: TokenStream) -> TokenStream {
     quote! {}
   };
 
+  let needs_main = needs_main(fn_name);
   let expanded = quote! {
+    #needs_main
     #(#attrs)*
     #vis async fn #fn_name(
       __pool: ::ferridriver_test::fixture::FixturePool,

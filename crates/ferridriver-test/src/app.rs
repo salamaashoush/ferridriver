@@ -546,6 +546,35 @@ impl DefaultHarness {
   }
 }
 
+impl DefaultHarness {
+  /// For a `#[ferritest]` in the target `crate_name` whose file has no
+  /// harness of its own.
+  ///
+  /// # Errors
+  ///
+  /// Unless the file said that it means to be without one.
+  pub fn without_main(test: &str, file: &str, crate_name: &str) -> Result<(), Self> {
+    if inventory::iter::<WithoutHarness>.into_iter().next().is_some() {
+      return Ok(());
+    }
+    let root = crate_name.split("::").next().unwrap_or(crate_name);
+    Err(Self {
+      message: format!(
+        "`{test}` did not run: a #[ferritest] runs in the harness of `ferridriver_test::main!();`, which belongs at \
+         the end of the test target's root file. {}",
+        Self::new("ferridriver_test::main!", file, root).message
+      ),
+    })
+  }
+}
+
+/// What a file says that looks at its `#[ferritest]` functions rather than
+/// running them.
+#[doc(hidden)]
+pub struct WithoutHarness;
+
+inventory::collect!(WithoutHarness);
+
 /// The message as it is: the default harness prints a test's error with
 /// `Debug`.
 impl std::fmt::Debug for DefaultHarness {
@@ -639,5 +668,18 @@ mod tests {
     assert_eq!(harness.base_url.as_deref(), Some("http://127.0.0.1:9999"));
     assert!(harness.seeded_fixtures.contains_key("greeting"));
     assert!(harness.seeded_fixtures.contains_key("count"));
+  }
+
+  #[test]
+  fn a_test_file_without_main_says_so() {
+    let refused = DefaultHarness::without_main("adds", "tests/shop-cart.rs", "shop_cart::cart").unwrap_err();
+    let message = format!("{refused:?}");
+    for part in [
+      "`adds` did not run",
+      "ferridriver_test::main!();",
+      "name = \"shop-cart\"\nharness = false",
+    ] {
+      assert!(message.contains(part), "{message}");
+    }
   }
 }

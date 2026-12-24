@@ -768,7 +768,7 @@ fn slots_of(defs: &FxHashMap<String, FixtureDef>) -> Vec<crate::fixture_graph::F
 /// [`FixtureDef`] in [`builtin_fixtures`], at the scope each lives in, so
 /// a `#[fixture]` may depend on them and the scope rule still holds (a
 /// worker fixture cannot take `request` or `test_info`).
-const INJECTED_FIXTURES: &[(&str, FixtureScope)] =
+pub(crate) const INJECTED_FIXTURES: &[(&str, FixtureScope)] =
   &[("request", FixtureScope::Test), ("test_info", FixtureScope::Test)];
 
 /// Validate that fixture definitions form a DAG (no cycles) and that no

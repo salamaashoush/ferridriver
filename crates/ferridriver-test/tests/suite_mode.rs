@@ -9,6 +9,8 @@ use ferridriver_test::discovery::collect_rust_tests;
 use ferridriver_test::model::SuiteMode;
 use ferridriver_test::prelude::*;
 
+ferridriver_test::inventory::submit!(ferridriver_test::app::WithoutHarness);
+
 #[ferritest_suite(mode = "serial")]
 mod serial_suite {
   use ferridriver_test::prelude::*;
