@@ -47,7 +47,7 @@ impl Serialize for NotAnArgument {
 }
 
 /// Passes the object the handle points at, anywhere inside the argument of
-/// a page function: `.arg(&(&handle, 3))`. Serializing it to anything else,
+/// a page function: `.arg((&handle, 3))`. Serializing it to anything else,
 /// `serde_json::json!` included, is an error.
 impl Serialize for JSHandle {
   fn serialize<S: ser::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
@@ -625,6 +625,11 @@ macro_rules! read_integer {
 impl<'de> de::Deserializer<'de> for Reader<'_, '_> {
   type Error = Error;
 
+  /// `()` asks for nothing, so whatever there is will do.
+  fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, Error> {
+    visitor.visit_unit()
+  }
+
   fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, Error> {
     use SerializedValue as S;
     let this = self.resolved()?;
@@ -738,7 +743,7 @@ impl<'de> de::Deserializer<'de> for Reader<'_, '_> {
   }
 
   serde::forward_to_deserialize_any! {
-    bool i8 i16 i32 u8 u16 u32 char unit unit_struct tuple tuple_struct map struct identifier
+    bool i8 i16 i32 u8 u16 u32 char unit_struct tuple tuple_struct map struct identifier
   }
 }
 
@@ -1008,10 +1013,7 @@ mod tests {
       refused::<Vec<Option<String>>>(&SerializedValue::number(4.0)),
       "the result 4 does not fit Vec<Option<String>>: invalid type: integer `4`, expected a sequence"
     );
-    assert_eq!(
-      refused::<()>(&SerializedValue::boolean(true)),
-      "the result true does not fit (): invalid type: boolean `true`, expected unit"
-    );
+    assert!(result_to_serde::<()>(&SerializedValue::boolean(true)).is_ok());
     let error = SerializedValue::Error(ErrorValue {
       m: "no".into(),
       n: "TypeError".into(),

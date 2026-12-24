@@ -263,3 +263,19 @@ pub(crate) async fn references(context: &BrowserContext) -> anyhow::Result<()> {
   page.close().await?;
   Ok(())
 }
+
+/// `()` is the answer of a script nobody asks anything of.
+pub(crate) async fn nothing(page: &Page) -> anyhow::Result<()> {
+  for source in [
+    "() => 3",
+    "() => ({ a: [1] })",
+    "() => 'text'",
+    "() => window.told = 7",
+    "() => {}",
+  ] {
+    page.evaluate::<()>(source).await?;
+  }
+  ensure!(page.evaluate::<u8>("() => window.told").await? == 7);
+  ensure!(page.evaluate::<u8>("() => 'text'").await.is_err());
+  Ok(())
+}

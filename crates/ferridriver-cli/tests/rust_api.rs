@@ -898,6 +898,7 @@ async fn drives(browser: BrowserType) -> anyhow::Result<()> {
     .await
     .context("conversions")?;
   Box::pin(ergonomics::references(&context)).await.context("references")?;
+  Box::pin(ergonomics::nothing(&page)).await.context("nothing")?;
   browser.close().await?;
   Ok(())
 }
