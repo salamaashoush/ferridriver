@@ -627,7 +627,7 @@ impl<E: EmitterEvent> Emitter<E> {
     let payload: fn(E) -> Option<K::Payload> = K::payload;
     Arc::new(move |event| {
       if let Some(payload) = payload(event) {
-        listener(payload).finish("listener");
+        listener(payload).finish("listener", |_| {});
       }
     })
   }

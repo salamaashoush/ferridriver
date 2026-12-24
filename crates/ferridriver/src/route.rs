@@ -517,6 +517,64 @@ pub struct Route {
   client: Option<crate::http_client::HttpClient>,
   net_guard: Option<crate::http_client::NetGuard>,
   fail_closed: bool,
+  undecided: Option<std::sync::Arc<Undecided>>,
+}
+
+/// Holds a request whose route was dropped without a decision until the
+/// handler is done: one that failed must not let the request out.
+#[derive(Default)]
+struct Undecided(std::sync::Mutex<Handling>);
+
+enum Handling {
+  Running(Option<tokio::sync::oneshot::Sender<RouteAction>>),
+  Done,
+}
+
+impl Default for Handling {
+  fn default() -> Self {
+    Self::Running(None)
+  }
+}
+
+impl Undecided {
+  fn dropped(&self, request: tokio::sync::oneshot::Sender<RouteAction>) {
+    let mut handling = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match &mut *handling {
+      Handling::Running(held) => *held = Some(request),
+      Handling::Done => {
+        let _ = request.send(RouteAction::go());
+      },
+    }
+  }
+
+  fn done(&self, failed: bool) {
+    let mut handling = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Handling::Running(Some(request)) = std::mem::replace(&mut *handling, Handling::Done) {
+      let _ = request.send(if failed {
+        AbortReason::Failed.into()
+      } else {
+        RouteAction::go()
+      });
+    }
+  }
+}
+
+/// A handler that panicked is never done.
+impl Drop for Undecided {
+  fn drop(&mut self) {
+    self.done(true);
+  }
+}
+
+/// A closure given to `route` as the handler of a registration.
+pub(crate) fn handler<R: crate::handler::Reply<M>, M>(
+  handler: impl Fn(Route) -> R + Send + Sync + 'static,
+) -> RouteHandler {
+  std::sync::Arc::new(move |mut route| {
+    let undecided = std::sync::Arc::new(Undecided::default());
+    route.undecided = Some(std::sync::Arc::clone(&undecided));
+    handler(route).finish("route", move |failed| undecided.done(failed));
+  })
 }
 
 impl std::fmt::Debug for Route {
@@ -538,6 +596,7 @@ impl Route {
       client: None,
       net_guard: None,
       fail_closed: false,
+      undecided: None,
     }
   }
 
@@ -555,6 +614,7 @@ impl Route {
       client: None,
       net_guard: None,
       fail_closed: true,
+      undecided: None,
     }
   }
 
@@ -682,8 +742,7 @@ impl Route {
   /// # Errors
   ///
   /// Returns an error for both a body and JSON, a file that cannot be read,
-  /// a value without a JSON form, and a response disposed of. The request
-  /// then goes on as it is.
+  /// a value without a JSON form, and a response disposed of.
   pub fn fulfill(self) -> crate::action::Action<'static, FulfillOptions, ()> {
     self.verb(|options: FulfillOptions| Box::pin(async move { options.resolve().await.map(RouteAction::Fulfill) }))
   }
@@ -741,13 +800,13 @@ impl Route {
 
 impl Drop for Route {
   fn drop(&mut self) {
-    if let Some(tx) = self.action_tx.take() {
-      let action = if self.fail_closed {
-        RouteAction::Abort("blockedbyclient".to_owned())
-      } else {
-        RouteAction::Continue(ContinueOverrides::default())
-      };
-      let _ = tx.send(action);
+    let Some(tx) = self.action_tx.take() else { return };
+    if self.fail_closed {
+      let _ = tx.send(RouteAction::Abort("blockedbyclient".to_owned()));
+    } else if let Some(undecided) = &self.undecided {
+      undecided.dropped(tx);
+    } else {
+      let _ = tx.send(RouteAction::go());
     }
   }
 }
@@ -1791,5 +1850,40 @@ mod tests {
       tokio::sync::RwLock::new(vec![RegisteredRoute::internal_egress(any_matcher(), dropping_egress)]);
     let egress_action = run_route_chain(&egress_routes, sample_request()).await;
     assert!(matches!(egress_action, RouteAction::Abort(ref r) if r == "blockedbyclient"));
+  }
+
+  #[tokio::test]
+  async fn a_request_goes_on_unless_its_handler_failed() {
+    async fn outcome(user: RouteHandler) -> RouteAction {
+      let routes = tokio::sync::RwLock::new(vec![RegisteredRoute::new(any_matcher(), user, None)]);
+      run_route_chain(&routes, sample_request()).await
+    }
+    let aborted = |action: RouteAction| matches!(action, RouteAction::Abort(reason) if reason == "failed");
+    assert!(matches!(
+      outcome(handler(drop::<Route>)).await,
+      RouteAction::Continue(_)
+    ));
+    assert!(matches!(
+      outcome(handler(|route| async move { drop(route) })).await,
+      RouteAction::Continue(_)
+    ));
+    let fails = |route: Route| async move {
+      drop(route);
+      Err::<(), _>("no")
+    };
+    assert!(aborted(outcome(handler(fails)).await));
+    let refused = |route: Route| route.fulfill().path("/no/such/file");
+    assert!(aborted(outcome(handler(refused)).await));
+    let panics = |route: Route| async move {
+      drop(route);
+      std::fs::read("/no/such/file").unwrap();
+    };
+    assert!(aborted(outcome(handler(panics)).await));
+
+    let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+    let keeps = move |route: Route| drop(tell.send(route));
+    let late = async { drop(told.recv().await) };
+    let (action, ()) = tokio::join!(outcome(handler(keeps)), late);
+    assert!(matches!(action, RouteAction::Continue(_)));
   }
 }

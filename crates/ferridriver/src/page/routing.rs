@@ -12,7 +12,8 @@ impl Page {
   /// Answer the requests to URLs `matcher` takes (a glob, a `Regex` or a
   /// predicate) with `handler`: a closure that answers with what it calls on
   /// the [`Route`](crate::route::Route), or an async one. A request whose
-  /// route is dropped goes on as it is.
+  /// route is dropped goes on as it is, and one whose handler fails is
+  /// aborted.
   ///
   /// ```no_run
   /// # use ferridriver::prelude::*;
@@ -39,7 +40,7 @@ impl Page {
     handler: impl Fn(crate::route::Route) -> R + Send + Sync + 'static,
   ) -> crate::action::Action<'_, crate::options::RouteOptions, crate::disposable::Disposable> {
     let matcher = matcher.into();
-    let handler: crate::route::RouteHandler = Arc::new(move |route| handler(route).finish("route"));
+    let handler = crate::route::handler(handler);
     crate::action::Action::new(move |options: crate::options::RouteOptions| {
       Box::pin(self.add_route(matcher, handler, options.times))
     })

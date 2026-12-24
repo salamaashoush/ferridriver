@@ -38,24 +38,29 @@ pub struct Later;
   note = "end the closure with `;`, or make it `|value| async move {{ .. }}` with `()` or a `Result<(), _>` at its end"
 )]
 pub trait Reply<M> {
-  /// See it through. A failure is logged: nobody waits for the handler.
-  fn finish(self, handler: &'static str);
+  /// See it through, and tell `done` whether it failed. A failure is logged:
+  /// nobody waits for the handler.
+  fn finish(self, handler: &'static str, done: impl FnOnce(bool) + Send + 'static);
 }
 
 impl Reply<Done> for () {
-  fn finish(self, _: &'static str) {}
+  fn finish(self, _: &'static str, done: impl FnOnce(bool) + Send + 'static) {
+    done(false);
+  }
 }
 
 impl<F> Reply<Later> for F
 where
   F: IntoFuture<Output: Outcome, IntoFuture: Send + 'static>,
 {
-  fn finish(self, handler: &'static str) {
+  fn finish(self, handler: &'static str, done: impl FnOnce(bool) + Send + 'static) {
     let future = self.into_future();
     tokio::spawn(async move {
-      if let Some(failure) = future.await.failure() {
+      let failure = future.await.failure();
+      if let Some(failure) = &failure {
         tracing::error!(target: "ferridriver::events", handler, "a handler failed: {failure}");
       }
+      done(failure.is_some());
     });
   }
 }

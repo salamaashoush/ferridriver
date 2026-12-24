@@ -49,8 +49,8 @@ pub(crate) async fn results(page: &Page) -> Result<(), Box<dyn std::error::Error
   Ok(())
 }
 
-/// A handler answers with nothing, an action or a future, and what goes wrong
-/// in a route leaves the request to the network.
+/// A handler answers with nothing, an action or a future, and one that fails
+/// lets no request out.
 pub(crate) async fn answers(context: &BrowserContext) -> anyhow::Result<()> {
   let page = context.new_page().await?;
   page.goto(format!("{ORIGIN}/")).await?;
@@ -78,7 +78,6 @@ pub(crate) async fn answers(context: &BrowserContext) -> anyhow::Result<()> {
   let (held, answered) = tokio::join!(held.into_future(), answer);
   answered?;
   ensure!(held? == "GET /held");
-  // There is no such host for the request to go on to.
   for path in ["/broken", "/both"] {
     let body = crate::answered(&page, path).await?;
     ensure!(body == "nothing", "{path} read {body:?}");
