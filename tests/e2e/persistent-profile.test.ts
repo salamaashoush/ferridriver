@@ -28,3 +28,26 @@ test('a persistent profile keeps its localStorage after the browser closes', asy
   }
   expect((await readdir(profile)).length).toBeGreaterThan(0);
 });
+
+test('a popup of a kept profile is announced and has the options of its context', async ({ browserName, baseURL }, info) => {
+  test.slow();
+  const factory = browserName === 'firefox' ? firefox() : browserName === 'webkit' ? webkit() : chromium();
+  const context = await factory.launchPersistentContext(info.outputPath('profile'), { headless: true, userAgent: 'sashoush/1.0' });
+  try {
+    const page = await context.newPage();
+    await page.goto(`${baseURL}/fx/landed`);
+    const [popup, listed] = await Promise.all([
+      page.waitForEvent('popup'),
+      context.waitForEvent('page'),
+      page.evaluate(() => { window.open('/fx/landed?popup'); }),
+    ]);
+    expect(listed).toBe(popup);
+    expect(await popup.opener()).toBe(page);
+    await popup.waitForLoadState();
+    expect(popup.url()).toBe(`${baseURL}/fx/landed?popup`);
+    expect(await popup.evaluate(() => navigator.userAgent)).toBe('sashoush/1.0');
+    expect(context.pages()).toContain(popup);
+  } finally {
+    await context.close();
+  }
+});

@@ -65,6 +65,9 @@ struct BrowserInner {
   /// A persistent profile uses the implicit context (no protocol ID).
   /// An ephemeral launch creates an isolated default context explicitly.
   default_context: Option<Arc<str>>,
+  /// The id a kept profile's context has in events. Commands for it name
+  /// none.
+  profile_context: std::sync::OnceLock<String>,
   /// PW `WebKit` build revision (e.g. `"webkit-playwright/2272"`),
   /// derived from the binary path — a real build identifier, not a
   /// placeholder.
@@ -155,6 +158,7 @@ impl WebKitBrowser {
         handle,
         pages,
         default_context,
+        profile_context: std::sync::OnceLock::new(),
         version,
         context_options: Arc::new(Mutex::new(rustc_hash::FxHashMap::default())),
         downloads_dir,
@@ -164,10 +168,10 @@ impl WebKitBrowser {
       }),
     };
     if let Some(mut events) = startup_events {
-      let proxy_id = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+      let started = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while let Some(event) = events.recv().await {
           if let Some(WebKitEvent::PlaywrightPageProxyCreated(created)) = event.event() {
-            return Some(created.page_proxy_id);
+            return Some(created);
           }
         }
         None
@@ -176,7 +180,9 @@ impl WebKitBrowser {
       .ok()
       .flatten()
       .ok_or_else(|| BrowserError::Protocol("persistent context did not open a startup page".into()))?;
-      let page = WebKitPage::attach(&browser, browser.inner.conn.page_proxy_session(proxy_id), None, false).await?;
+      let _ = browser.inner.profile_context.set(started.browser_context_id);
+      let proxy = browser.inner.conn.page_proxy_session(started.page_proxy_id);
+      let page = WebKitPage::attach(&browser, proxy, None, false).await?;
       browser
         .inner
         .pages
@@ -355,16 +361,17 @@ impl WebKitBrowser {
     let attach = WebKitPage::attach(self, proxy, context_id.clone(), true);
     let pages = Arc::clone(&self.inner.pages);
     let taps = Arc::clone(&self.inner.popup_taps);
-    let default_context = self.inner.default_context.clone();
+    // The launch-minted default context is "default" at the state layer,
+    // and so is a kept profile's; popups in it carry no context id upward.
+    let own = self.inner.default_context.as_deref();
+    let own = own.or(self.inner.profile_context.get().map(String::as_str));
+    let browser_context_id = context_id.filter(|id| Some(id.as_str()) != own);
     async move {
       match attach.await {
         Ok(page) => {
           if let Ok(mut pages) = pages.lock() {
             pages.push(page.clone());
           }
-          // The launch-minted default context is "default" at the
-          // state layer; popups in it carry no context id upward.
-          let browser_context_id = context_id.filter(|id| Some(id.as_str()) != default_context.as_deref());
           let delivered = crate::backend::push_popup(
             &taps,
             crate::backend::PopupInfo {
@@ -861,6 +868,7 @@ mod ownership_tests {
           handle,
           pages: Arc::new(Mutex::new(Vec::new())),
           default_context: None,
+          profile_context: std::sync::OnceLock::new(),
           version: Arc::from("webkit-test"),
           context_options: Arc::new(Mutex::new(rustc_hash::FxHashMap::default())),
           downloads_dir: Arc::from(path.as_path()),

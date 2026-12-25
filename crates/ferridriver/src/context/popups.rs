@@ -155,12 +155,11 @@ async fn register_popup(
     let _ = popup.page.let_go_of_popup().await;
     return Ok(());
   };
-  let composite = if &**instance == "default" && ctx_name == "default" {
-    "default".to_string()
-  } else {
-    format!("{instance}:{ctx_name}")
+  let key = crate::state::SessionKey {
+    instance: Arc::clone(instance),
+    context: Arc::from(ctx_name.as_str()),
   };
-  let key = crate::state::SessionKey::parse(&composite);
+  let composite = key.to_composite();
   // Wired now, so nothing its first document logs is missed, and listed
   // only once that document has committed, below. Listed before, it is
   // the active tab while still on the empty document it starts with, and
@@ -172,7 +171,7 @@ async fn register_popup(
   // transient emitter when the state lock is contended, and a popup
   // announced on one is a popup the suite's `waitForEvent('page')`
   // never sees.
-  let ctx_ref = BrowserContext::new_async(Arc::clone(&state), composite.clone())
+  let ctx_ref = BrowserContext::new_async(Arc::clone(&state), key.name(&[]))
     .await
     .with_browser(crate::Browser::from_shared_state(Arc::clone(&state)));
   let page = Page::with_context(popup.page.clone(), ctx_ref.clone());
