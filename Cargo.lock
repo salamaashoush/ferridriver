@@ -1708,6 +1708,7 @@ dependencies = [
 name = "ferridriver"
 version = "0.9.0"
 dependencies = [
+ "anyhow",
  "arc-swap",
  "async-trait",
  "aws-lc-rs",

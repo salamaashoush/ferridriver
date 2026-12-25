@@ -94,6 +94,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 # The tests are of every browser.
 ferridriver = { path = ".", features = ["all-browsers"] }
 ferridriver-process = { workspace = true, features = ["test-support"] }
+anyhow = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 criterion = { version = "0.8", features = ["html_reports"] }
 
