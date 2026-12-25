@@ -1528,8 +1528,8 @@ impl TestRunner {
       // and goes first, in plan order.
       // Tests that need the same kind of worker stay together, since each
       // change of kind starts another.
-      // Scenarios put in a random order stay in it.
-      let as_planned = self.config.order.starts_with("random");
+      // Scenarios put in an order of their own stay in it.
+      let as_planned = !matches!(self.config.order.as_str(), "" | "defined");
       groups.sort_by_cached_key(|group| {
         let estimate = timings.estimate(group, &project).filter(|_| !as_planned);
         let (known, longest) = estimate.map_or((false, std::cmp::Reverse(0)), |ms| (true, std::cmp::Reverse(ms)));

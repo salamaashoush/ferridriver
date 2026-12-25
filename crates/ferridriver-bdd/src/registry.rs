@@ -18,6 +18,8 @@ struct StepIndex {
   exact: FxHashMap<String, Vec<usize>>,
   regex_set: regex::RegexSet,
   regex_step_indices: Vec<usize>,
+  /// The steps no set can hold.
+  backtracking: Vec<usize>,
 }
 
 impl StepIndex {
@@ -25,10 +27,13 @@ impl StepIndex {
     let mut exact: FxHashMap<String, Vec<usize>> = FxHashMap::default();
     let mut regex_patterns: Vec<&str> = Vec::new();
     let mut regex_step_indices: Vec<usize> = Vec::new();
+    let mut backtracking: Vec<usize> = Vec::new();
 
     for (idx, def) in steps.iter().enumerate() {
       if is_exact_literal_step(def) {
         exact.entry(def.expression.clone()).or_default().push(idx);
+      } else if matches!(def.regex, expression::Pattern::Backtracking(_)) {
+        backtracking.push(idx);
       } else {
         regex_patterns.push(def.regex.as_str());
         regex_step_indices.push(idx);
@@ -49,7 +54,28 @@ impl StepIndex {
       exact,
       regex_set,
       regex_step_indices,
+      backtracking,
     }
+  }
+}
+
+impl StepIndex {
+  /// The steps whose regex may match `text`: all of them where the set was
+  /// too large to build.
+  fn candidates(&self, text: &str) -> Vec<usize> {
+    if self.regex_set.is_empty() {
+      return self
+        .regex_step_indices
+        .iter()
+        .chain(&self.backtracking)
+        .copied()
+        .collect();
+    }
+    let matches = self.regex_set.matches(text).into_iter();
+    matches
+      .filter_map(|at| self.regex_step_indices.get(at).copied())
+      .chain(self.backtracking.iter().copied())
+      .collect()
   }
 }
 
@@ -246,21 +272,20 @@ impl StepRegistry {
     location: StepLocation,
     fixtures: Option<crate::step::StepFixtures>,
   ) -> ferridriver::error::Result<()> {
-    let (regex, param_types, param_infos) = if is_regex {
-      let regex = regex::Regex::new(pattern)
-        .map_err(|e| ferridriver::FerriError::invalid_argument("regex", format!("invalid regex \"{pattern}\": {e}")))?;
-      let num_groups = regex.captures_len().saturating_sub(1);
-      let infos = (0..num_groups)
-        .map(|i| expression::ParamInfo::positional(expression::ParamType::Word, i, i + 1))
-        .collect();
-      (regex, vec![expression::ParamType::Word; num_groups], infos)
-    } else {
-      let compiled = expression::compile_with_custom(pattern, &self.param_types)?;
-      (compiled.regex, compiled.param_types, compiled.param_infos)
+    let expression::CompiledExpression {
+      regex,
+      param_types,
+      param_infos,
+    } = match (is_regex, &fixtures) {
+      (false, _) => expression::compile_with_custom(pattern, &self.param_types)?,
+      (true, Some(_)) => expression::compile_typed_regex(pattern, &self.param_types)?,
+      // A Rust step says itself what it takes a group as.
+      (true, None) => expression::compile_regex(pattern)?,
     };
     self.steps.push(StepDef {
       kind,
       expression: pattern.to_string(),
+      is_regex,
       regex,
       param_types,
       param_infos,
@@ -322,17 +347,8 @@ impl StepRegistry {
       }
     }
 
-    // Tier 2: Single-pass DFA RegexSet lookup (or linear fallback if RegexSet overflowed).
-    let regex_candidates: Vec<usize> = if !index.regex_step_indices.is_empty() && index.regex_set.is_empty() {
-      index.regex_step_indices.clone()
-    } else {
-      index
-        .regex_set
-        .matches(text)
-        .into_iter()
-        .filter_map(|mi| index.regex_step_indices.get(mi).copied())
-        .collect()
-    };
+    // Tier 2: Single-pass DFA RegexSet lookup.
+    let regex_candidates = index.candidates(text);
 
     for step_idx in regex_candidates {
       let Some(def) = self.steps.get(step_idx) else {
@@ -399,6 +415,22 @@ impl StepRegistry {
         })
       },
     }
+  }
+
+  /// Every definition `text` matches, in the order they were registered.
+  #[must_use]
+  pub fn definitions_of(&self, text: &str) -> Vec<&StepDef> {
+    let index = self.get_or_build_index();
+    let mut found = index.candidates(text);
+    found.retain(|at| self.steps[*at].regex.is_match(text));
+    found.extend(index.exact.get(text).into_iter().flatten());
+    found.sort_unstable();
+    found.iter().map(|at| &self.steps[*at]).collect()
+  }
+
+  #[must_use]
+  pub fn param_types(&self) -> &ParameterTypeRegistry {
+    &self.param_types
   }
 
   /// List all registered step definitions.

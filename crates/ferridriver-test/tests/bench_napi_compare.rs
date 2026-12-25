@@ -193,6 +193,7 @@ fn make_tests() -> Vec<TestCase> {
 
 async fn run_one(workers: u32) -> Duration {
   let plan = TestPlan {
+    documents: std::sync::Arc::default(),
     repetitions_expanded: false,
     suites: vec![TestSuite {
       name: "bench_napi_compare".into(),

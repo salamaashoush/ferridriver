@@ -213,7 +213,7 @@ pub async fn begin_scenario(
   crate::vm_with!(vm => |ctx| {
     with_registry(&ctx, |reg| {
       reg.current_world = None;
-      reg.attachments.clear();
+      drop(reg.attachments.take());
     })?;
     crate::bindings::test::set_current_test(&ctx, &route_vm, &spec.world, bridge)?;
     let obj = crate::bindings::test::current_world_object(&ctx)?;
@@ -252,7 +252,7 @@ pub async fn end_scenario(vm: &ferrijs::VmHandle) -> Result<Vec<ScriptAttachment
     let teardown = crate::bindings::test::finish_test(&ctx).await;
     let attachments = with_registry(&ctx, |reg| {
       reg.current_world = None;
-      std::mem::take(&mut reg.attachments)
+      reg.attachments.take()
     })?;
     teardown?;
     Ok(attachments)

@@ -187,6 +187,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 base64 = "0.23"
 regex = "1"
+fancy-regex = "0.21"
 async-trait = "0.1"
 libc = "0.2"
 rustix = { version = "1", features = ["process"] }

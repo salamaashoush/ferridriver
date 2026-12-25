@@ -75,8 +75,8 @@ pub mod worker;
 pub use android::{AndroidDeviceJs, AndroidJs, install_android};
 pub use artifacts::ArtifactsJs;
 pub use bdd::{
-  CollectedHook, CollectedRegistry, CollectedStep, HookArg, JsArg, ScenarioSpec, StepOutcome, begin_scenario,
-  collect_registry, drain_attachments, end_scenario, install_bdd, invoke_hook, invoke_step, set_hook_world,
+  BlockArg, CollectedHook, CollectedRegistry, CollectedStep, HookArg, JsArg, ScenarioSpec, StepOutcome, begin_scenario,
+  collect_registry, end_scenario, install_bdd, invoke_hook, invoke_step, set_hook_world,
 };
 pub use browser::BrowserJs;
 pub use browser_type::{BrowserTypeJs, install_browser_type};

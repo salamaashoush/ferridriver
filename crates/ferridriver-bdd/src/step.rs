@@ -6,8 +6,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use regex::Regex;
-
 use crate::world::BrowserWorld;
 
 // ── Step kind ──
@@ -487,8 +485,10 @@ pub struct StepDef {
   pub kind: StepKind,
   /// Original cucumber expression source string.
   pub expression: String,
+  /// `expression` is a regular expression, not one of Cucumber's.
+  pub is_regex: bool,
   /// Compiled regex from the cucumber expression.
-  pub regex: Regex,
+  pub regex: crate::expression::Pattern,
   /// Expected parameter types extracted from the expression.
   pub param_types: Vec<crate::expression::ParamType>,
   /// Full parameter info (type + id) for named capture group resolution.

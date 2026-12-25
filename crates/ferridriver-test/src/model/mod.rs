@@ -206,6 +206,9 @@ pub struct TestPlan {
   /// The project's `fullyParallel`: whether the tests of a file that says
   /// nothing about it may run at once.
   pub fully_parallel: bool,
+  /// What the plan was made of, as Cucumber Messages, for the reports that
+  /// quote it. Empty unless one of this run does.
+  pub documents: std::sync::Arc<[serde_json::Value]>,
 }
 
 impl TestPlan {

@@ -264,16 +264,19 @@ impl BrowserWorld {
   pub async fn attach(&self, name: &str, content_type: &str, data: Vec<u8>) {
     self
       .test_info
-      .attach(
+      .attach_to_step(
         name.to_string(),
         content_type.to_string(),
         ferridriver_test::model::AttachmentBody::Bytes(data),
+        self.test_info.running_step(),
       )
       .await;
   }
 
   pub async fn log(&self, text: &str) {
-    self.attach("log", "text/plain", text.as_bytes().to_vec()).await;
+    self
+      .attach("log", "text/x.cucumber.log+plain", text.as_bytes().to_vec())
+      .await;
   }
 
   /// Attach a URI link (`text/uri-list`), matching Cucumber's `World.link(url, title?)`.

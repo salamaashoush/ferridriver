@@ -1,5 +1,6 @@
 //! What a step attaches, logs and links to.
 
+use base64::Engine as _;
 use rquickjs::{ArrayBuffer, Ctx, Function, Object, TypedArray, Value};
 
 use super::registrars::ctx_of;
@@ -30,7 +31,7 @@ fn resolved_promise<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
 
 /// `this.attach(data, mediaTypeOrOptions?)` / `this.log(...)` adapter. Mirrors
 /// cucumber-js: a string attaches as `text/plain` (override via `mediaType` or
-/// `{ mediaType, fileName }`), a `Uint8Array`/`ArrayBuffer` as
+/// `{ mediaType, fileName }`; `base64:<type>` says it is encoded), a `Uint8Array`/`ArrayBuffer` as
 /// `application/octet-stream`, anything else JSON-encoded as
 /// `application/json`. `log` joins its args as `text/x.cucumber.log+plain`.
 /// Queues synchronously so callers that do not `await this.attach(...)` still
@@ -82,7 +83,16 @@ pub(super) fn register_attachment<'js>(
       let s = s
         .to_string()
         .map_err(|e| throw_script_error(ctx, &ScriptError::internal(e.to_string())))?;
-      (s.into_bytes(), media_arg.unwrap_or_else(|| "text/plain".to_string()))
+      let media = media_arg.unwrap_or_else(|| "text/plain".to_string());
+      match media.strip_prefix("base64:") {
+        Some(media) => {
+          let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&s)
+            .map_err(|e| throw_script_error(ctx, &ScriptError::internal(format!("attach: not base64: {e}"))))?;
+          (bytes, media.to_string())
+        },
+        None => (s.into_bytes(), media),
+      }
     } else if let Some(b) = value_bytes(&data) {
       (b, media_arg.unwrap_or_else(|| "application/octet-stream".to_string()))
     } else {
@@ -129,18 +139,4 @@ pub(super) fn register_link(args: &[Value<'_>]) -> rquickjs::Result<()> {
     });
   })
   .map_err(|e| throw_script_error(&ctx, &e))
-}
-
-/// Drain the scenario's queued attachments (and clear the queue). The
-/// BDD layer calls this after each scenario and forwards them into the
-/// test result so the reporters surface them.
-///
-/// # Errors
-///
-/// When the VM has shut down or the BDD registry is not installed in it.
-pub async fn drain_attachments(vm: &ferrijs::VmHandle) -> Result<Vec<ScriptAttachment>, ScriptError> {
-  crate::vm_with!(vm => |ctx| {
-    with_registry(&ctx, |reg| std::mem::take(&mut reg.attachments))
-  })
-  .await?
 }

@@ -295,6 +295,37 @@ pub struct FullResult {
 pub struct RunPreamble {
   pub config: serde_json::Value,
   pub suite: Suite,
+  /// What the plans were made of, as [`TestPlan::documents`] has it.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub documents: Vec<PlanDocuments>,
+}
+
+/// The documents of one plan, and the projects that run it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlanDocuments {
+  pub projects: Vec<String>,
+  pub messages: Vec<serde_json::Value>,
+}
+
+/// One entry for each plan, however many projects share it.
+fn plan_documents(projects: &[ProjectPlan<'_>]) -> Vec<PlanDocuments> {
+  let mut plans: Vec<(&std::sync::Arc<[serde_json::Value]>, Vec<String>)> = Vec::new();
+  for project in projects.iter().filter(|project| !project.plan.documents.is_empty()) {
+    let documents = &project.plan.documents;
+    let name = project.name.to_string();
+    match plans
+      .iter_mut()
+      .find(|(known, _)| std::sync::Arc::ptr_eq(known, documents))
+    {
+      Some((_, names)) => names.push(name),
+      None => plans.push((documents, vec![name])),
+    }
+  }
+  let entry = |(messages, projects): (&std::sync::Arc<[_]>, _)| PlanDocuments {
+    projects,
+    messages: messages.to_vec(),
+  };
+  plans.into_iter().map(entry).collect()
 }
 
 impl RunPreamble {
@@ -305,6 +336,7 @@ impl RunPreamble {
     Self {
       config: serde_json::json!({}),
       suite: Suite::default(),
+      documents: Vec::new(),
     }
   }
 
@@ -316,6 +348,12 @@ impl RunPreamble {
       self.config = other.config;
     }
     self.suite.merge_from(other.suite);
+    // Every shard plans the whole corpus before it takes its part of it.
+    for documents in other.documents {
+      if !self.documents.iter().any(|known| known.projects == documents.projects) {
+        self.documents.push(documents);
+      }
+    }
   }
 
   /// Build from the projects a run covers. Each entry is a project's
@@ -336,6 +374,7 @@ impl RunPreamble {
     Self {
       config: full,
       suite: root_suite(config, projects),
+      documents: plan_documents(projects),
     }
   }
 
@@ -891,6 +930,7 @@ mod tests {
   fn suite_tree_records_execution_modes() {
     let cfg = TestConfig::default();
     let plan = TestPlan {
+      documents: std::sync::Arc::default(),
       repetitions_expanded: false,
       total_tests: 3,
       shard: None,

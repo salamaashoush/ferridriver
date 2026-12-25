@@ -441,6 +441,7 @@ fn select_test_assignment_matches_by_title_id_and_rejects_ambiguous() {
   let t2 = mk_case("beta login");
 
   let plan = TestPlan {
+    documents: std::sync::Arc::default(),
     repetitions_expanded: false,
     suites: vec![TestSuite {
       name: "Demo".into(),

@@ -14,12 +14,15 @@ use ferridriver_test::model::{
   AttachmentBody, EachHook, ExpectedStatus, Hooks, Prepare, ScopeLifetime, StepCategory, SuiteMode, SuiteScope,
   TestAnnotation, TestCase, TestFailure, TestFn, TestId, TestInfo, TestPlan, TestStatus, TestSuite,
 };
+use ferridriver_test::reporter::{ReporterEvent, RunHookOutcome};
 
 use crate::executor::{ScenarioExecutor, StepEvent, StepObserver};
 use crate::feature::FeatureSet;
 use crate::hook::{Hook, HookPoint, HookRegistry};
+use crate::messages::{Documents, HookDocument};
 use crate::registry::StepRegistry;
 use crate::scenario::{self, ScenarioExecution, ScenarioStatus, ScenarioStep, StepStatus};
+use crate::snippet::SnippetStyle;
 use crate::world::BrowserWorld;
 
 /// Translate parsed Gherkin features into a `TestPlan` for the core test runner.
@@ -37,10 +40,36 @@ pub fn translate_features(
     ..SuiteScope::default()
   });
 
+  let mut documents = Documents::default();
+  let wanted = crate::messages::wanted(config);
+  if wanted {
+    documents.hooks(
+      HOOK_KINDS
+        .iter()
+        .flat_map(|(point, kind)| hook_documents(registry, *point, kind)),
+    );
+  }
+
   for feature in &feature_set.features {
     let scenarios = scenario::expand_feature_with(feature, options);
     if scenarios.is_empty() {
       continue;
+    }
+    if wanted {
+      documents.feature(feature, &scenarios);
+      documents.definitions(registry, scenarios.iter());
+      for scenario in &scenarios {
+        let hooks = |point| {
+          registry
+            .hooks()
+            .get(point, &scenario.tags)
+            .into_iter()
+            .map(Hook::id)
+            .collect::<Vec<_>>()
+        };
+        let (before, after) = (hooks(HookPoint::BeforeScenario), hooks(HookPoint::AfterScenario));
+        documents.test_case(scenario, registry, &before, &after, SnippetStyle::Rust);
+      }
     }
 
     let feature_name = feature.feature.name.clone();
@@ -80,6 +109,7 @@ pub fn translate_features(
 
   let total_tests = suites.iter().map(|s| s.tests.len()).sum();
   TestPlan {
+    documents: documents.into_messages().into(),
     repetitions_expanded: false,
     suites,
     total_tests,
@@ -88,9 +118,41 @@ pub fn translate_features(
   }
 }
 
-/// Put the scenarios of each feature in the order asked for: as written, or
-/// `random` or `random:<seed>`.
+/// What the documents of a run call the hooks that have a name in Cucumber.
+const HOOK_KINDS: [(HookPoint, &str); 6] = [
+  (HookPoint::BeforeAll, "BEFORE_TEST_RUN"),
+  (HookPoint::BeforeScenario, "BEFORE_TEST_CASE"),
+  (HookPoint::BeforeStep, "BEFORE_TEST_STEP"),
+  (HookPoint::AfterStep, "AFTER_TEST_STEP"),
+  (HookPoint::AfterScenario, "AFTER_TEST_CASE"),
+  (HookPoint::AfterAll, "AFTER_TEST_RUN"),
+];
+
+fn hook_documents<'a>(
+  registry: &'a StepRegistry,
+  point: HookPoint,
+  kind: &'static str,
+) -> impl Iterator<Item = HookDocument<'a>> {
+  let hooks = registry.hooks().get_global(point).into_iter();
+  hooks.map(move |hook| HookDocument {
+    id: hook.id(),
+    kind,
+    name: None,
+    tags: hook.tag_filter.as_ref().map(ToString::to_string),
+    location: Some((hook.location.file.as_ref(), hook.location.line)),
+  })
+}
+
+/// Put the scenarios in the order asked for: as written, `reverse`, or, within
+/// each feature, `random` or `random:<seed>`.
 pub(crate) fn apply_scenario_order(suites: &mut [TestSuite], order: &str) {
+  if order == "reverse" {
+    suites.reverse();
+    for suite in suites {
+      suite.tests.reverse();
+    }
+    return;
+  }
   if !order.starts_with("random") {
     return;
   }
@@ -170,7 +232,8 @@ fn suite_hook(
     let browser_config = Arc::clone(&browser_config);
     Box::pin(async move {
       let mut world = Box::pin(build_suite_world(pool, &browser_config)).await?;
-      HookRegistry::run(point, &reach.hooks(&registry, point), &mut world)
+      let observer = RunHookObserver::new(Arc::clone(world.test_info()));
+      HookRegistry::run(point, &reach.hooks(&registry, point), &mut world, &observer)
         .await
         .map_err(TestFailure::from)
     })
@@ -445,14 +508,24 @@ struct OpenScenario {
 const OPEN_SCENARIO: &str = "__bdd_scenario";
 
 impl OpenScenario {
-  async fn run(&self) -> Result<(), TestFailure> {
-    let mut world = self.world.lock().await;
-    let observer = TestInfoObserver {
+  fn observer(&self, world: &BrowserWorld) -> TestInfoObserver {
+    TestInfoObserver {
       test_info: Arc::clone(world.test_info()),
       feature_path: self.scenario.feature_path.display().to_string(),
       open: std::sync::Mutex::new(None),
-    };
+    }
+  }
+
+  async fn run(&self) -> Result<(), TestFailure> {
+    let mut world = self.world.lock().await;
+    let observer = self.observer(&world);
     let ran = self.executor.run_steps(&mut world, &self.scenario, &observer).await;
+    if ran.unfinished {
+      let test_info = world.test_info();
+      test_info
+        .non_retriable
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     if ran.status() == ScenarioStatus::Skipped {
       let skipped = ran.steps.iter().find(|step| step.status == StepStatus::Skipped);
       let reason = skipped.and_then(|step| step.error.as_deref()).unwrap_or_default();
@@ -466,7 +539,11 @@ impl OpenScenario {
 
   async fn run_after_hooks(&self) -> Result<(), TestFailure> {
     let mut world = self.world.lock().await;
-    let ended = self.executor.run_after_hooks(&mut world, &self.scenario).await;
+    let observer = self.observer(&world);
+    let ended = self
+      .executor
+      .run_after_hooks(&mut world, &self.scenario, &observer)
+      .await;
     let test_info = Arc::clone(world.test_info());
     let passed = matches!(
       test_info.progress.status(),
@@ -482,7 +559,7 @@ impl OpenScenario {
 }
 
 /// The `AfterScenario` hooks, as the runner's own: they run however the
-/// scenario ended. They have never been steps of the report.
+/// scenario ended, and each is a step of its own.
 fn after_scenario_hook() -> EachHook {
   EachHook {
     call: Arc::new(|pool, _| {
@@ -614,6 +691,7 @@ impl TestInfoObserver {
       "bdd_text": text,
       "bdd_line": step.line,
       "bdd_arguments": step.cucumber_arguments(),
+      "bdd_step": step.id,
     })
   }
 
@@ -631,6 +709,32 @@ impl TestInfoObserver {
 }
 
 impl StepObserver for TestInfoObserver {
+  fn on_hook_start<'a>(
+    &'a self,
+    hook: &'a Hook,
+  ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+      let location = ferridriver_test::model::StepLocation::new(hook.location.file.to_string(), hook.location.line);
+      let mut handle = self
+        .test_info
+        .begin_step_at(hook_title(hook.point), StepCategory::Hook, Some(location))
+        .await;
+      handle.metadata = Some(serde_json::json!({ "bdd_hook": hook.id() }));
+      *self.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
+    })
+  }
+
+  fn on_hook<'a>(
+    &'a self,
+    _hook: &'a Hook,
+    error: Option<String>,
+  ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    if let Some(handle) = self.take_open() {
+      handle.end(error);
+    }
+    Box::pin(std::future::ready(()))
+  }
+
   fn on_step_start<'a>(
     &'a self,
     step: &'a ScenarioStep,
@@ -652,7 +756,7 @@ impl StepObserver for TestInfoObserver {
     event: StepEvent<'a>,
   ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
-      let handle = if let Some(handle) = self.take_open() {
+      let mut handle = if let Some(handle) = self.take_open() {
         handle
       } else {
         // Skipped before starting (a previous step failed): open the
@@ -665,13 +769,87 @@ impl StepObserver for TestInfoObserver {
         handle.metadata = Some(Self::step_metadata(event.step, event.text));
         handle
       };
+      if let Some(metadata) = &mut handle.metadata {
+        metadata["bdd_status"] = serde_json::json!(event.result.status.message());
+      }
       match event.result.status {
         StepStatus::Passed => handle.end(None),
-        StepStatus::Failed => handle.end(event.result.error.clone()),
+        StepStatus::Failed | StepStatus::Ambiguous => handle.end(event.result.error.clone()),
         StepStatus::Skipped => handle.skip(event.result.error.clone()),
         StepStatus::Pending | StepStatus::Undefined => handle.pending(event.result.error.clone()),
       }
     })
+  }
+}
+
+/// The title of a hook in a report.
+const fn hook_title(point: HookPoint) -> &'static str {
+  match point {
+    HookPoint::BeforeAll => "BeforeAll hook",
+    HookPoint::AfterAll => "AfterAll hook",
+    HookPoint::BeforeFeature => "BeforeFeature hook",
+    HookPoint::AfterFeature => "AfterFeature hook",
+    HookPoint::BeforeScenario => "Before hook",
+    HookPoint::AfterScenario => "After hook",
+    HookPoint::BeforeStep => "BeforeStep hook",
+    HookPoint::AfterStep => "AfterStep hook",
+  }
+}
+
+/// Reports the hooks that run once around a feature or the run.
+struct RunHookObserver {
+  test_info: Arc<TestInfo>,
+  started: std::sync::Mutex<(std::time::SystemTime, std::time::Instant)>,
+}
+
+impl RunHookObserver {
+  fn new(test_info: Arc<TestInfo>) -> Self {
+    let now = (std::time::SystemTime::now(), std::time::Instant::now());
+    Self {
+      test_info,
+      started: std::sync::Mutex::new(now),
+    }
+  }
+
+  fn started(&self) -> std::sync::MutexGuard<'_, (std::time::SystemTime, std::time::Instant)> {
+    self.started.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+  }
+}
+
+impl StepObserver for RunHookObserver {
+  fn on_step<'a>(
+    &'a self,
+    _event: StepEvent<'a>,
+  ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(std::future::ready(()))
+  }
+
+  fn on_hook_start<'a>(
+    &'a self,
+    _hook: &'a Hook,
+  ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    *self.started() = (std::time::SystemTime::now(), std::time::Instant::now());
+    Box::pin(std::future::ready(()))
+  }
+
+  fn on_hook<'a>(
+    &'a self,
+    hook: &'a Hook,
+    error: Option<String>,
+  ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    let (start_time, started) = *self.started();
+    if let Some(bus) = &self.test_info.event_bus {
+      bus.emit(ReporterEvent::RunHookFinished(Arc::new(RunHookOutcome {
+        hook_id: hook.id(),
+        project: self.test_info.project_name().unwrap_or_default(),
+        worker_id: self.test_info.worker_index,
+        error,
+        start_time,
+        duration: started.elapsed(),
+        attachments: Vec::new(),
+      })));
+    }
+    Box::pin(std::future::ready(()))
   }
 }
 

@@ -136,6 +136,8 @@ Given(/^a case-insensitive (hello) greeting$/i, async function (word: string) {
 });
 ```
 
+Each outermost capture group is an argument. A group written like a parameter type is one: `(\d+)` and `(-?\d+)` arrive as a `number`, as they do in Cucumber, and so does a group with the regular expression of a type of your own. Anything else arrives as a string. Lookahead, lookbehind and backreferences work.
+
 Unmatched optional regex capture groups such as `(foo)?` arrive as `null` (not `""`), while a matched empty capture `()` arrives as `""`, matching `@cucumber/cucumber`.
 
 ### Per-step timeout
@@ -285,10 +287,11 @@ setWorldConstructor(AcmeWorld);
 | Return or throw | Result |
 | --- | --- |
 | Returns nothing or resolves | **Passed** |
-| Returns `"pending"` | **Failed** under `--strict` (default); reported pending under `--no-strict` |
+| Returns `"pending"` | **Pending**, which fails the scenario under `--strict` (default) |
 | Returns `"skipped"` or calls `this.skip()` | **Skipped** (remaining steps in the scenario are skipped) |
-| Throws an error | **Failed** — stack trace is source-mapped back to the original `.ts`/`.js` line |
+| Throws an error | **Failed**, with a stack trace mapped back to the original `.ts`/`.js` line |
 
+A step no definition matches is **undefined** and one that several match is **ambiguous**. Reports say so even when an earlier step failed, so one run lists every definition that is missing. `--retries` repeats a scenario that failed, not one that is undefined, ambiguous or pending.
 ## Parameter types
 
 Built-in Cucumber Expression parameter types:
@@ -322,6 +325,8 @@ Given('I click coordinates {coords}', async function (coords: { x: number; y: nu
   await this.page.mouse.click(coords.x, coords.y);
 });
 ```
+
+Set `preferForRegexpMatch: true` on the type a regular expression should use when several types share its pattern, and `useForSnippets: false` to keep a type out of suggested definitions.
 
 Built-in parameter names cannot be redefined, and duplicate custom type names fail fast at load time.
 

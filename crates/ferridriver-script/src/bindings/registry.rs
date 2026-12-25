@@ -58,6 +58,24 @@ pub struct ScriptAttachment {
   pub file_name: Option<String>,
 }
 
+/// What steps and hooks attached and nobody has taken yet. The host shares it
+/// with the VM, so that it can take what a step attached without asking.
+#[derive(Debug, Clone, Default)]
+pub struct AttachmentQueue(std::sync::Arc<std::sync::Mutex<Vec<ScriptAttachment>>>);
+
+impl AttachmentQueue {
+  pub(crate) fn push(&self, attachment: ScriptAttachment) {
+    let mut queue = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    queue.push(attachment);
+  }
+
+  #[must_use]
+  pub fn take(&self) -> Vec<ScriptAttachment> {
+    let mut queue = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::mem::take(&mut *queue)
+  }
+}
+
 /// Rust-side **extension registry**: the single context-owned table that
 /// every contribution kind lands in. Cucumber `Given`/`When`/`Then`/
 /// hooks/param-types AND MCP `defineTool`/legacy-`exports` tools register
@@ -74,7 +92,7 @@ pub(crate) struct ExtensionRegistry {
   pub(crate) tools: Vec<ToolReg>,
   /// Attachments queued by the running scenario's `this.attach`/`log`/`link`.
   /// Drained per scenario by the BDD layer; cleared by `begin_scenario`.
-  pub(crate) attachments: Vec<ScriptAttachment>,
+  pub(crate) attachments: AttachmentQueue,
   pub(crate) default_timeout_ms: u64,
   /// Set when the suite explicitly called `setDefaultTimeout(...)`, so
   /// config-level `--step-timeout` seeding will not overwrite it.
@@ -150,7 +168,9 @@ pub(crate) struct HookReg {
 
 pub(crate) struct ParamTypeReg {
   pub(crate) name: String,
-  pub(crate) regexp: String,
+  pub(crate) regexps: Vec<String>,
+  pub(crate) use_for_snippets: bool,
+  pub(crate) prefer_for_regexp_match: bool,
   /// Optional `transformer` fn from `defineParameterType`. Applied to
   /// the matched text in [`invoke_step`] so the step receives a typed
   /// value (cucumber-js parity).

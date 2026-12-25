@@ -71,7 +71,7 @@ ferridriver init --bdd
 | `--repeat-each N` | Run each scenario `N` times |
 | `--forbid-only` | Fail the run when any scenario is tagged `@only` (CI guard) |
 | `--shuffle [SEED]` | Run scenarios in random order, optionally with a reproducible seed |
-| `--order MODE` | Execution order: `defined`, `random`, or `random:SEED` |
+| `--order MODE` | Execution order: `defined`, `reverse`, `random`, or `random:SEED` |
 | `--shard X/N` | Run shard `X` of `N` across CI machines (supports `--shard-assignment FILE`) |
 | `--strict` / `--no-strict` | Fail on undefined or pending steps (`--strict`, default) or report them without failing (`--no-strict`) |
 | `--language LANG` | Default Gherkin keyword language (`en`, `de`, `fr`, ...) |
@@ -169,6 +169,10 @@ ferridriver bdd \
 ```
 
 Without an explicit target, file reporters write into the run's output directory. You can also configure output paths and reporter options with `[[test.reporter]]` in [test configuration](/test-runner/config), via `FERRIDRIVER_<NAME>_OUTPUT_FILE`, or with [custom reporters](/test-runner/reporters).
+
+### The `messages` stream
+
+`messages` writes [Cucumber Messages](https://github.com/cucumber/messages), the format Cucumber's own tools read: the features and their source, the scenarios made of them, every definition and hook, and for each attempt the result of each hook and step with what it attached. It is tested against Cucumber's [Compatibility Kit](https://github.com/cucumber/compatibility-kit).
 
 ### The `cucumber-json` document
 

@@ -1,16 +1,17 @@
 //! Cucumber expression compiler: converts cucumber expressions to regex with
 //! typed parameters.
 
+mod pattern;
 mod syntax;
 
 use std::fmt::Write as _;
 
 use ferridriver::FerriError;
 use ferridriver::error::Result;
-use regex::Regex;
 
 use crate::param_type::ParameterTypeRegistry;
 use crate::step::StepParam;
+pub use pattern::{Captures, Group, Pattern};
 use syntax::{Node, Part, Problem};
 
 fn invalid_expr(reason: impl Into<String>) -> FerriError {
@@ -37,6 +38,20 @@ const BUILTIN_PARAM_TYPES: [(&str, &str, ParamType); 11] = [
   ("biginteger", INTEGER, ParamType::BigInt),
 ];
 
+/// The groups of a regular expression that are of a built-in parameter type,
+/// as Cucumber writes them. The integers are the ones it prefers.
+const REGEX_PARAM_TYPES: [(&str, ParamType); 6] = [
+  (r"-?\d+", ParamType::Int),
+  (r"\d+", ParamType::Int),
+  (r"[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[E][+-]?\d+)?", ParamType::Float),
+  (r"[^\s]+", ParamType::Word),
+  (
+    r#""([^"\\]*(\\.[^"\\]*)*)"|'([^'\\]*(\\.[^'\\]*)*)'"#,
+    ParamType::String,
+  ),
+  (".*", ParamType::Anonymous),
+];
+
 /// Whether every expression has a parameter type of this name.
 #[must_use]
 pub fn is_builtin_param_type(name: &str) -> bool {
@@ -54,8 +69,26 @@ pub enum ParamType {
   Word,
   /// Anonymous capture group.
   Anonymous,
+  /// What a regular expression captures, of no type in particular.
+  Captured,
   /// Custom parameter type registered via `ParameterTypeRegistry`.
   Custom(std::string::String),
+}
+
+impl ParamType {
+  /// What an expression calls it, `None` for what a regular expression
+  /// captures.
+  #[must_use]
+  pub fn name(&self) -> Option<&str> {
+    match self {
+      Self::Custom(name) => Some(name),
+      Self::Captured => None,
+      known => {
+        let builtin = BUILTIN_PARAM_TYPES.iter().find(|(_, _, ty)| ty == known);
+        builtin.map(|(name, ..)| *name)
+      },
+    }
+  }
 }
 
 /// Where a parameter's value lives in the compiled regex.
@@ -76,6 +109,8 @@ pub struct ParamInfo {
   pub ty: ParamType,
   pub id: usize,
   pub slot: ParamSlot,
+  /// The group of the whole parameter.
+  pub group: usize,
 }
 
 impl ParamInfo {
@@ -86,6 +121,7 @@ impl ParamInfo {
       ty,
       id,
       slot: ParamSlot::Positional(group),
+      group,
     }
   }
 }
@@ -94,11 +130,21 @@ impl ParamInfo {
 #[derive(Debug)]
 pub struct CompiledExpression {
   /// The compiled regex.
-  pub regex: Regex,
+  pub regex: Pattern,
   /// Expected parameter types in capture group order.
   pub param_types: Vec<ParamType>,
   /// Full parameter info (type + id) in capture group order.
   pub param_infos: Vec<ParamInfo>,
+}
+
+impl CompiledExpression {
+  fn new(regex: Pattern, param_infos: Vec<ParamInfo>) -> Self {
+    Self {
+      regex,
+      param_types: param_infos.iter().map(|param| param.ty.clone()).collect(),
+      param_infos,
+    }
+  }
 }
 
 /// Compile a cucumber expression into a regex with typed parameters,
@@ -130,17 +176,80 @@ pub fn compile_with_custom(expression: &str, custom_types: &ParameterTypeRegistr
     .and_then(|nodes| compiler.all(&nodes))
     .map_err(|problem| invalid_expr(problem.point_at(expression)))?;
   compiler.pattern.push('$');
-  let regex = Regex::new(&compiler.pattern).map_err(|e| {
+  let regex = Pattern::new(&compiler.pattern).map_err(|e| {
     invalid_expr(format!(
       "cucumber expression \"{expression}\" compiled to an invalid regex \"{}\": {e}",
       compiler.pattern
     ))
   })?;
-  Ok(CompiledExpression {
-    regex,
-    param_types: compiler.param_infos.iter().map(|param| param.ty.clone()).collect(),
-    param_infos: compiler.param_infos,
-  })
+  Ok(CompiledExpression::new(regex, compiler.param_infos))
+}
+
+/// Compile the regular expression of a step. What it captures is text.
+///
+/// # Errors
+///
+/// When `source` is not a regular expression.
+pub fn compile_regex(source: &str) -> Result<CompiledExpression> {
+  let regex = regex_pattern(source)?;
+  let groups = 1..regex.groups();
+  let param_infos = groups.map(|group| ParamInfo::positional(ParamType::Captured, group - 1, group));
+  Ok(CompiledExpression::new(regex, param_infos.collect()))
+}
+
+/// Compile the regular expression of a step as Cucumber does: each outermost
+/// group is an argument, of the parameter type that has the same regular
+/// expression, so `(\d+)` is a number.
+///
+/// # Errors
+///
+/// When `source` is not a regular expression, or two parameter types have that
+/// of a group and neither is preferred.
+pub fn compile_typed_regex(source: &str, custom_types: &ParameterTypeRegistry) -> Result<CompiledExpression> {
+  let regex = regex_pattern(source)?;
+  let mut param_infos = Vec::new();
+  for (id, group) in pattern::top_groups(source).into_iter().enumerate() {
+    let ty = type_of_group(&group.source, custom_types)?;
+    param_infos.push(ParamInfo {
+      slot: match (&ty, group.children) {
+        (_, children) if children.is_empty() => ParamSlot::Positional(group.index),
+        (ParamType::Captured, children) => ParamSlot::Positional(children[0]),
+        (_, children) => ParamSlot::Groups(children),
+      },
+      ty,
+      id,
+      group: group.index,
+    });
+  }
+  Ok(CompiledExpression::new(regex, param_infos))
+}
+
+fn regex_pattern(source: &str) -> Result<Pattern> {
+  Pattern::new(source).map_err(|e| FerriError::invalid_argument("regex", format!("invalid regex \"{source}\": {e}")))
+}
+
+/// The parameter type whose regular expression is `source`.
+fn type_of_group(source: &str, custom_types: &ParameterTypeRegistry) -> Result<ParamType> {
+  let custom: Vec<_> = custom_types.iter().filter(|ty| ty.is_of(source)).collect();
+  if let Some(preferred) = custom.iter().find(|ty| ty.prefer_for_regexp_match) {
+    return Ok(ParamType::Custom(preferred.name.clone()));
+  }
+  let builtin = REGEX_PARAM_TYPES.iter().find(|(regex, _)| *regex == source);
+  match (builtin, custom.as_slice()) {
+    (Some((_, ParamType::Int)), _) | (Some(_), []) => Ok(builtin.map_or(ParamType::Captured, |(_, ty)| ty.clone())),
+    (None, []) => Ok(ParamType::Captured),
+    (None, [only]) => Ok(ParamType::Custom(only.name.clone())),
+    (builtin, several) => {
+      let mut names: Vec<String> = several.iter().map(|ty| format!("{{{}}}", ty.name)).collect();
+      names.extend(builtin.and_then(|(_, ty)| ty.name()).map(|name| format!("{{{name}}}")));
+      names.sort();
+      Err(invalid_expr(format!(
+        "the group ({source}) matches the parameter types {}: set preferForRegexpMatch on one of them, or use a \
+         Cucumber expression",
+        names.join(" and ")
+      )))
+    },
+  }
 }
 
 /// Writes the regex of an expression, after Cucumber's `CucumberExpression.ts`.
@@ -207,14 +316,14 @@ impl Compiler<'_> {
         ));
       },
     };
-    let within = Regex::new(regex).map_err(|error| {
+    let within = Pattern::new(regex).map_err(|error| {
       Problem::new(
         node.span,
         format!("The regular expression of '{name}' is not valid: {error}"),
         "Please correct the ParameterType",
       )
     })?;
-    let within = within.captures_len() - 1;
+    let within = within.groups() - 1;
     let whole = self.groups + 1;
     self.groups = whole + within;
     let slot = if within == 0 {
@@ -223,7 +332,12 @@ impl Compiler<'_> {
       ParamSlot::Groups((whole + 1..=self.groups).collect())
     };
     let id = self.param_infos.len();
-    self.param_infos.push(ParamInfo { ty, id, slot });
+    self.param_infos.push(ParamInfo {
+      ty,
+      id,
+      slot,
+      group: whole,
+    });
     let _ = write!(self.pattern, "({regex})");
     Ok(())
   }
@@ -268,11 +382,7 @@ fn check_optional(optional: &Node, nodes: &[Node]) -> std::result::Result<(), Pr
 /// # Errors
 ///
 /// As [`extract_params_with_custom`].
-pub fn extract_params(
-  captures: &regex::Captures<'_>,
-  types: &[ParamType],
-  infos: &[ParamInfo],
-) -> Result<Vec<StepParam>> {
+pub fn extract_params(captures: &Captures<'_>, types: &[ParamType], infos: &[ParamInfo]) -> Result<Vec<StepParam>> {
   extract_params_with_custom(captures, types, infos, None)
 }
 
@@ -283,7 +393,7 @@ pub fn extract_params(
 ///
 /// When an `{int}` or `{float}` capture does not parse as a number.
 pub fn extract_params_with_custom(
-  captures: &regex::Captures<'_>,
+  captures: &Captures<'_>,
   types: &[ParamType],
   infos: &[ParamInfo],
   custom_types: Option<&ParameterTypeRegistry>,
@@ -376,7 +486,7 @@ pub fn extract_params_with_custom(
       },
       ParamType::BigInt => StepParam::BigInt(cap.to_string()),
       ParamType::BigDecimal => StepParam::BigDecimal(cap.to_string()),
-      ParamType::Word | ParamType::Anonymous => StepParam::Word(cap.to_string()),
+      ParamType::Word | ParamType::Anonymous | ParamType::Captured => StepParam::Word(cap.to_string()),
       ParamType::String | ParamType::Custom(_) => StepParam::String(cap.to_string()),
     };
 
@@ -392,7 +502,7 @@ mod tests {
 
   #[test]
   fn an_optional_regex_group_that_did_not_match_is_absent() {
-    let regex = regex::Regex::new(r"^I open link from (seen )?mail with (.*)$").unwrap();
+    let regex = Pattern::new(r"^I open link from (seen )?mail with (.*)$").unwrap();
     let infos = vec![
       ParamInfo::positional(ParamType::Word, 0, 1),
       ParamInfo::positional(ParamType::Word, 1, 2),

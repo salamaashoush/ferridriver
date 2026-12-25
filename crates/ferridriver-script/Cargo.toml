@@ -66,6 +66,7 @@ ferrijs-serde = { workspace = true }
 # Timers / URLSearchParams / the console renderer are native modules in
 # `bindings/` (formerly the rquickjs-extra crates, which capped rquickjs
 # at <0.12).
+base64 = { workspace = true }
 rquickjs = { version = "0.15", features = [
   "std",
   "futures",

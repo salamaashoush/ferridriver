@@ -165,7 +165,7 @@ Fixtures resolve in dependency order before the first `Before` hook—including 
 
 ## Gherkin coverage
 
-Ferridriver reads Gherkin as Cucumber does. Its parser runs Cucumber's own grammar and is tested against Cucumber's own test data, error messages included:
+Ferridriver reads and runs Gherkin as Cucumber does. Its parser runs Cucumber's own grammar and is tested against Cucumber's own test data, error messages included:
 
 - `Feature`, `Rule`, `Background`, `Scenario`, and `Scenario Outline` (with named `Examples` blocks)
 - Tag boolean expressions (`and`, `or`, `not`, and parentheses) plus tag-driven modifiers like `@only`, `@skip`, `@retries:N`, `@timeout:N`, and `@mode:serial`

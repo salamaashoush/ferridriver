@@ -1451,6 +1451,10 @@ impl Worker {
     } else {
       self.retry_after(test, run, attempt, &errors)
     };
+    let failed = status != TestStatus::Skipped;
+    let recorded = self
+      .take_recorded(&run.test_info, Vec::new(), None, failed, attempt)
+      .await;
     let outcome = TestOutcome {
       test_id: test.id.clone(),
       status,
@@ -1459,6 +1463,9 @@ impl Worker {
       max_attempts,
       error,
       errors,
+      attachments: recorded.attachments,
+      snapshots: recorded.snapshots,
+      steps: recorded.steps,
       annotations,
       ..self.outcome_base(test, started_at)
     };

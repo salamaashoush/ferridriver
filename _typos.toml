@@ -13,6 +13,8 @@ extend-exclude = [
   # The keywords of 80 languages, and Cucumber's test data
   "crates/ferridriver-bdd/src/gherkin/dialects.rs",
   "crates/ferridriver-bdd/tests/gherkin/",
+  "crates/ferridriver-bdd/tests/cucumber/",
+  "tests/integration/fixtures/compatibility-kit/",
 ]
 
 [default.extend-words]

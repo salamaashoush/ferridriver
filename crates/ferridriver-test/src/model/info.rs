@@ -350,6 +350,12 @@ impl TestInfo {
       .await;
   }
 
+  /// The step that runs right now, which what is attached belongs to.
+  #[must_use]
+  pub fn running_step(&self) -> Option<String> {
+    lock(&self.open_steps).parent()
+  }
+
   /// [`Self::attach`] from inside a step (`stepInfo.attach`), so a
   /// report can show the attachment under the step that produced it.
   pub async fn attach_to_step(

@@ -41,11 +41,10 @@ use rquickjs::{Ctx, Function, Object, Persistent, Value};
 use crate::bindings::registry::{throw_script_error, with_registry};
 use crate::error::ScriptError;
 
-pub use attachments::drain_attachments;
 use collect::make_define_parameter_type_fn;
 pub use collect::{CollectedHook, CollectedParamType, CollectedRegistry, CollectedStep, collect_registry};
 pub use data_table::DataTableJs;
-pub use invoke::{HookArg, JsArg, PickleStepArg, StepOutcome, invoke_hook, invoke_step};
+pub use invoke::{BlockArg, HookArg, JsArg, PickleStepArg, StepOutcome, invoke_hook, invoke_step};
 use playwright_bdd::{
   make_bind_steps_fn, make_create_bdd_fn, make_cucumber_reporter_fn, make_define_bdd_config_fn,
   make_define_bdd_project_fn,

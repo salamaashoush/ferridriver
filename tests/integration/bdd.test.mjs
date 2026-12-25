@@ -33,6 +33,51 @@ test('custom parameter regexes and transformers reach the step body', async () =
   passed(await bdd('custom_param_types'));
 });
 
+test('a regular expression hands over what Cucumber would', async () => {
+  const cwd = await workspace({
+    'expressions.feature': `Feature: Expressions
+      Scenario: Regular expressions
+        Given 12 cukes and -3 pips
+        And price 2.50 of kind red
+        And I say 'hello' twice
+        And I look ahead
+    `,
+    'steps/steps.js': `import { Given, defineParameterType } from '@cucumber/cucumber';
+      import assert from 'node:assert/strict';
+      defineParameterType({ name: 'color', regexp: /red|blue/, transformer: (name) => ({ name }) });
+      Given(/^(\\d+) cukes and (-?\\d+) pips$/, (cukes, pips) => { assert.deepEqual([cukes, pips], [12, -3]); });
+      Given(/^price ((\\d+)\\.\\d+) of kind (red|blue)$/, (...args) => {
+        assert.deepEqual(args, ['2', { name: 'red' }]);
+      });
+      Given(/^I say (["'])(.*)\\1 twice$/, (quote, said) => { assert.deepEqual([quote, said], ["'", 'hello']); });
+      Given(/^I (?!never )look (.*)$/, (where) => { assert.equal(where, 'ahead'); });
+    `,
+  });
+  passed(await run(['bdd', '--no-inherit', '--steps', 'steps/*.js', 'expressions.feature'], { cwd }));
+});
+
+test('two parameter types of one regular expression need a preferred one', async () => {
+  const suite = (preferred) => workspace({
+    'one.feature': 'Feature: F\n  Scenario: S\n    Given I pick red\n',
+    'steps/steps.js': `import { Given, defineParameterType } from '@cucumber/cucumber';
+      defineParameterType({ name: 'color', regexp: /red/, preferForRegexpMatch: ${preferred} });
+      defineParameterType({ name: 'mood', regexp: /red/ });
+      Given(/^I pick (red)$/, () => {});
+    `,
+  });
+  const args = ['bdd', '--no-inherit', '--steps', 'steps/*.js', 'one.feature'];
+  passed(await run(args, { cwd: await suite(true) }));
+  const ambiguous = await run(args, { cwd: await suite(false) });
+  assert.notEqual(ambiguous.code, 0);
+  assert.match(ambiguous.text, /\{color\} and \{mood\}: set preferForRegexpMatch/);
+});
+
+test('an undefined step is not tried again', async () => {
+  const result = await bdd('pending_steps', ['--retries', '2']);
+  assert.notEqual(result.code, 0);
+  assert.doesNotMatch(result.text, /retry #1/i);
+});
+
 test('a BDD scenario with only data fixtures needs no installed browser', async () => {
   const cwd = await workspace({
     'data.feature': `Feature: Totals

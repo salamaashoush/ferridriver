@@ -95,7 +95,7 @@ pub(crate) struct BddArgs {
   #[arg(long, help_heading = "Gherkin")]
   pub step_timeout: Option<u64>,
 
-  /// Scenario execution order: `defined`, `random`, or `random:<seed>`.
+  /// Scenario execution order: `defined`, `reverse`, `random`, or `random:<seed>`.
   #[arg(long, help_heading = "Gherkin")]
   pub order: Option<String>,
 

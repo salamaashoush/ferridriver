@@ -53,6 +53,13 @@ pub struct HookArg {
   pub will_be_retried: bool,
 }
 
+/// What is written under a step.
+#[derive(Debug, Clone)]
+pub enum BlockArg {
+  Table(Vec<Vec<String>>),
+  DocString(String),
+}
+
 /// A cucumber-extracted step argument, lowered directly to a JS value
 /// (never through `serde_json` — a transitive dep may enable
 /// `serde_json/arbitrary_precision`, which would turn numbers into
@@ -160,13 +167,12 @@ pub async fn invoke_step(
   vm: &ferrijs::VmHandle,
   idx: usize,
   params: Vec<JsArg>,
-  data_table: Option<Vec<Vec<String>>>,
-  doc_string: Option<String>,
+  blocks: Vec<BlockArg>,
   step_title: Option<String>,
   source: String,
 ) -> Result<StepOutcome, ScriptError> {
   crate::vm_with!(vm => |ctx| {
-    let cucumber_arity = params.len() + usize::from(data_table.is_some()) + usize::from(doc_string.is_some());
+    let cucumber_arity = params.len() + blocks.len();
     let (func, world, wrapper, timeout_ms, world_first, world_fixture) = with_registry(&ctx, |reg| {
       let step = reg
         .steps
@@ -228,12 +234,14 @@ pub async fn invoke_step(
         JsArg::Null => args.push_arg(Value::new_null(ctx.clone())).map_err(map_err)?,
       }
     }
-    if let Some(rows) = data_table {
-      let dt = Class::instance(ctx.clone(), DataTableJs { rows }).map_err(map_err)?;
-      args.push_arg(dt).map_err(map_err)?;
-    }
-    if let Some(s) = doc_string {
-      args.push_arg(s).map_err(map_err)?;
+    for block in blocks {
+      match block {
+        BlockArg::Table(rows) => {
+          let table = Class::instance(ctx.clone(), DataTableJs { rows }).map_err(map_err)?;
+          args.push_arg(table).map_err(map_err)?;
+        },
+        BlockArg::DocString(text) => args.push_arg(text).map_err(map_err)?,
+      }
     }
 
     await_definition_call(&ctx, &func, args, timeout_ms, &source).await

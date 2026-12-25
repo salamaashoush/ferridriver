@@ -6,10 +6,11 @@ use super::registrars::extract_regexp_pattern;
 use crate::bindings::registry::{ParamTypeReg, throw_script_error, with_registry};
 use crate::error::ScriptError;
 
-fn extract_param_regexp(ctx: &Ctx<'_>, rx_val: &Value<'_>) -> rquickjs::Result<String> {
+fn extract_param_regexp(ctx: &Ctx<'_>, rx_val: &Value<'_>) -> rquickjs::Result<Vec<String>> {
   if let Some(s) = rx_val.as_string() {
     return s
       .to_string()
+      .map(|s| vec![s])
       .map_err(|e| throw_script_error(ctx, &ScriptError::internal(e.to_string())));
   }
   if let Some(arr) = rx_val.as_array() {
@@ -38,12 +39,12 @@ fn extract_param_regexp(ctx: &Ctx<'_>, rx_val: &Value<'_>) -> rquickjs::Result<S
         &ScriptError::internal("parameter type regexp array must not be empty".to_string()),
       ));
     }
-    return Ok(parts.join("|"));
+    return Ok(parts);
   }
   if let Some(o) = rx_val.as_object()
     && let Some(src) = extract_regexp_pattern(o)
   {
-    return Ok(src);
+    return Ok(vec![src]);
   }
   Err(throw_script_error(
     ctx,
@@ -61,7 +62,10 @@ pub(super) fn make_define_parameter_type_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Re
     let rx_val: Value<'_> = def
       .get("regexp")
       .map_err(|e| throw_script_error(&ctx, &ScriptError::internal(e.to_string())))?;
-    let regexp = extract_param_regexp(&ctx, &rx_val)?;
+    let regexps = extract_param_regexp(&ctx, &rx_val)?;
+    let flag = |name: &str| def.get::<_, Option<bool>>(name).ok().flatten();
+    let use_for_snippets = flag("useForSnippets").unwrap_or(true);
+    let prefer_for_regexp_match = flag("preferForRegexpMatch").unwrap_or(false);
     let transformer = def
       .get::<_, Value<'_>>("transformer")
       .ok()
@@ -70,7 +74,9 @@ pub(super) fn make_define_parameter_type_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Re
     with_registry(&ctx, |reg| {
       reg.param_types.push(ParamTypeReg {
         name,
-        regexp,
+        regexps,
+        use_for_snippets,
+        prefer_for_regexp_match,
         transformer,
       });
     })
@@ -112,7 +118,9 @@ pub struct CollectedHook {
 #[derive(Debug, Clone)]
 pub struct CollectedParamType {
   pub name: String,
-  pub regexp: String,
+  pub regexps: Vec<String>,
+  pub use_for_snippets: bool,
+  pub prefer_for_regexp_match: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -121,6 +129,8 @@ pub struct CollectedRegistry {
   pub steps: Vec<CollectedStep>,
   pub hooks: Vec<CollectedHook>,
   pub param_types: Vec<CollectedParamType>,
+  /// Where what steps and hooks attach is taken from.
+  pub attachments: crate::bindings::registry::AttachmentQueue,
   /// The `test.extend` chains this VM registered, indexed by fixture
   /// set — the table
   /// [`dominant_fixture_set`](ferridriver_test::fixture_graph::dominant_fixture_set)
@@ -171,6 +181,7 @@ pub async fn collect_registry(vm: &ferrijs::VmHandle) -> Result<CollectedRegistr
       default_timeout_ms: reg.default_timeout_ms,
       fixture_sets,
       fixtures,
+      attachments: reg.attachments.clone(),
       steps: reg
         .steps
         .iter()
@@ -203,7 +214,9 @@ pub async fn collect_registry(vm: &ferrijs::VmHandle) -> Result<CollectedRegistr
         .iter()
         .map(|p| CollectedParamType {
           name: p.name.clone(),
-          regexp: p.regexp.clone(),
+          regexps: p.regexps.clone(),
+          use_for_snippets: p.use_for_snippets,
+          prefer_for_regexp_match: p.prefer_for_regexp_match,
         })
         .collect(),
     })

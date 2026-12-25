@@ -299,6 +299,7 @@ async fn profile_runner_overhead() -> Vec<String> {
     use_options: None,
   };
   let plan = TestPlan {
+    documents: std::sync::Arc::default(),
     repetitions_expanded: false,
     suites: vec![TestSuite {
       name: "noop".into(),

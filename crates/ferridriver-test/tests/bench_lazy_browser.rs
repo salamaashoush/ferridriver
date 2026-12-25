@@ -35,6 +35,7 @@ fn make_test(i: usize) -> TestCase {
 /// line that reports the run.
 async fn run_bench(label: &str, num_tests: usize, num_workers: u32) -> String {
   let plan = TestPlan {
+    documents: std::sync::Arc::default(),
     repetitions_expanded: false,
     suites: vec![TestSuite {
       name: "no_browser".into(),

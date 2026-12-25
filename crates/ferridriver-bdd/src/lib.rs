@@ -64,6 +64,7 @@ pub mod filter;
 pub mod gherkin;
 pub mod hook;
 pub mod js;
+pub mod messages;
 pub mod param_type;
 pub mod registry;
 // Reporters have been unified into ferridriver_test::reporter (including bdd/ submodule).
@@ -855,7 +856,12 @@ mod macro_tests {
     let tags = vec!["@__macro_test_tag".to_string()];
     registry
       .hooks()
-      .run_scenario(crate::hook::HookPoint::BeforeScenario, &mut world, &tags)
+      .run_scenario(
+        crate::hook::HookPoint::BeforeScenario,
+        &mut world,
+        &tags,
+        &crate::executor::NoopObserver,
+      )
       .await
       .unwrap();
     assert!(NEG_ORDER_HOOK_RAN.load(Ordering::SeqCst));

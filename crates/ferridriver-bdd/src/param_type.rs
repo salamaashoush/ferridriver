@@ -15,6 +15,9 @@ pub struct CustomParamType {
   pub name: String,
   /// Regex pattern to match (e.g., "red|green|blue").
   pub regex: String,
+  /// The regular expressions `regex` was put together from, where there were
+  /// several.
+  pub alternatives: Vec<String>,
   /// Optional transformer function that converts the matched text to a `StepParam`.
   pub transformer: Option<ParamTransformer>,
   /// Whether this parameter type should be considered when generating step snippets (default: `true`).
@@ -31,10 +34,19 @@ impl CustomParamType {
     Self {
       name: name.into(),
       regex: regex.into(),
+      alternatives: Vec::new(),
       transformer: None,
       use_for_snippets: true,
       prefer_for_regexp_match: false,
     }
+  }
+}
+
+impl CustomParamType {
+  /// Whether `source` is a regular expression it was defined with.
+  #[must_use]
+  pub fn is_of(&self, source: &str) -> bool {
+    self.regex == source || self.alternatives.iter().any(|regex| regex == source)
   }
 }
 

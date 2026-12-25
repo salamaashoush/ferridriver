@@ -106,6 +106,7 @@ enum StepOutcome {
   Skipped,
   Pending,
   Undefined,
+  Ambiguous,
 }
 
 impl From<ferridriver_bdd::scenario::StepStatus> for StepOutcome {
@@ -117,6 +118,7 @@ impl From<ferridriver_bdd::scenario::StepStatus> for StepOutcome {
       StepStatus::Skipped => Self::Skipped,
       StepStatus::Pending => Self::Pending,
       StepStatus::Undefined => Self::Undefined,
+      StepStatus::Ambiguous => Self::Ambiguous,
     }
   }
 }
@@ -237,7 +239,7 @@ impl From<ScenarioResult> for ScenarioJson {
 
 impl ScenarioJson {
   fn of_js(r: JsScenarioResult, strict: bool) -> Self {
-    let broke = |step: &JsStepResult| matches!(step.status, JsStepStatus::Failed(_));
+    let broke = |step: &JsStepResult| matches!(step.status, JsStepStatus::Failed(_) | JsStepStatus::Ambiguous(_));
     let status = if r.passed {
       ScenarioOutcome::Passed
     } else if r.skipped {
@@ -257,6 +259,7 @@ impl ScenarioJson {
           JsStepStatus::Skipped => (StepOutcome::Skipped, None),
           JsStepStatus::Pending => (StepOutcome::Pending, None),
           JsStepStatus::Failed(e) => (StepOutcome::Failed, Some(e)),
+          JsStepStatus::Ambiguous(e) => (StepOutcome::Ambiguous, Some(e)),
           JsStepStatus::Undefined(e) => (StepOutcome::Undefined, Some(e)),
         };
         if let Some(ref e) = error

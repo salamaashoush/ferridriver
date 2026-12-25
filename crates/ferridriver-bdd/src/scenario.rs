@@ -62,6 +62,8 @@ pub struct ScenarioSource {
   /// Cucumber's `element.line`: the row's line for a Scenario Outline,
   /// the scenario's own otherwise.
   pub scenario_line: usize,
+  /// The id of the scenario among the run's documents.
+  pub pickle_id: String,
   /// Every tag on this scenario, with the line it was written on —
   /// Cucumber's pickle tags: feature, rule, scenario and Examples.
   pub tags: Vec<SourceTag>,
@@ -478,6 +480,7 @@ impl<'a> Expansion<'a> {
         .map(|step| self.step(step, row.as_ref(), &mut kind)),
     );
 
+    let id = self.ids.take();
     let feature = &self.parsed.feature;
     let position = row.as_ref().map_or(scenario.location, |row| row.row.location);
     let source = ScenarioSource {
@@ -490,6 +493,7 @@ impl<'a> Expansion<'a> {
       scenario_keyword: scenario.keyword.clone(),
       scenario_description: scenario.description.clone(),
       scenario_line: position.line,
+      pickle_id: id.to_string(),
       tags: tags.iter().copied().map(SourceTag::from).collect(),
     };
     ScenarioExecution {
@@ -501,7 +505,7 @@ impl<'a> Expansion<'a> {
       steps,
       location: format!("{}:{}", self.parsed.path.display(), position.line),
       source,
-      id: self.ids.take(),
+      id,
       ast_node_ids: std::iter::once(scenario.id)
         .chain(row.as_ref().map(|row| row.row.id))
         .collect(),
@@ -581,7 +585,24 @@ pub enum StepStatus {
   Failed,
   Skipped,
   Undefined,
+  /// More than one definition matches it.
+  Ambiguous,
   Pending,
+}
+
+impl StepStatus {
+  /// What Cucumber Messages call it.
+  #[must_use]
+  pub const fn message(self) -> &'static str {
+    match self {
+      Self::Passed => "PASSED",
+      Self::Failed => "FAILED",
+      Self::Skipped => "SKIPPED",
+      Self::Undefined => "UNDEFINED",
+      Self::Ambiguous => "AMBIGUOUS",
+      Self::Pending => "PENDING",
+    }
+  }
 }
 
 /// Status of a scenario execution.

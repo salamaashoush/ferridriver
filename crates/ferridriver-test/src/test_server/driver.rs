@@ -632,6 +632,7 @@ async fn forward_run(
       | ReporterEvent::RunFinished { .. }
       | ReporterEvent::TestOutput { .. }
       | ReporterEvent::WorkerStarted { .. }
+      | ReporterEvent::RunHookFinished(_)
       | ReporterEvent::WorkerFinished { .. } => {},
     }
   }
@@ -866,6 +867,7 @@ mod tests {
   #[test]
   fn retain_drops_emptied_suites_and_recounts() {
     let mut plan = TestPlan {
+      documents: std::sync::Arc::default(),
       repetitions_expanded: false,
       suites: vec![crate::model::TestSuite {
         name: "s".into(),
@@ -969,6 +971,7 @@ mod tests {
   #[test]
   fn test_ids_are_resolved_against_the_project_asked_about() {
     let plan = || TestPlan {
+      documents: std::sync::Arc::default(),
       repetitions_expanded: false,
       suites: vec![crate::model::TestSuite {
         name: "s".into(),

@@ -58,12 +58,12 @@ pub use ferrijs::vm_with;
 pub use bindings::native_modules::{is_reserved_specifier, module_aliases, native_module_names, set_module_aliases};
 pub use bindings::registry::net_entry_subsumed;
 pub use bindings::{
-  ArtifactsJs, BrowserContextJs, CONTEXT_OPTIONS, CONTRIBUTION_POINTS, CollectedAnnotation, CollectedFileConfigure,
-  CollectedFileUse, CollectedFixture, CollectedHook, CollectedRegistry, CollectedStep, CollectedSuite, CollectedTest,
-  CollectedTestHook, CollectedTests, ExtensionBinding, ExtensionCommandsJs, FORWARDED_CONTEXT_KEYS, HookArg,
-  HttpClientJs, HttpResponseJs, JsArg, KeyboardJs, LocatorJs, MouseJs, OptionFixtures, PageJs, ScenarioSpec,
-  ScriptAttachment, StepOutcome, TEST_SKIP_SENTINEL, TOOL_CONTEXT_KEYS, begin_scenario, begin_script, begin_test,
-  close_test, collect_registry, collect_tests, drain_attachments, end_scenario, install_extensions, invoke_hook,
+  ArtifactsJs, BlockArg, BrowserContextJs, CONTEXT_OPTIONS, CONTRIBUTION_POINTS, CollectedAnnotation,
+  CollectedFileConfigure, CollectedFileUse, CollectedFixture, CollectedHook, CollectedRegistry, CollectedStep,
+  CollectedSuite, CollectedTest, CollectedTestHook, CollectedTests, ExtensionBinding, ExtensionCommandsJs,
+  FORWARDED_CONTEXT_KEYS, HookArg, HttpClientJs, HttpResponseJs, JsArg, KeyboardJs, LocatorJs, MouseJs, OptionFixtures,
+  PageJs, ScenarioSpec, ScriptAttachment, StepOutcome, TEST_SKIP_SENTINEL, TOOL_CONTEXT_KEYS, begin_scenario,
+  begin_script, begin_test, close_test, collect_registry, collect_tests, end_scenario, install_extensions, invoke_hook,
   invoke_step, open_test, run_script_body, run_standalone_hook, run_test_body, run_test_hook, set_hook_world,
   set_up_test_body, teardown_worker_fixtures,
 };

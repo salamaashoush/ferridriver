@@ -1,5 +1,5 @@
 use super::collect::collect_registry;
-use super::invoke::{HookArg, JsArg, PickleStepArg, StepOutcome, invoke_hook, invoke_step};
+use super::invoke::{BlockArg, HookArg, JsArg, PickleStepArg, StepOutcome, invoke_hook, invoke_step};
 use super::set_default_timeout_if_unset;
 use super::world::{ScenarioSpec, begin_scenario, end_scenario};
 
@@ -145,8 +145,7 @@ async fn playwright_bdd_native_module_exports_and_create_bdd_defaults() {
     &vm,
     0,
     vec![],
-    None,
-    None,
+    vec![],
     Some("config check".into()),
     bundle.module_name.clone(),
   )
@@ -156,8 +155,7 @@ async fn playwright_bdd_native_module_exports_and_create_bdd_defaults() {
     &vm,
     1,
     vec![JsArg::Int(7)],
-    None,
-    None,
+    vec![],
     Some("world step 7".into()),
     bundle.module_name.clone(),
   )
@@ -167,8 +165,7 @@ async fn playwright_bdd_native_module_exports_and_create_bdd_defaults() {
     &vm,
     2,
     vec![],
-    None,
-    None,
+    vec![],
     Some("verify world".into()),
     bundle.module_name.clone(),
   )
@@ -265,7 +262,7 @@ async fn cucumber_parity_regexp_flags_param_types_world_attach_link_and_datatabl
   let vm = session.vm_handle();
   let reg = collect_registry(&vm).await.unwrap();
   assert_eq!(reg.steps[0].pattern, "(?i:^case insensitive$)");
-  assert_eq!(reg.param_types[0].regexp, r"(?i:(\d+),(\d+))|(\d+):(\d+)");
+  assert_eq!(reg.param_types[0].regexps, [r"(?i:(\d+),(\d+))", r"(\d+):(\d+)"]);
   assert_eq!(reg.hooks[0].name.as_deref(), Some("setup-hook"));
   assert_eq!(reg.hooks[0].order, Some(-5));
   assert_eq!(reg.hooks[1].name.as_deref(), Some("step-hook"));
@@ -321,8 +318,7 @@ async fn cucumber_parity_regexp_flags_param_types_world_attach_link_and_datatabl
       type_name: "coord".into(),
       groups: vec!["2".into(), "3".into()],
     }],
-    Some(vec![vec!["k".into(), "v".into()]]),
-    None,
+    vec![BlockArg::Table(vec![vec!["k".into(), "v".into()]])],
     Some("case insensitive".into()),
     bundle.module_name.clone(),
   )
@@ -394,13 +390,13 @@ async fn skip_and_timeout_seeding_work_in_sync_async_steps_and_hooks() {
     StepOutcome::Skipped
   );
   assert_eq!(
-    invoke_step(&vm, 0, vec![], None, None, None, bundle.module_name.clone())
+    invoke_step(&vm, 0, vec![], vec![], None, bundle.module_name.clone())
       .await
       .unwrap(),
     StepOutcome::Skipped
   );
   assert_eq!(
-    invoke_step(&vm, 1, vec![], None, None, None, bundle.module_name.clone())
+    invoke_step(&vm, 1, vec![], vec![], None, bundle.module_name.clone())
       .await
       .unwrap(),
     StepOutcome::Pending

@@ -5,8 +5,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use ferridriver_script::{
   BundleSourceMap, CollectedRegistry, ExtensionHost, HookArg, JsArg, RunContext, ScenarioSpec, ScriptEngineConfig,
-  Session, begin_scenario, bundle_and_compile, collect_registry, drain_attachments, end_scenario, eval_bundle,
-  invoke_hook, invoke_step, teardown_worker_fixtures,
+  Session, begin_scenario, bundle_and_compile, collect_registry, end_scenario, eval_bundle, invoke_hook, invoke_step,
+  teardown_worker_fixtures,
 };
 use ferridriver_test::fixture_graph::dominant_fixture_set;
 use ferridriver_test::host::{InfoBridge, TestWorldData};
@@ -164,7 +164,7 @@ async fn execute(
     Action::Step { index, args } => {
       let args: Vec<JsArg> = args.into_iter().map(Into::into).collect();
       Ok(
-        match invoke_step(&vm, index, args, None, None, None, module.to_string()).await {
+        match invoke_step(&vm, index, args, Vec::new(), None, module.to_string()).await {
           Ok(outcome) => json!({ "outcome": format!("{outcome:?}") }),
           Err(error) => json!({ "error": error }),
         },
@@ -183,8 +183,9 @@ async fn execute(
       Ok(json!({ "outcome": format!("{outcome:?}") }))
     },
     Action::Drain => Ok(Value::Array(
-      drain_attachments(&vm)
-        .await?
+      registry
+        .attachments
+        .take()
         .into_iter()
         .map(|attachment| json!({ "bytes": attachment.bytes, "mediaType": attachment.media_type }))
         .collect(),

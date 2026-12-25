@@ -646,6 +646,7 @@ mod tests {
   fn make_plan(tests: Vec<TestCase>, suite_annotations: Vec<TestAnnotation>) -> TestPlan {
     let total = tests.len();
     TestPlan {
+      documents: std::sync::Arc::default(),
       repetitions_expanded: false,
       suites: vec![TestSuite {
         name: "suite".into(),

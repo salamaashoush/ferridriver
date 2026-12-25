@@ -24,7 +24,7 @@ use async_trait::async_trait;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-use super::{Reporter, ReporterEvent, RunStatus, StepFinishedEvent, StepStartedEvent, TestOutputEvent};
+use super::{Reporter, ReporterEvent, RunHookOutcome, RunStatus, StepFinishedEvent, StepStartedEvent, TestOutputEvent};
 use crate::model::{
   Attachment, AttachmentBody, ExpectedStatus, StepCategory, StepLocation, StepStatus, TestAnnotation, TestFailure,
   TestId, TestOutcome, TestStatus, TestStep,
@@ -127,6 +127,18 @@ pub enum WireEvent {
     error: WireFailure,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worker_info: Option<Box<crate::reporter::api::WorkerInfo>>,
+  },
+  RunHookFinished {
+    hook_id: String,
+    #[serde(default)]
+    project: String,
+    worker_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    start_us: u64,
+    duration_us: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<WireAttachment>,
   },
   WorkerFinished {
     worker_id: u32,
@@ -370,6 +382,17 @@ fn epoch_ms(time: SystemTime) -> u64 {
     .unwrap_or_default()
 }
 
+fn epoch_us(time: SystemTime) -> u64 {
+  let since = time.duration_since(SystemTime::UNIX_EPOCH).ok();
+  since
+    .and_then(|since| u64::try_from(since.as_micros()).ok())
+    .unwrap_or_default()
+}
+
+fn from_epoch_us(us: u64) -> SystemTime {
+  SystemTime::UNIX_EPOCH + Duration::from_micros(us)
+}
+
 fn from_epoch_ms(ms: u64) -> SystemTime {
   SystemTime::UNIX_EPOCH + Duration::from_millis(ms)
 }
@@ -382,12 +405,7 @@ fn wire_steps(steps: &[TestStep]) -> Vec<WireStep> {
       title: s.title.clone(),
       category: step_category_str(&s.category).to_string(),
       duration_ms: u64::try_from(s.duration.as_millis()).unwrap_or(u64::MAX),
-      start_us: s
-        .start_time
-        .duration_since(std::time::SystemTime::UNIX_EPOCH)
-        .ok()
-        .and_then(|since| u64::try_from(since.as_micros()).ok())
-        .unwrap_or_default(),
+      start_us: epoch_us(s.start_time),
       subtitle: s.subtitle.clone(),
       params: s.params.clone(),
       status: step_status_str(s.status).to_string(),
@@ -411,7 +429,7 @@ fn runtime_steps(steps: Vec<WireStep>) -> Vec<TestStep> {
       duration: Duration::from_millis(s.duration_ms),
       subtitle: s.subtitle,
       params: s.params,
-      start_time: std::time::SystemTime::UNIX_EPOCH + Duration::from_micros(s.start_us),
+      start_time: from_epoch_us(s.start_us),
       status: parse_step_status(&s.status),
       error: s.error,
       location: s.location.and_then(WireStepLocation::into_runtime),
@@ -437,6 +455,38 @@ pub(crate) trait ResourceSink {
   fn store(&mut self, name_hint: &str, content_type: &str, bytes: &[u8]) -> Option<Stored>;
 }
 
+fn wire_attachment(attachment: &Attachment, sink: &mut dyn ResourceSink) -> WireAttachment {
+  let (path, resource) = match &attachment.body {
+    AttachmentBody::Path(path) => (Some(path.display().to_string()), None),
+    AttachmentBody::Bytes(bytes) => match sink.store(&attachment.name, &attachment.content_type, bytes) {
+      Some(Stored::Path(path)) => (Some(path), None),
+      Some(Stored::Resource(name)) => (None, Some(name)),
+      None => (None, None),
+    },
+  };
+  WireAttachment {
+    name: attachment.name.clone(),
+    content_type: attachment.content_type.clone(),
+    path,
+    resource,
+    step_id: attachment.step_id.clone(),
+  }
+}
+
+fn runtime_attachment(wire: WireAttachment, resources: &FxHashMap<String, Vec<u8>>) -> Option<Attachment> {
+  let body = match (wire.path, wire.resource) {
+    (Some(path), _) => AttachmentBody::Path(PathBuf::from(path)),
+    (None, Some(resource)) => AttachmentBody::Bytes(resources.get(&resource).cloned()?),
+    (None, None) => return None,
+  };
+  Some(Attachment {
+    name: wire.name,
+    content_type: wire.content_type,
+    body,
+    step_id: wire.step_id,
+  })
+}
+
 impl WireOutcome {
   fn from_runtime(outcome: &TestOutcome, sink: &mut dyn ResourceSink) -> Self {
     Self {
@@ -451,29 +501,7 @@ impl WireOutcome {
       attachments: outcome
         .attachments
         .iter()
-        .map(|a| match &a.body {
-          AttachmentBody::Path(path) => WireAttachment {
-            name: a.name.clone(),
-            content_type: a.content_type.clone(),
-            path: Some(path.display().to_string()),
-            resource: None,
-            step_id: a.step_id.clone(),
-          },
-          AttachmentBody::Bytes(bytes) => {
-            let (path, resource) = match sink.store(&a.name, &a.content_type, bytes) {
-              Some(Stored::Path(path)) => (Some(path), None),
-              Some(Stored::Resource(name)) => (None, Some(name)),
-              None => (None, None),
-            };
-            WireAttachment {
-              name: a.name.clone(),
-              content_type: a.content_type.clone(),
-              path,
-              resource,
-              step_id: a.step_id.clone(),
-            }
-          },
-        })
+        .map(|attachment| wire_attachment(attachment, sink))
         .collect(),
       snapshots: outcome.snapshots.clone(),
       steps: wire_steps(&outcome.steps),
@@ -504,19 +532,7 @@ impl WireOutcome {
       attachments: self
         .attachments
         .into_iter()
-        .filter_map(|a| {
-          let body = match (a.path, a.resource) {
-            (Some(path), _) => AttachmentBody::Path(PathBuf::from(path)),
-            (None, Some(resource)) => AttachmentBody::Bytes(resources.get(&resource).cloned()?),
-            (None, None) => return None,
-          };
-          Some(Attachment {
-            name: a.name,
-            content_type: a.content_type,
-            body,
-            step_id: a.step_id,
-          })
-        })
+        .filter_map(|attachment| runtime_attachment(attachment, resources))
         .collect(),
       snapshots: self.snapshots,
       steps: runtime_steps(self.steps),
@@ -633,6 +649,15 @@ impl WireEvent {
         error: wire_failure(error, sink),
         worker_info: worker_info.clone(),
       },
+      ReporterEvent::RunHookFinished(hook) => Self::RunHookFinished {
+        hook_id: hook.hook_id.clone(),
+        project: hook.project.clone(),
+        worker_id: hook.worker_id,
+        error: hook.error.clone(),
+        start_us: epoch_us(hook.start_time),
+        duration_us: u64::try_from(hook.duration.as_micros()).unwrap_or(u64::MAX),
+        attachments: hook.attachments.iter().map(|a| wire_attachment(a, sink)).collect(),
+      },
       ReporterEvent::WorkerFinished { worker_id } => Self::WorkerFinished { worker_id: *worker_id },
       ReporterEvent::RunFinished {
         total,
@@ -704,6 +729,26 @@ impl WireEvent {
         error: Box::new(runtime_failure(error, resources)),
         worker_info,
       },
+      Self::RunHookFinished {
+        hook_id,
+        project,
+        worker_id,
+        error,
+        start_us,
+        duration_us,
+        attachments,
+      } => ReporterEvent::RunHookFinished(Arc::new(RunHookOutcome {
+        hook_id,
+        project,
+        worker_id,
+        error,
+        start_time: from_epoch_us(start_us),
+        duration: Duration::from_micros(duration_us),
+        attachments: attachments
+          .into_iter()
+          .filter_map(|attachment| runtime_attachment(attachment, resources))
+          .collect(),
+      })),
       Self::WorkerFinished { worker_id } => ReporterEvent::WorkerFinished { worker_id },
       Self::RunFinished {
         total,

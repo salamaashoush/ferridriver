@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use ferridriver::error::Result;
 
+use crate::executor::StepObserver;
 use crate::filter::TagExpression;
 use crate::step::StepLocation;
 use crate::world::BrowserWorld;
@@ -23,6 +24,14 @@ pub enum HookPoint {
   AfterScenario,
   BeforeStep,
   AfterStep,
+}
+
+impl Hook {
+  /// What the documents of a run call it.
+  #[must_use]
+  pub fn id(&self) -> String {
+    format!("hook {}", self.location)
+  }
 }
 
 impl HookPoint {
@@ -150,24 +159,39 @@ impl HookRegistry {
   /// # Errors
   ///
   /// The first error for `Before*` hooks, or all errors combined for `After*` hooks.
-  pub async fn run_scenario(&self, point: HookPoint, world: &mut BrowserWorld, tags: &[String]) -> Result<()> {
-    Self::run(point, &self.get(point, tags), world).await
+  pub async fn run_scenario(
+    &self,
+    point: HookPoint,
+    world: &mut BrowserWorld,
+    tags: &[String],
+    observer: &dyn StepObserver,
+  ) -> Result<()> {
+    Self::run(point, &self.get(point, tags), world, observer).await
   }
 
-  /// Run `hooks` of `point` in order, as [`Self::run_scenario`] does.
+  /// Run `hooks` of `point` in order, as [`Self::run_scenario`] does,
+  /// telling `observer` of each.
   ///
   /// # Errors
   ///
   /// The first error for `Before*` hooks, or all errors combined for `After*` hooks.
-  pub async fn run(point: HookPoint, hooks: &[&Hook], world: &mut BrowserWorld) -> Result<()> {
+  pub async fn run(
+    point: HookPoint,
+    hooks: &[&Hook],
+    world: &mut BrowserWorld,
+    observer: &dyn StepObserver,
+  ) -> Result<()> {
     let run_all = point.is_after();
     let mut errors = Vec::new();
     for hook in hooks {
+      observer.on_hook_start(hook).await;
       let res = match &hook.handler {
         HookHandler::Scenario(handler) => handler(world).await,
         HookHandler::Global(handler) => handler().await,
         HookHandler::Step(_) => Ok(()),
       };
+      let error = res.as_ref().err().map(ferridriver::FerriError::display_named);
+      observer.on_hook(hook, error).await;
       if let Err(e) = res {
         if run_all {
           errors.push(e);
@@ -290,6 +314,7 @@ mod tests {
   use std::sync::Mutex;
 
   use super::*;
+  use crate::executor::NoopObserver;
 
   fn make_world() -> BrowserWorld {
     let test_info = Arc::new(ferridriver_test::model::TestInfo::new_anonymous());
@@ -363,11 +388,11 @@ mod tests {
 
     let mut world = make_world();
     reg
-      .run_scenario(HookPoint::BeforeScenario, &mut world, &[])
+      .run_scenario(HookPoint::BeforeScenario, &mut world, &[], &NoopObserver)
       .await
       .unwrap();
     reg
-      .run_scenario(HookPoint::AfterScenario, &mut world, &[])
+      .run_scenario(HookPoint::AfterScenario, &mut world, &[], &NoopObserver)
       .await
       .unwrap();
 
@@ -388,7 +413,7 @@ mod tests {
 
     let mut world = make_world();
     let err = reg
-      .run_scenario(HookPoint::AfterScenario, &mut world, &[])
+      .run_scenario(HookPoint::AfterScenario, &mut world, &[], &NoopObserver)
       .await
       .unwrap_err();
     // All 3 ran (LIFO: third, second, first).

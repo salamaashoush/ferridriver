@@ -30,6 +30,7 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 anyhow = { workspace = true }
 regex = { workspace = true }
+fancy-regex = { workspace = true }
 
 inventory = "0.3"
 rustc-hash = "2"

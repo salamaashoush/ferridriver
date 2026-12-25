@@ -1293,7 +1293,9 @@ impl Reporter for JsReporter {
         };
         self.end(result).await;
       },
-      ReporterEvent::WorkerStarted { .. } | ReporterEvent::WorkerFinished { .. } => {},
+      ReporterEvent::WorkerStarted { .. }
+      | ReporterEvent::RunHookFinished(_)
+      | ReporterEvent::WorkerFinished { .. } => {},
     }
   }
 
@@ -1495,6 +1497,7 @@ export default class ModeReporter {
     let mut reporter = module.reporter();
 
     let preamble = api::RunPreamble {
+      documents: Vec::new(),
       config: serde_json::json!({}),
       suite: api::Suite {
         kind: api::SuiteKind::Root,

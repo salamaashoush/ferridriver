@@ -20,31 +20,36 @@
 //! scenario that worker runs.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, OnceLock, PoisonError, RwLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use dashmap::DashMap;
 use ferridriver_script::bindings::bdd::{
   PickleStepArg, WorkerHookWorld, set_default_timeout_if_unset, set_worker_hook_world,
 };
+use ferridriver_script::bindings::registry::AttachmentQueue;
 use ferridriver_script::{
-  CompiledBundle, CompiledBundleExt as _, HookArg, InMemoryVars, JsArg, RunContext, ScenarioSpec, ScriptAttachment,
-  ScriptEngineConfig, Session, StepOutcome, TEST_SKIP_SENTINEL, VmHandle, begin_scenario, bundle_and_compile,
-  collect_registry, drain_attachments, end_scenario, eval_bundle, invoke_hook, invoke_step, is_source_file,
+  BlockArg, CompiledBundle, CompiledBundleExt as _, HookArg, InMemoryVars, JsArg, RunContext, ScenarioSpec,
+  ScriptAttachment, ScriptEngineConfig, Session, StepOutcome, TEST_SKIP_SENTINEL, VmHandle, begin_scenario,
+  bundle_and_compile, collect_registry, end_scenario, eval_bundle, invoke_hook, invoke_step, is_source_file,
 };
 use ferridriver_test::FixturePool;
 use ferridriver_test::fixture_graph::dominant_fixture_set;
 use ferridriver_test::host::{InfoBridge, TestWorldData, static_annotation_pairs};
 use ferridriver_test::model::{
-  AttachmentBody, EachHook, TestFailure, TestFixtures, TestInfo, TestModifiers, TestStatus,
+  Attachment, AttachmentBody, EachHook, StepHandle, TestFailure, TestFixtures, TestInfo, TestModifiers, TestStatus,
 };
+use ferridriver_test::reporter::{EventBus, ReporterEvent, RunHookOutcome};
 use tokio::sync::OnceCell;
 
-use crate::feature::FeatureSet;
+use crate::feature::{FeatureSet, ParsedFeature};
 use crate::filter::TagExpression;
+use crate::messages::{Documents, HookDocument};
 use crate::param_type::CustomParamType;
 use crate::registry::StepRegistry;
-use crate::scenario::ScenarioExecution;
+use crate::scenario::{ScenarioExecution, ScenarioStep, StepStatus};
+use crate::snippet::SnippetStyle;
 use crate::step::{MatchError, StepError, StepFixtures, StepHandler, StepKind, StepLocation, StepMatch, StepParam};
 use crate::world::BrowserWorld;
 
@@ -57,10 +62,14 @@ const DEFAULT_STEP_GLOBS: &[&str] = &[
   "step_definitions/**/*.ts",
 ];
 
-/// Typed world state carrying the currently executing step's text into
+/// Typed world state carrying the currently executing step into
 /// [`js_step_handler`] so `invoke_step` updates `$step.title` in-place
 /// without an extra VM round-trip.
-struct CurrentStepTitle(String);
+struct CurrentStep {
+  title: String,
+  /// Its table is written before its doc string.
+  table_first: bool,
+}
 
 /// Status of one step in a JS-driven scenario.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +78,30 @@ pub enum JsStepStatus {
   Failed(String),
   Skipped,
   Undefined(String),
+  /// More than one definition matches it.
+  Ambiguous(String),
   Pending,
+}
+
+impl JsStepStatus {
+  /// What Cucumber calls it, the worst of several being the last here.
+  const fn kind(&self) -> StepStatus {
+    match self {
+      Self::Passed => StepStatus::Passed,
+      Self::Failed(_) => StepStatus::Failed,
+      Self::Skipped => StepStatus::Skipped,
+      Self::Undefined(_) => StepStatus::Undefined,
+      Self::Ambiguous(_) => StepStatus::Ambiguous,
+      Self::Pending => StepStatus::Pending,
+    }
+  }
+
+  const fn error(&self) -> Option<&String> {
+    match self {
+      Self::Failed(error) | Self::Undefined(error) | Self::Ambiguous(error) => Some(error),
+      Self::Passed | Self::Skipped | Self::Pending => None,
+    }
+  }
 }
 
 /// Result of one step.
@@ -111,30 +143,34 @@ impl JsStepsRun {
     self.failed = true;
   }
 
-  /// The result an `After` hook reads.
-  const fn status(&self) -> &'static str {
-    if self.failed {
-      "FAILED"
-    } else if self.skipped {
-      "SKIPPED"
-    } else {
-      "PASSED"
-    }
+  /// The result an `After` hook reads: that of the step that went worst.
+  fn status(&self) -> &'static str {
+    let badness = |status: &StepStatus| match status {
+      StepStatus::Passed => 0,
+      StepStatus::Skipped => 1,
+      StepStatus::Pending => 2,
+      StepStatus::Undefined => 3,
+      StepStatus::Ambiguous => 4,
+      StepStatus::Failed => 5,
+    };
+    let steps = self.steps.iter().map(|step| step.status.kind());
+    let hooks = self.skipped.then_some(StepStatus::Skipped);
+    let worst = steps.chain(hooks).max_by_key(badness);
+    worst.unwrap_or(StepStatus::Passed).message()
   }
 
   /// What the first step that did not pass said.
   fn message(&self) -> Option<String> {
     self.steps.iter().find_map(|step| match &step.status {
-      JsStepStatus::Failed(m) | JsStepStatus::Undefined(m) => Some(m.clone()),
       JsStepStatus::Pending => Some(format!("pending: {}{}", step.keyword, step.text)),
-      JsStepStatus::Passed | JsStepStatus::Skipped => None,
+      status => status.error().cloned(),
     })
   }
 
   /// The test outcome this makes. Not strict, an undefined or pending step
   /// is reported as such and does not fail the test.
   fn verdict(&self, strict: bool) -> Result<(), TestFailure> {
-    let failed = |step: &JsStepResult| matches!(step.status, JsStepStatus::Failed(_));
+    let failed = |step: &JsStepResult| matches!(step.status, JsStepStatus::Failed(_) | JsStepStatus::Ambiguous(_));
     if self.failed && (strict || self.steps.iter().any(failed)) {
       let message = self.message().unwrap_or_else(|| "scenario failed".to_string());
       return Err(TestFailure::msg(message));
@@ -196,6 +232,18 @@ impl HookKind {
     matches!(self, Self::AfterAll | Self::After | Self::AfterStep)
   }
 
+  /// What the documents of a run call it.
+  const fn message(self) -> &'static str {
+    match self {
+      Self::BeforeAll => "BEFORE_TEST_RUN",
+      Self::AfterAll => "AFTER_TEST_RUN",
+      Self::Before => "BEFORE_TEST_CASE",
+      Self::After => "AFTER_TEST_CASE",
+      Self::BeforeStep => "BEFORE_TEST_STEP",
+      Self::AfterStep => "AFTER_TEST_STEP",
+    }
+  }
+
   const fn default_title(self) -> &'static str {
     match self {
       Self::BeforeAll => "BeforeAll hook",
@@ -212,6 +260,8 @@ impl HookKind {
 /// remapped source location captured at registration time.
 struct HookEntry {
   idx: usize,
+  /// What the documents of a run call it.
+  id: String,
   name: Option<String>,
   order: i32,
   tags: Option<TagExpression>,
@@ -251,8 +301,13 @@ impl PartitionedHooks {
       };
       let location = remap_js_location(bundle, h.file.as_deref(), h.line)
         .map(|(file, line)| ferridriver_test::model::StepLocation::new(file, line));
+      let id = location.as_ref().map_or_else(
+        || format!("hook {idx}"),
+        |at| format!("hook {idx} {}:{}", at.file, at.line),
+      );
       let entry = HookEntry {
         idx,
+        id,
         name: h.name.clone(),
         order: h.order.unwrap_or(0),
         tags,
@@ -313,6 +368,32 @@ impl PartitionedHooks {
         (None, _) => true,
       })
       .collect()
+  }
+
+  /// Every hook, for the documents of a run.
+  fn documents(&self) -> impl Iterator<Item = HookDocument<'_>> {
+    let kinds = [
+      HookKind::BeforeAll,
+      HookKind::Before,
+      HookKind::BeforeStep,
+      HookKind::AfterStep,
+      HookKind::After,
+      HookKind::AfterAll,
+    ];
+    kinds.into_iter().flat_map(|kind| {
+      self.bucket(kind).iter().map(move |hook| HookDocument {
+        id: hook.id.clone(),
+        kind: kind.message(),
+        name: hook.name.as_deref(),
+        tags: hook.tags.as_ref().map(ToString::to_string),
+        location: hook.location.as_ref().map(|at| (at.file.as_str(), at.line)),
+      })
+    })
+  }
+
+  fn ids(&self, kind: HookKind, tags: &[String]) -> Vec<String> {
+    let hooks = self.matching(kind, Some(tags));
+    hooks.into_iter().map(|hook| hook.id.clone()).collect()
   }
 
   fn scenario_hooks_iter(&self) -> impl Iterator<Item = &HookEntry> {
@@ -482,6 +563,23 @@ impl StepPlanProbe {
     )
   }
 
+  /// What the plan of `scenarios`, with the feature each is from, is made of.
+  fn documents(&self, features: &[(&ParsedFeature, Vec<ScenarioExecution>)]) -> Vec<serde_json::Value> {
+    let mut documents = Documents::default();
+    for (feature, scenarios) in features {
+      documents.feature(feature, scenarios);
+    }
+    let scenarios = || features.iter().flat_map(|(_, scenarios)| scenarios);
+    documents.definitions(&self.registry, scenarios());
+    documents.hooks(self.hooks.documents());
+    for scenario in scenarios() {
+      let before = self.hooks.ids(HookKind::Before, &scenario.tags);
+      let after = self.hooks.ids(HookKind::After, &scenario.tags);
+      documents.test_case(scenario, &self.registry, &before, &after, SnippetStyle::TypeScript);
+    }
+    documents.into_messages()
+  }
+
   /// Consume the probe and return its compiled [`StepRegistry`].
   #[must_use]
   pub fn into_registry(self) -> StepRegistry {
@@ -512,6 +610,13 @@ pub struct JsBddSession {
   /// Weak reference to the worker's browser (when available) so `AfterAll` /
   /// `AfterWorker` can access `{ browser }` without pinning the browser alive.
   worker_browser: Option<Weak<ferridriver::Browser>>,
+  /// What steps and hooks attached that is not in the result yet.
+  attachments: AttachmentQueue,
+  /// Where the hooks of the run are reported.
+  event_bus: Option<EventBus>,
+  /// What its `BeforeAll` hooks failed with. No scenario runs in it then, and
+  /// its `AfterAll` hooks still do.
+  broken: Option<String>,
 }
 
 /// Everything a worker's step VM is built from, beyond the compiled
@@ -686,15 +791,29 @@ pub async fn bundle_steps_with(
   Ok(Arc::new(bundle))
 }
 
+/// Open the reporter step of a hook. One around the scenario is known to the
+/// documents of the run; one around a step is part of that step.
+async fn open_hook(test_info: &TestInfo, kind: HookKind, hook: &HookEntry) -> StepHandle {
+  let title = hook.name.as_deref().unwrap_or_else(|| kind.default_title());
+  let category = ferridriver_test::model::StepCategory::Hook;
+  let mut handle = test_info
+    .begin_step_at(title.to_string(), category, hook.location.clone())
+    .await;
+  if matches!(kind, HookKind::Before | HookKind::After) {
+    handle.metadata = Some(serde_json::json!({ "bdd_hook": hook.id }));
+  }
+  handle
+}
+
 /// Open the live reporter step for `step`: it streams `StepStarted`
 /// during the scenario and is the trace span protocol actions nest under
 /// while the handler runs.
 async fn open_step(
   test_info: &TestInfo,
   feature_path: &str,
-  step: &crate::scenario::ScenarioStep,
+  step: &ScenarioStep,
   expression: Option<&str>,
-) -> ferridriver_test::model::StepHandle {
+) -> StepHandle {
   let location =
     ferridriver_test::model::StepLocation::new(feature_path.to_string(), u32::try_from(step.line).unwrap_or(0));
   let mut handle = test_info
@@ -710,29 +829,41 @@ async fn open_step(
     "bdd_line": step.line,
     "bdd_expression": expression.unwrap_or(""),
     "bdd_arguments": step.cucumber_arguments(),
+    "bdd_step": step.id,
   }));
   handle
 }
 
-/// Forward the scenario's queued `this.attach`/`this.log`/`this.link`
-/// attachments into the test result so the messages / HTML / Allure
-/// reporters surface them.
-async fn forward_attachments(test_info: &TestInfo, atts: Vec<ScriptAttachment>) {
-  for a in atts {
-    let name = a.file_name.unwrap_or_else(|| {
-      if a.media_type.starts_with("image/") {
-        "screenshot".to_string()
-      } else if a.media_type.starts_with("text/x.cucumber.log") {
-        "log".to_string()
-      } else if a.media_type == "text/uri-list" {
-        "link".to_string()
-      } else {
-        "attachment".to_string()
-      }
-    });
-    test_info
-      .attach(name, a.media_type, AttachmentBody::Bytes(a.bytes))
-      .await;
+/// What a step or hook attached, as the result has it. It belongs to `step`.
+fn attachment(attached: ScriptAttachment, step: Option<&str>) -> Attachment {
+  let media_type = attached.media_type;
+  let name = attached.file_name.unwrap_or_else(|| {
+    let name = match media_type.as_str() {
+      "text/uri-list" => "link",
+      media if media.starts_with("image/") => "screenshot",
+      media if media.starts_with("text/x.cucumber.log") => "log",
+      _ => "attachment",
+    };
+    name.to_string()
+  });
+  Attachment {
+    name,
+    content_type: media_type,
+    body: AttachmentBody::Bytes(attached.bytes),
+    step_id: step.map(str::to_string),
+  }
+}
+
+/// Add `attachments` to the test's result, under `step`.
+async fn forward_attachments(test_info: &TestInfo, attachments: Vec<ScriptAttachment>, step: Option<&str>) {
+  for attached in attachments {
+    let Attachment {
+      name,
+      content_type,
+      body,
+      step_id,
+    } = attachment(attached, step);
+    test_info.attach_to_step(name, content_type, body, step_id).await;
   }
 }
 
@@ -740,12 +871,6 @@ impl JsBddSession {
   #[must_use]
   pub fn registry(&self) -> Arc<StepRegistry> {
     Arc::clone(&self.registry)
-  }
-
-  /// Drain attachments queued by `this.attach`/`this.log`/`this.link` during
-  /// the just-run scenario (clears the queue for the next scenario).
-  pub async fn drain_attachments(&self) -> Vec<ScriptAttachment> {
-    drain_attachments(&self.session.vm_handle()).await.unwrap_or_default()
   }
 
   /// Discover, bundle and load step files in one call (convenience for
@@ -771,7 +896,11 @@ impl JsBddSession {
   /// registered step, hook tag expression, or parameter type is invalid, a config `use`
   /// key matches no fixture, or a `BeforeAll` hook throws.
   pub async fn load(bundle: Arc<CompiledBundle>, cwd: &Path, setup: &BddSessionSetup) -> anyhow::Result<Self> {
-    Box::pin(Self::load_with_pool(bundle, cwd, setup, None)).await
+    let session = Box::pin(Self::load_with_pool(bundle, cwd, setup, None)).await?;
+    match &session.broken {
+      Some(error) => anyhow::bail!("{error}"),
+      None => Ok(session),
+    }
   }
 
   async fn resolve_before_all_browser(
@@ -825,7 +954,8 @@ impl JsBddSession {
       .map_err(|e| anyhow::anyhow!("session create: {}", e.message))?;
 
     let test_info = worker_pool.and_then(|pool| pool.try_get_cached::<TestInfo>("test_info"));
-    let limit = test_info.and_then(|info| info.progress.remaining());
+    let limit = test_info.as_ref().and_then(|info| info.progress.remaining());
+    let event_bus = test_info.and_then(|info| info.event_bus.clone());
     let armed = session.start_phase(limit).await;
     armed.map_err(|e| anyhow::anyhow!("session create: {}", e.message))?;
 
@@ -858,7 +988,7 @@ impl JsBddSession {
     let before_all_browser = Self::resolve_before_all_browser(&hooks, worker_pool).await;
     let worker_browser = before_all_browser.as_ref().map(Arc::downgrade);
 
-    let session = Self {
+    let mut session = Self {
       hook_limit: (setup.cleanup_timeout_ms > 0).then(|| Duration::from_millis(setup.cleanup_timeout_ms)),
       session,
       registry: Arc::new(registry),
@@ -872,6 +1002,9 @@ impl JsBddSession {
       browser_name: setup.browser_name.clone(),
       project_name: setup.project_name.clone(),
       worker_browser,
+      attachments: snapshot.attachments,
+      event_bus,
+      broken: None,
     };
 
     if !session.hooks.before_all.is_empty() {
@@ -887,11 +1020,11 @@ impl JsBddSession {
       )
       .await
       .map_err(|e| anyhow::anyhow!("world for BeforeAll: {}", e.message))?;
-      if let HookRunOutcome::Failed(msg) = session
+      let outcome = session
         .run_hooks(HookKind::BeforeAll, None, None, HookArg::default)
-        .await
-      {
-        anyhow::bail!("{msg}");
+        .await;
+      if let HookRunOutcome::Failed(error) = outcome {
+        session.broken = Some(format!("BeforeAll hook failed: {error}"));
       }
     }
     Ok(session)
@@ -900,7 +1033,7 @@ impl JsBddSession {
   /// Run matching hooks of `kind`. Checks for empty/non-matching hooks BEFORE
   /// calling `arg_builder` (avoiding wasted allocations when no hooks match).
   ///
-  /// For `After*` hooks, runs ALL matching hooks even if one fails and
+  /// Those of the run and `After*` hooks all run, even if one fails, and it
   /// aggregates every error. Records hook execution steps onto `test_info`
   /// when provided.
   async fn run_hooks(
@@ -916,65 +1049,67 @@ impl JsBddSession {
     }
     let vm = self.session.vm_handle();
     let arg = (!matches!(kind, HookKind::BeforeAll | HookKind::AfterAll)).then(arg_builder);
-    let is_after = kind.is_after();
-    let mut after_errors: Vec<String> = Vec::new();
+    let run_all = kind.is_after() || kind == HookKind::BeforeAll;
+    let mut errors: Vec<String> = Vec::new();
 
     for hook in matched {
       let handle = match test_info {
-        Some(ti) => {
-          let title = hook.name.as_deref().unwrap_or_else(|| kind.default_title());
-          Some(
-            ti.begin_step_at(
-              title.to_string(),
-              ferridriver_test::model::StepCategory::Hook,
-              hook.location.clone(),
-            )
-            .await,
-          )
-        },
+        Some(test_info) => Some(open_hook(test_info, kind, hook).await),
         None => None,
       };
-      match invoke_hook(&vm, hook.idx, arg.as_ref(), &self.bundle.module_name).await {
-        Ok(StepOutcome::Passed) => {
-          if let Some(h) = handle {
-            h.end(None);
+      let started = (SystemTime::now(), Instant::now());
+      let outcome = match invoke_hook(&vm, hook.idx, arg.as_ref(), &self.bundle.module_name).await {
+        Ok(StepOutcome::Passed) => HookRunOutcome::Passed,
+        Ok(StepOutcome::Skipped) => HookRunOutcome::Skipped,
+        Ok(StepOutcome::Pending) => HookRunOutcome::Pending,
+        Err(error) => HookRunOutcome::Failed(self.bundle.format_error(&error)),
+      };
+      match (test_info, handle) {
+        (Some(test_info), Some(handle)) => {
+          // What a hook around a step attaches goes to the step.
+          if matches!(kind, HookKind::Before | HookKind::After) {
+            forward_attachments(test_info, self.attachments.take(), Some(&handle.step_id)).await;
+          }
+          match &outcome {
+            HookRunOutcome::Passed => handle.end(None),
+            HookRunOutcome::Skipped => handle.skip(None),
+            HookRunOutcome::Pending => handle.pending(None),
+            HookRunOutcome::Failed(error) => handle.end(Some(error.clone())),
           }
         },
-        Ok(StepOutcome::Skipped) => {
-          if let Some(h) = handle {
-            h.skip(None);
-          }
-          if !is_after {
-            return HookRunOutcome::Skipped;
-          }
-        },
-        Ok(StepOutcome::Pending) => {
-          if let Some(h) = handle {
-            h.pending(None);
-          }
-          if !is_after {
-            return HookRunOutcome::Pending;
-          }
-        },
-        Err(e) => {
-          let msg = self.bundle.format_error(&e);
-          if let Some(h) = handle {
-            h.end(Some(msg.clone()));
-          }
-          if is_after {
-            after_errors.push(msg);
-          } else {
-            return HookRunOutcome::Failed(msg);
-          }
-        },
+        _ => self.report_run_hook(hook, &outcome, started),
+      }
+      match outcome {
+        HookRunOutcome::Passed => {},
+        HookRunOutcome::Failed(error) if run_all => errors.push(error),
+        HookRunOutcome::Skipped | HookRunOutcome::Pending if run_all => {},
+        stopped => return stopped,
       }
     }
 
-    if after_errors.is_empty() {
+    if errors.is_empty() {
       HookRunOutcome::Passed
     } else {
-      HookRunOutcome::Failed(after_errors.join("\n"))
+      HookRunOutcome::Failed(errors.join("\n"))
     }
+  }
+
+  /// Tell the reporters of a `BeforeAll` or `AfterAll` hook.
+  fn report_run_hook(&self, hook: &HookEntry, outcome: &HookRunOutcome, (start_time, started): (SystemTime, Instant)) {
+    let attached = self.attachments.take();
+    let Some(bus) = &self.event_bus else { return };
+    bus.emit(ReporterEvent::RunHookFinished(Arc::new(RunHookOutcome {
+      hook_id: hook.id.clone(),
+      project: self.project_name.clone().unwrap_or_default(),
+      worker_id: self.worker_index,
+      error: match outcome {
+        HookRunOutcome::Failed(error) => Some(error.clone()),
+        _ => None,
+      },
+      start_time,
+      duration: started.elapsed(),
+      attachments: attached.into_iter().map(|a| attachment(a, None)).collect(),
+    })));
   }
 
   /// Run-level `AfterAll` / `AfterWorker` hooks (once per worker session).
@@ -1179,20 +1314,17 @@ impl JsBddSession {
     let vm = self.session.vm_handle();
     let ended = match end_scenario(&vm).await {
       Ok(attachments) => (attachments, Ok(())),
-      Err(e) => (
-        drain_attachments(&vm).await.unwrap_or_default(),
-        Err(self.bundle.format_error(&e)),
-      ),
+      Err(e) => (self.attachments.take(), Err(self.bundle.format_error(&e))),
     };
     bridge.flush().await;
     ended
   }
 
-  /// Run the `Before` hooks and then the steps, recording how far that got
-  /// in `ran` as it goes.
+  /// Run the `Before` hooks and then the steps, each after its predecessor
+  /// passed, recording how far that got in `ran` as it goes.
   async fn run_steps(&self, scenario: &ScenarioExecution, world: &mut BrowserWorld, ran: &mut JsStepsRun) {
     let test_info = Arc::clone(world.test_info());
-    let before_outcome = self
+    let before = self
       .run_hooks(HookKind::Before, Some(&scenario.tags), Some(&test_info), || HookArg {
         name: scenario.name.clone(),
         uri: scenario.feature_path.display().to_string(),
@@ -1201,75 +1333,66 @@ impl JsBddSession {
         ..HookArg::default()
       })
       .await;
-
-    match before_outcome {
-      HookRunOutcome::Passed => return self.run_matched_steps(scenario, world, ran).await,
-      HookRunOutcome::Skipped => ran.skipped = true,
-      HookRunOutcome::Pending => {
-        ran
-          .steps
-          .push(JsStepResult::outside("Before", "hook", JsStepStatus::Pending));
-        ran.failed = true;
+    let mut progress = match before {
+      HookRunOutcome::Passed => Progress::Running,
+      HookRunOutcome::Skipped => {
+        ran.skipped = true;
+        Progress::SkippedByUser
       },
-      HookRunOutcome::Failed(message) => ran.fail("Before", "hook", message),
-    }
-    self.record_skipped_steps(&test_info, scenario, &mut ran.steps).await;
-  }
+      HookRunOutcome::Pending => {
+        let pending = JsStepResult::outside("Before", "hook", JsStepStatus::Pending);
+        ran.steps.push(pending);
+        ran.failed = true;
+        Progress::Stopped
+      },
+      HookRunOutcome::Failed(message) => {
+        ran.fail("Before", "hook", message);
+        Progress::Stopped
+      },
+    };
 
-  async fn record_skipped_steps(
-    &self,
-    test_info: &TestInfo,
-    scenario: &ScenarioExecution,
-    steps: &mut Vec<JsStepResult>,
-  ) {
-    let feature_path = scenario.feature_path.display().to_string();
-    for step in &scenario.steps {
-      let handle = open_step(test_info, &feature_path, step, None).await;
-      handle.skip(None);
-      steps.push(JsStepResult {
-        keyword: step.keyword.clone(),
-        text: step.text.clone(),
-        line: step.line,
-        duration: Duration::ZERO,
-        status: JsStepStatus::Skipped,
-      });
-    }
-  }
-
-  /// Run the scenario's steps in order, each after its predecessor
-  /// passed; once one does not, the rest are reported skipped.
-  async fn run_matched_steps(&self, scenario: &ScenarioExecution, world: &mut BrowserWorld, ran: &mut JsStepsRun) {
-    let mut stop = false;
-    let test_info = Arc::clone(world.test_info());
     let feature_path = scenario.feature_path.display().to_string();
     let matches = self.match_steps(scenario);
     for (step_idx, (step, matched)) in scenario.steps.iter().zip(matches).enumerate() {
       let expression = matched.as_ref().ok().map(|m| m.def.expression.as_str());
-      let handle = open_step(&test_info, &feature_path, step, expression).await;
-      if stop {
-        handle.skip(None);
-        ran.steps.push(JsStepResult {
-          keyword: step.keyword.clone(),
-          text: step.text.clone(),
-          line: step.line,
-          duration: Duration::ZERO,
-          status: JsStepStatus::Skipped,
-        });
-        continue;
-      }
+      let mut handle = open_step(&test_info, &feature_path, step, expression).await;
       let started = Instant::now();
-      let status = self.run_step(world, scenario, step_idx, step, matched, handle).await;
-      stop = status != JsStepStatus::Passed;
+      let status = match progress {
+        Progress::Running => self.run_step(world, scenario, step_idx, step, matched).await,
+        Progress::SkippedByUser => JsStepStatus::Skipped,
+        // One without a definition is still told of.
+        Progress::Stopped => matched.map_or_else(|error| unmatched(step, &error), |_| JsStepStatus::Skipped),
+      };
+      let duration = started.elapsed();
+      forward_attachments(&test_info, self.attachments.take(), Some(&handle.step_id)).await;
+      if let Some(metadata) = &mut handle.metadata {
+        metadata["bdd_status"] = serde_json::json!(status.kind().message());
+      }
       match &status {
-        JsStepStatus::Passed => {},
-        JsStepStatus::Skipped => ran.skipped = true,
-        JsStepStatus::Failed(_) | JsStepStatus::Undefined(_) | JsStepStatus::Pending => ran.failed = true,
+        JsStepStatus::Passed => handle.end(None),
+        JsStepStatus::Skipped => handle.skip(None),
+        JsStepStatus::Pending => handle.pending(None),
+        JsStepStatus::Undefined(message) => handle.pending(Some(message.clone())),
+        JsStepStatus::Failed(message) | JsStepStatus::Ambiguous(message) => handle.end(Some(message.clone())),
+      }
+      if matches!(progress, Progress::Running) {
+        match &status {
+          JsStepStatus::Passed => {},
+          JsStepStatus::Skipped => {
+            ran.skipped = true;
+            progress = Progress::SkippedByUser;
+          },
+          _ => {
+            ran.failed = true;
+            progress = Progress::Stopped;
+          },
+        }
       }
       ran.steps.push(JsStepResult {
         keyword: step.keyword.clone(),
         text: step.text.clone(),
         line: step.line,
-        duration: started.elapsed(),
+        duration,
         status,
       });
     }
@@ -1304,16 +1427,19 @@ impl JsBddSession {
   }
 
   /// Run one matched step between its `BeforeStep` and `AfterStep`
-  /// hooks, closing `step_handle` with the outcome.
+  /// hooks.
   async fn run_step(
     &self,
     world: &mut BrowserWorld,
     scenario: &ScenarioExecution,
     step_idx: usize,
-    step: &crate::scenario::ScenarioStep,
+    step: &ScenarioStep,
     matched: Result<StepMatch<'_>, MatchError>,
-    step_handle: ferridriver_test::model::StepHandle,
   ) -> JsStepStatus {
+    let matched = match matched {
+      Ok(matched) => matched,
+      Err(error) => return unmatched(step, &error),
+    };
     let step_started = Instant::now();
     let test_info = Arc::clone(world.test_info());
     let test_step_id = format!("step-{step_idx}");
@@ -1343,37 +1469,18 @@ impl JsBddSession {
       HookRunOutcome::Failed(msg) => JsStepStatus::Failed(msg),
       HookRunOutcome::Skipped => JsStepStatus::Skipped,
       HookRunOutcome::Pending => JsStepStatus::Pending,
-      HookRunOutcome::Passed => match matched {
-        // An ambiguous step or parameter parse error is a definition/data bug,
-        // not a missing definition: it fails the scenario even under --no-strict.
-        Err(ref e @ (MatchError::Ambiguous { .. } | MatchError::ParamParse { .. })) => {
-          JsStepStatus::Failed(format_ambiguous_error(e))
-        },
-        Err(e) => {
-          // JS step authors need a JS snippet, not a Rust skeleton.
-          let snip = crate::snippet::generate_js_snippet(
-            &step.keyword,
-            &step.text,
-            step.table.is_some(),
-            step.docstring.is_some(),
-          );
-          JsStepStatus::Undefined(format!("{e}\n\nImplement with:\n\n{snip}"))
-        },
-        Ok(m) => {
-          world.set_state(CurrentStepTitle(step.text.clone()));
-          let fut = (m.def.handler)(
-            world,
-            m.params,
-            step.table.as_ref(),
-            step.docstring.as_ref().map(|docstring| docstring.content.as_str()),
-          );
-          match fut.await {
-            Ok(()) => JsStepStatus::Passed,
-            Err(e) if e.is_pending() => JsStepStatus::Pending,
-            Err(e) if e.is_skipped() => JsStepStatus::Skipped,
-            Err(e) => JsStepStatus::Failed(e.to_string()),
-          }
-        },
+      HookRunOutcome::Passed => {
+        world.set_state(CurrentStep {
+          title: step.text.clone(),
+          table_first: step.table_first,
+        });
+        let docstring = step.docstring.as_ref().map(|docstring| docstring.content.as_str());
+        match (matched.def.handler)(world, matched.params, step.table.as_ref(), docstring).await {
+          Ok(()) => JsStepStatus::Passed,
+          Err(e) if e.is_pending() => JsStepStatus::Pending,
+          Err(e) if e.is_skipped() => JsStepStatus::Skipped,
+          Err(e) => JsStepStatus::Failed(e.to_string()),
+        }
       },
     };
 
@@ -1382,22 +1489,12 @@ impl JsBddSession {
     let step_dur_ns = u64::try_from(step_started.elapsed().as_nanos()).ok();
     let after_outcome = self
       .run_hooks(HookKind::AfterStep, Some(&scenario.tags), Some(&test_info), || {
-        let status_str = match &status {
-          JsStepStatus::Passed => "PASSED",
-          JsStepStatus::Pending => "PENDING",
-          JsStepStatus::Skipped => "SKIPPED",
-          JsStepStatus::Failed(_) | JsStepStatus::Undefined(_) => "FAILED",
-        };
-        let message = match &status {
-          JsStepStatus::Failed(m) | JsStepStatus::Undefined(m) => Some(m.clone()),
-          _ => None,
-        };
         HookArg {
           name: scenario.name.clone(),
           uri: scenario.feature_path.display().to_string(),
           tags: scenario.tags.clone(),
-          status: Some(status_str.to_string()),
-          message,
+          status: Some(status.kind().message().to_string()),
+          message: status.error().cloned(),
           duration_ns: step_dur_ns,
           pickle_step: Some(PickleStepArg {
             text: step.text.clone(),
@@ -1416,14 +1513,30 @@ impl JsBddSession {
       };
     }
 
-    match &status {
-      JsStepStatus::Passed => step_handle.end(None),
-      JsStepStatus::Skipped => step_handle.skip(None),
-      JsStepStatus::Pending => step_handle.pending(None),
-      JsStepStatus::Undefined(msg) => step_handle.pending(Some(msg.clone())),
-      JsStepStatus::Failed(msg) => step_handle.end(Some(msg.clone())),
-    }
     status
+  }
+}
+
+/// How far a scenario got.
+#[derive(Clone, Copy)]
+enum Progress {
+  Running,
+  /// A step or hook said to skip the rest.
+  SkippedByUser,
+  /// Something failed, or is pending or undefined.
+  Stopped,
+}
+
+/// The status of a step no single definition stands for.
+fn unmatched(step: &ScenarioStep, error: &MatchError) -> JsStepStatus {
+  match error {
+    MatchError::Undefined { .. } => {
+      let table = step.table.is_some();
+      let snippet = crate::snippet::generate_js_snippet(&step.keyword, &step.text, table, step.docstring.is_some());
+      JsStepStatus::Undefined(format!("{error}\n\nImplement with:\n\n{snippet}"))
+    },
+    MatchError::Ambiguous { .. } => JsStepStatus::Ambiguous(format_ambiguous_error(error)),
+    MatchError::ParamParse { .. } => JsStepStatus::Failed(error.to_string()),
   }
 }
 
@@ -1441,8 +1554,14 @@ fn step_registry(
     StepRegistry::empty()
   };
   for pt in &snapshot.param_types {
+    let param_type = CustomParamType {
+      alternatives: pt.regexps.clone(),
+      use_for_snippets: pt.use_for_snippets,
+      prefer_for_regexp_match: pt.prefer_for_regexp_match,
+      ..CustomParamType::new(pt.name.clone(), pt.regexps.join("|"))
+    };
     registry
-      .register_param_type(CustomParamType::new(pt.name.clone(), pt.regexp.clone()))
+      .register_param_type(param_type)
       .map_err(|e| anyhow::anyhow!("defineParameterType `{}`: {}", pt.name, e))?;
   }
   for (idx, step) in snapshot.steps.iter().enumerate() {
@@ -1556,12 +1675,17 @@ fn js_step_handler(vm: VmHandle, idx: usize, bundle: Arc<CompiledBundle>) -> Ste
     let vm = vm.clone();
     let bundle = Arc::clone(&bundle);
     let params_js: Vec<JsArg> = params.iter().map(step_param_to_jsarg).collect();
-    let data_table: Option<Vec<Vec<String>>> = table.map(|t| t.raw().to_vec());
-    let doc_string: Option<String> = doc.map(str::to_string);
-    let step_title: Option<String> = world.get_state::<CurrentStepTitle>().map(|t| t.0.clone());
+    let step = world.get_state::<CurrentStep>();
+    let step_title = step.map(|step| step.title.clone());
+    let table = table.map(|table| BlockArg::Table(table.raw().to_vec()));
+    let doc = doc.map(|text| BlockArg::DocString(text.to_string()));
+    let mut blocks: Vec<BlockArg> = table.into_iter().chain(doc).collect();
+    if step.is_some_and(|step| !step.table_first) {
+      blocks.reverse();
+    }
     let source = bundle.module_name.clone();
     Box::pin(async move {
-      match invoke_step(&vm, idx, params_js, data_table, doc_string, step_title, source).await {
+      match invoke_step(&vm, idx, params_js, blocks, step_title, source).await {
         Ok(StepOutcome::Passed) => Ok(()),
         Ok(StepOutcome::Skipped) => Err(StepError::skipped("step skipped")),
         Ok(StepOutcome::Pending) => Err(StepError::pending("step returned 'pending'")),
@@ -1837,13 +1961,16 @@ async fn worker_session(
           Some(fixtures),
         ))
         .await
-        .map_err(|e| e.to_string())?,
+        .map_err(|e| format!("the step files failed to load: {e}"))?,
       );
       Ok::<_, String>(session)
     })
     .await
     .cloned()?;
-  Ok((session, key))
+  match &session.broken {
+    Some(error) => Err(error.clone()),
+    None => Ok((session, key)),
+  }
 }
 
 /// The world a JS scenario runs in: browser fixtures only when one of its
@@ -1990,7 +2117,7 @@ impl OpenScenario {
       // The load was halted by the budget, which the runner answers for.
       return std::future::pending().await;
     }
-    let (session, session_key) = session.map_err(|e| TestFailure::msg(format!("JS step load failed: {e}")))?;
+    let (session, session_key) = session.map_err(|e| TestFailure::msg(e))?;
     let matches = session.match_steps(&parts.scenario);
     let world = Box::pin(scenario_world(
       pool,
@@ -2062,6 +2189,10 @@ impl OpenScenario {
     let mut world = self.world.lock().await;
     let mut ran = self.ran.lock().await;
     self.session.run_steps(&self.parts.scenario, &mut world, &mut ran).await;
+    // Another attempt would find the same definitions.
+    if !matches!(ran.status(), "PASSED" | "SKIPPED" | "FAILED") {
+      self.test_info.non_retriable.store(true, Ordering::Relaxed);
+    }
     self.settle(ran.verdict(strict)).await
   }
 
@@ -2095,7 +2226,7 @@ impl OpenScenario {
   async fn close(&self) -> Result<(), String> {
     let started = self.start_phase().await;
     let (attachments, ended) = self.session.end(&self.bridge).await;
-    forward_attachments(&self.test_info, attachments).await;
+    forward_attachments(&self.test_info, attachments, None).await;
     let vm = if self.parts.setup.isolate == ferridriver_test::config::BddIsolation::Scenario {
       teardown_worker_session(self.session_key.clone()).await
     } else {
@@ -2238,12 +2369,18 @@ pub fn translate_features_js_with_probe(
     strict: config.strict,
   };
 
-  let mut suites = Vec::new();
+  let mut features: Vec<(&ParsedFeature, Vec<ScenarioExecution>)> = Vec::new();
   for feature in &feature_set.features {
     let scenarios = crate::scenario::expand_feature_with(feature, options);
-    if scenarios.is_empty() {
-      continue;
+    if !scenarios.is_empty() {
+      features.push((feature, scenarios));
     }
+  }
+  let documents = probe.filter(|_| crate::messages::wanted(config));
+  let documents = documents.map_or_default(|probe| probe.documents(&features));
+
+  let mut suites = Vec::new();
+  for (feature, scenarios) in features {
     let feature_name = feature.feature.name.clone();
     let feature_path = feature.path.display().to_string();
     let tag_mode =
@@ -2277,6 +2414,7 @@ pub fn translate_features_js_with_probe(
 
   let total_tests = suites.iter().map(|s| s.tests.len()).sum();
   ferridriver_test::model::TestPlan {
+    documents: documents.into(),
     repetitions_expanded: false,
     suites,
     total_tests,
@@ -2324,7 +2462,7 @@ mod tests {
       steps: steps
         .iter()
         .enumerate()
-        .map(|(i, (kw, text))| crate::scenario::ScenarioStep {
+        .map(|(i, (kw, text))| ScenarioStep {
           keyword: (*kw).to_string(),
           text: (*text).to_string(),
           line: i + 3,

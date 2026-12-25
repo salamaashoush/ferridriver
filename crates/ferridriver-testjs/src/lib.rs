@@ -671,6 +671,7 @@ const DEFAULT_TEST_MATCH: &[&str] = &["**/*.spec.ts", "**/*.test.ts"];
 
 fn empty_plan() -> TestPlan {
   TestPlan {
+    documents: std::sync::Arc::default(),
     repetitions_expanded: false,
     suites: Vec::new(),
     total_tests: 0,

@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::hook::HookPoint;
+use crate::hook::{Hook, HookPoint};
 use crate::registry::StepRegistry;
 use crate::scenario::{
   FailureOrigin, ScenarioExecution, ScenarioResult, ScenarioStatus, ScenarioStep, StepResult, StepStatus,
@@ -50,6 +50,16 @@ pub trait StepObserver: Send + Sync {
   }
 
   fn on_step<'a>(&'a self, event: StepEvent<'a>) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+  /// A hook around the scenario or the run is about to run.
+  fn on_hook_start<'a>(&'a self, _hook: &'a Hook) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+    Box::pin(std::future::ready(()))
+  }
+
+  /// It has, with what it failed with.
+  fn on_hook<'a>(&'a self, _hook: &'a Hook, _error: Option<String>) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+    Box::pin(std::future::ready(()))
+  }
 }
 
 /// No-op observer used when no step reporting is needed.
@@ -104,7 +114,7 @@ impl ScenarioExecutor {
   ) -> ScenarioResult {
     let start = Instant::now();
     let mut ran = self.run_steps(world, scenario, observer).await;
-    if let Err(message) = self.run_after_hooks(world, scenario).await {
+    if let Err(message) = self.run_after_hooks(world, scenario, observer).await {
       ran.failed = true;
       append_error(&mut ran.error, message);
     }
@@ -140,11 +150,12 @@ impl ScenarioExecutor {
     self.prepare_world(world, scenario);
     let mut ran = StepsRun::default();
     let mut stop_reason: Option<&'static str> = None;
+    let mut explicitly_skipped = false;
 
     let before = self
       .registry
       .hooks()
-      .run_scenario(HookPoint::BeforeScenario, world, &scenario.tags)
+      .run_scenario(HookPoint::BeforeScenario, world, &scenario.tags, observer)
       .await;
     if let Err(e) = before {
       ran.failed = true;
@@ -155,14 +166,7 @@ impl ScenarioExecutor {
     // Stops after a step that failed, was skipped, or is pending or undefined.
     for step in &scenario.steps {
       if let Some(reason) = stop_reason {
-        let sr = StepResult {
-          keyword: step.keyword.clone(),
-          text: step.text.clone(),
-          status: StepStatus::Skipped,
-          duration: Duration::ZERO,
-          error: Some(reason.to_string()),
-          origin: FailureOrigin::default(),
-        };
+        let sr = self.unreached(step, reason, explicitly_skipped);
         observer
           .on_step(StepEvent {
             step,
@@ -175,21 +179,66 @@ impl ScenarioExecutor {
       }
 
       let sr = self.execute_step(world, scenario, step, observer).await;
-      match sr.status {
-        StepStatus::Passed => {},
-        StepStatus::Failed => {
-          ran.failed = true;
-          ran.error.clone_from(&sr.error);
-          ran.origin.clone_from(&sr.origin);
+      ran.unfinished = matches!(
+        sr.status,
+        StepStatus::Undefined | StepStatus::Ambiguous | StepStatus::Pending
+      );
+      let failed = match sr.status {
+        StepStatus::Passed => false,
+        StepStatus::Failed | StepStatus::Ambiguous => {
           stop_reason = Some("skipped due to previous failure");
+          true
         },
-        StepStatus::Undefined => stop_reason = Some("skipped due to previous undefined step"),
-        StepStatus::Pending => stop_reason = Some("skipped due to previous pending step"),
-        StepStatus::Skipped => stop_reason = Some("skipped due to previous skipped step"),
+        StepStatus::Undefined => {
+          stop_reason = Some("skipped due to previous undefined step");
+          self.strict
+        },
+        StepStatus::Pending => {
+          stop_reason = Some("skipped due to previous pending step");
+          self.strict
+        },
+        StepStatus::Skipped => {
+          stop_reason = Some("skipped due to previous skipped step");
+          explicitly_skipped = true;
+          false
+        },
+      };
+      if failed {
+        ran.failed = true;
+        ran.error.clone_from(&sr.error);
+        ran.origin.clone_from(&sr.origin);
       }
       ran.steps.push(sr);
     }
     ran
+  }
+
+  /// The result of a step that is not run, `reason` saying why. One without
+  /// a definition is still told of, unless a step skipped the scenario.
+  fn unreached(&self, step: &ScenarioStep, reason: &str, explicitly_skipped: bool) -> StepResult {
+    let matched = (!explicitly_skipped).then(|| self.registry.find_match(&step.text));
+    let (status, error) = match matched {
+      Some(Err(MatchError::Undefined { text, suggestions })) => {
+        (StepStatus::Undefined, undefined_step_message(step, &text, &suggestions))
+      },
+      Some(Err(MatchError::Ambiguous {
+        text,
+        matches,
+        expressions,
+      })) => (
+        StepStatus::Ambiguous,
+        ambiguous_step_message(&text, &matches, &expressions),
+      ),
+      _ => (StepStatus::Skipped, reason.to_string()),
+    };
+    StepResult {
+      keyword: step.keyword.clone(),
+      text: step.text.clone(),
+      status,
+      duration: Duration::ZERO,
+      error: Some(error),
+      origin: FailureOrigin::default(),
+    }
   }
 
   /// Run the `AfterScenario` hooks, every one of them even when one fails.
@@ -197,11 +246,16 @@ impl ScenarioExecutor {
   /// # Errors
   ///
   /// What the ones that failed said.
-  pub async fn run_after_hooks(&self, world: &mut BrowserWorld, scenario: &ScenarioExecution) -> Result<(), String> {
+  pub async fn run_after_hooks(
+    &self,
+    world: &mut BrowserWorld,
+    scenario: &ScenarioExecution,
+    observer: &dyn StepObserver,
+  ) -> Result<(), String> {
     self
       .registry
       .hooks()
-      .run_scenario(HookPoint::AfterScenario, world, &scenario.tags)
+      .run_scenario(HookPoint::AfterScenario, world, &scenario.tags, observer)
       .await
       .map_err(|e| format!("AfterScenario hook failed: {}", e.display_named()))
   }
@@ -244,6 +298,28 @@ impl ScenarioExecutor {
     // Live step boundary: the observer opens its step (reporter
     // event + trace span) before the handler runs.
     observer.on_step_start(step, &text).await;
+
+    if self.registry.find_match(&text).is_err() {
+      let (status, failure) = self.run_matched_step(world, &text, step).await;
+      let result = StepResult {
+        keyword: step.keyword.clone(),
+        text: text.clone(),
+        status,
+        duration: step_start.elapsed(),
+        error: failure.as_ref().map(ToString::to_string),
+        origin: FailureOrigin::of(failure, || {
+          format!("at {}:{}:1", scenario.feature_path.display(), step.line)
+        }),
+      };
+      observer
+        .on_step(StepEvent {
+          step,
+          text: &text,
+          result: &result,
+        })
+        .await;
+      return result;
+    }
 
     // BeforeStep hooks: failure prevents the step body from running and fails the step.
     let (mut status, failure) = if let Err(e) = self
@@ -314,22 +390,15 @@ impl ScenarioExecutor {
       Ok(m) => m,
       Err(MatchError::Undefined { text: t, suggestions }) => {
         let msg = undefined_step_message(step, &t, &suggestions);
-        let status = if self.strict {
-          StepStatus::Failed
-        } else {
-          StepStatus::Undefined
-        };
-        return (status, Some(StepError::from(msg)));
+        return (StepStatus::Undefined, Some(StepError::from(msg)));
       },
       Err(MatchError::Ambiguous {
         text: t,
         matches,
         expressions,
       }) => {
-        return (
-          StepStatus::Failed,
-          Some(StepError::from(ambiguous_step_message(&t, &matches, &expressions))),
-        );
+        let msg = ambiguous_step_message(&t, &matches, &expressions);
+        return (StepStatus::Ambiguous, Some(StepError::from(msg)));
       },
       Err(e @ MatchError::ParamParse { .. }) => {
         return (StepStatus::Failed, Some(StepError::from(e.to_string())));
@@ -344,7 +413,7 @@ impl ScenarioExecutor {
     match ferridriver::pause::run_within(self.step_timeout, handler(world, params, table_data, docstring)).await {
       Ok(Ok(())) => (StepStatus::Passed, None),
       Ok(Err(e)) if e.is_skipped() => (StepStatus::Skipped, Some(e)),
-      Ok(Err(e)) if e.is_pending() && !self.strict => (StepStatus::Pending, Some(e)),
+      Ok(Err(e)) if e.is_pending() => (StepStatus::Pending, Some(e)),
       Ok(Err(e)) => (StepStatus::Failed, Some(e)),
       Err(_) => (
         StepStatus::Failed,
@@ -384,7 +453,7 @@ impl ScenarioExecutor {
         {
           Ok(Ok(())) => (StepStatus::Passed, None),
           Ok(Err(e)) if e.is_skipped() => (StepStatus::Skipped, Some(e.to_string())),
-          Ok(Err(e)) if e.is_pending() && !self.strict => (StepStatus::Pending, Some(e.to_string())),
+          Ok(Err(e)) if e.is_pending() => (StepStatus::Pending, Some(e.to_string())),
           Ok(Err(e)) => (StepStatus::Failed, Some(e.to_string())),
           Err(_) => (
             StepStatus::Failed,
@@ -400,12 +469,7 @@ impl ScenarioExecutor {
             let _ = write!(msg, "\n    - {s}");
           }
         }
-        let status = if self.strict {
-          StepStatus::Failed
-        } else {
-          StepStatus::Undefined
-        };
-        (status, Some(msg))
+        (StepStatus::Undefined, Some(msg))
       },
       Err(MatchError::Ambiguous {
         text: t,
@@ -416,7 +480,7 @@ impl ScenarioExecutor {
         for (i, (loc, expr)) in matches.iter().zip(expressions.iter()).enumerate() {
           let _ = write!(msg, "\n  {}. {} ({})", i + 1, expr, loc);
         }
-        (StepStatus::Failed, Some(msg))
+        (StepStatus::Ambiguous, Some(msg))
       },
       Err(e @ MatchError::ParamParse { .. }) => (StepStatus::Failed, Some(e.to_string())),
     };
@@ -446,6 +510,8 @@ pub struct StepsRun {
   pub failed: bool,
   pub error: Option<String>,
   pub origin: FailureOrigin,
+  /// It failed for want of a definition, which another attempt lacks too.
+  pub unfinished: bool,
 }
 
 impl StepsRun {
@@ -622,12 +688,12 @@ mod tests {
     assert_eq!(res.status, ScenarioStatus::Failed);
     assert!(after_ran.load(Ordering::SeqCst), "AfterScenario must still run");
     assert_eq!(res.steps.len(), 2);
-    assert!(res.steps.iter().all(|s| s.status == StepStatus::Skipped));
     assert_eq!(
       *observer.statuses.lock().unwrap(),
       vec![
         ("step a".to_string(), StepStatus::Skipped),
-        ("step b".to_string(), StepStatus::Skipped),
+        // It has no definition, which is told of whether it is reached or not.
+        ("step b".to_string(), StepStatus::Undefined),
       ]
     );
   }

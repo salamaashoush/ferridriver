@@ -145,6 +145,7 @@ fn make_tests(n: usize) -> Vec<TestCase> {
 /// long the run took and the line that reports it.
 async fn run_bench(label: &str, num_tests: usize, num_workers: u32) -> (Duration, String) {
   let plan = TestPlan {
+    documents: std::sync::Arc::default(),
     repetitions_expanded: false,
     suites: vec![TestSuite {
       name: "bench".into(),

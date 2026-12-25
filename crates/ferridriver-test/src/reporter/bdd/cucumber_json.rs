@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use base64::Engine;
 use rustc_hash::FxHashMap;
 
-use crate::model::{Attachment, AttachmentBody, StepCategory, StepStatus, TestOutcome, TestStep};
+use crate::model::{Attachment, AttachmentBody, StepCategory, TestOutcome, TestStep};
 use crate::reporter::{Reporter, ReporterEvent};
 
 /// Playwright's title separator, which `playwright-bdd` uses to join a
@@ -380,14 +380,8 @@ fn index_attachments(outcome: &TestOutcome) -> FxHashMap<&str, Vec<&Attachment>>
 }
 
 fn step_result(step: &TestStep) -> CucumberStepResult {
-  let status = match step.status {
-    StepStatus::Passed => "passed",
-    StepStatus::Failed => "failed",
-    StepStatus::Skipped => "skipped",
-    StepStatus::Pending => "pending",
-  };
   CucumberStepResult {
-    status: status.to_string(),
+    status: super::envelopes::status(step).to_lowercase(),
     duration: u64::try_from(step.duration.as_nanos()).unwrap_or(u64::MAX),
     error_message: step.error.clone(),
   }
@@ -467,7 +461,7 @@ mod tests {
   use std::time::Duration;
 
   use super::*;
-  use crate::model::{StepCategory, TestId, TestStatus};
+  use crate::model::{StepCategory, StepStatus, TestId, TestStatus};
 
   struct ScopedDir(PathBuf);
   impl Drop for ScopedDir {

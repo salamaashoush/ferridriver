@@ -82,6 +82,7 @@ fn plan(specs: Vec<Case>) -> TestPlan {
     })
     .collect();
   TestPlan {
+    documents: std::sync::Arc::default(),
     repetitions_expanded: false,
     suites,
     total_tests,

@@ -203,6 +203,7 @@ pub fn translate_with_style(
   let total_tests = suites.iter().map(|s| s.tests.len()).sum();
   (
     TestPlan {
+      documents: std::sync::Arc::default(),
       repetitions_expanded: false,
       suites,
       total_tests,

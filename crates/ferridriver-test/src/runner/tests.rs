@@ -129,6 +129,7 @@ mod project_plan_tests {
 
   fn plan_named(suite: &str) -> TestPlan {
     TestPlan {
+      documents: std::sync::Arc::default(),
       repetitions_expanded: false,
       suites: vec![TestSuite {
         name: suite.to_string(),
@@ -197,6 +198,7 @@ mod project_plan_tests {
       })
       .collect();
     TestPlan {
+      documents: std::sync::Arc::default(),
       repetitions_expanded: false,
       total_tests: suites.len(),
       suites,
@@ -554,6 +556,7 @@ fn a_pinned_profile_shares_one_browser_across_every_worker() {
 fn single_smoke_plan(test_fn: crate::model::TestFn) -> crate::model::TestPlan {
   use crate::model::{ExpectedStatus, SuiteMode, TestCase, TestId, TestPlan, TestSuite};
   TestPlan {
+    documents: std::sync::Arc::default(),
     repetitions_expanded: false,
     suites: vec![TestSuite {
       name: "smoke".into(),
@@ -721,6 +724,7 @@ fn two_test_shard_plan() -> crate::model::TestPlan {
 
   let noop: crate::model::TestFn = Arc::new(|_| Box::pin(async { Ok(()) }));
   TestPlan {
+    documents: std::sync::Arc::default(),
     repetitions_expanded: false,
     total_tests: 2,
     shard: None,

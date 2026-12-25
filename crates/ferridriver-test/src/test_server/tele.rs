@@ -555,6 +555,7 @@ mod tests {
   #[test]
   fn project_groups_tests_under_one_suite_per_file() {
     let mut plan = TestPlan {
+      documents: std::sync::Arc::default(),
       repetitions_expanded: false,
       suites: Vec::new(),
       total_tests: 0,

@@ -354,6 +354,12 @@ pub fn reporter_event_to_json(event: &ReporterEvent, artifacts_root: &Path) -> s
       "id": outcome.test_id.execution_key(),
       "outcome": outcome_json(outcome, artifacts_root),
     }),
+    ReporterEvent::RunHookFinished(hook) => serde_json::json!({
+      "type": "runHookFinished",
+      "workerId": hook.worker_id,
+      "error": hook.error,
+      "durationMs": u64::try_from(hook.duration.as_millis()).unwrap_or(u64::MAX),
+    }),
     ReporterEvent::WorkerFinished { worker_id } => serde_json::json!({
       "type": "workerFinished",
       "workerId": worker_id,
@@ -813,6 +819,7 @@ mod tests {
   #[test]
   fn hello_carries_binary_and_suites() {
     let plan = TestPlan {
+      documents: std::sync::Arc::default(),
       repetitions_expanded: false,
       suites: Vec::new(),
       total_tests: 0,
@@ -832,6 +839,7 @@ mod tests {
 
     let test_fn: crate::model::TestFn = Arc::new(|_| Box::pin(async { Ok(()) }));
     let plan = TestPlan {
+      documents: std::sync::Arc::default(),
       repetitions_expanded: false,
       suites: vec![TestSuite {
         name: "Auth".into(),

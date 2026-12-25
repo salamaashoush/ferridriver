@@ -4,78 +4,14 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
+use super::envelopes::Envelopes;
 use crate::reporter::{Reporter, ReporterEvent};
 
 pub struct CucumberMessagesReporter {
   output_path: PathBuf,
+  envelopes: Envelopes,
   writer: Option<BufWriter<File>>,
   write_error: Option<std::io::Error>,
-}
-
-// ── Wire envelopes ──
-
-#[derive(serde::Serialize)]
-struct Timestamp {
-  seconds: u64,
-  nanos: u32,
-}
-
-#[derive(serde::Serialize)]
-enum Envelope<'a> {
-  #[serde(rename = "testRunStarted")]
-  RunStarted(TestRunStarted),
-  #[serde(rename = "testCaseStarted")]
-  CaseStarted(TestCaseStarted<'a>),
-  #[serde(rename = "testStepFinished")]
-  StepFinished(TestStepFinished<'a>),
-  #[serde(rename = "testCaseFinished")]
-  CaseFinished(TestCaseFinished<'a>),
-  #[serde(rename = "testRunFinished")]
-  RunFinished(TestRunFinished),
-}
-
-#[derive(serde::Serialize)]
-struct TestRunStarted {
-  timestamp: Timestamp,
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TestCaseStarted<'a> {
-  id: &'a str,
-  test_case_id: &'a str,
-  attempt: u32,
-  timestamp: Timestamp,
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TestStepFinished<'a> {
-  test_step_id: &'a str,
-  test_case_started_id: &'a str,
-  test_step_result: TestStepResult<'a>,
-  timestamp: Timestamp,
-}
-
-#[derive(serde::Serialize)]
-struct TestStepResult<'a> {
-  status: &'static str,
-  duration: Timestamp,
-  message: Option<&'a str>,
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TestCaseFinished<'a> {
-  test_case_started_id: &'a str,
-  timestamp: Timestamp,
-  will_be_retried: bool,
-}
-
-#[derive(serde::Serialize)]
-struct TestRunFinished {
-  timestamp: Timestamp,
-  success: bool,
 }
 
 impl CucumberMessagesReporter {
@@ -83,6 +19,7 @@ impl CucumberMessagesReporter {
   pub fn new(output_path: PathBuf) -> Self {
     Self {
       output_path,
+      envelopes: Envelopes::default(),
       writer: None,
       write_error: None,
     }
@@ -111,7 +48,7 @@ impl CucumberMessagesReporter {
     self.writer.as_mut()
   }
 
-  fn write_envelope(&mut self, envelope: &Envelope<'_>) {
+  fn write_envelope(&mut self, envelope: &serde_json::Value) {
     let Some(writer) = self.ensure_writer() else {
       return;
     };
@@ -127,60 +64,8 @@ impl CucumberMessagesReporter {
 #[async_trait::async_trait]
 impl Reporter for CucumberMessagesReporter {
   async fn on_event(&mut self, event: &ReporterEvent) {
-    match event {
-      ReporterEvent::TestStarted { test_id, attempt, .. } => {
-        let key = test_id.execution_key();
-        self.write_envelope(&Envelope::CaseStarted(TestCaseStarted {
-          id: &key,
-          test_case_id: &key,
-          attempt: *attempt,
-          timestamp: timestamp_now(),
-        }));
-      },
-      ReporterEvent::StepFinished(event) => {
-        if !event.category.is_visible() {
-          return;
-        }
-        let status = if event.error.is_some() { "FAILED" } else { "PASSED" };
-        let key = event.test_id.execution_key();
-        self.write_envelope(&Envelope::StepFinished(TestStepFinished {
-          test_step_id: &event.step_id,
-          test_case_started_id: &key,
-          test_step_result: TestStepResult {
-            status,
-            duration: Timestamp {
-              seconds: event.duration.as_secs(),
-              nanos: event.duration.subsec_nanos(),
-            },
-            message: event.error.as_deref(),
-          },
-          timestamp: timestamp_now(),
-        }));
-      },
-      ReporterEvent::TestFinished { outcome } => {
-        let key = outcome.test_id.execution_key();
-        // `willBeRetried` is about *this* attempt: only a failure with
-        // attempts left is retried. Reporting it for a passing test made
-        // every scenario look flaky to a Cucumber consumer.
-        let will_be_retried = outcome.status.is_failure() && outcome.attempt < outcome.max_attempts;
-        self.write_envelope(&Envelope::CaseFinished(TestCaseFinished {
-          test_case_started_id: &key,
-          timestamp: timestamp_now(),
-          will_be_retried,
-        }));
-      },
-      ReporterEvent::RunStarted { .. } => {
-        self.write_envelope(&Envelope::RunStarted(TestRunStarted {
-          timestamp: timestamp_now(),
-        }));
-      },
-      ReporterEvent::RunFinished { failed, status, .. } => {
-        self.write_envelope(&Envelope::RunFinished(TestRunFinished {
-          timestamp: timestamp_now(),
-          success: *failed == 0 && *status == crate::reporter::RunStatus::Passed,
-        }));
-      },
-      _ => {},
+    for envelope in self.envelopes.of(event) {
+      self.write_envelope(&envelope);
     }
   }
 
@@ -205,271 +90,243 @@ impl Reporter for CucumberMessagesReporter {
   }
 }
 
-fn timestamp_now() -> Timestamp {
-  let d = std::time::SystemTime::now()
-    .duration_since(std::time::UNIX_EPOCH)
-    .unwrap_or_default();
-  Timestamp {
-    seconds: d.as_secs(),
-    nanos: d.subsec_nanos(),
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use std::sync::Arc;
-  use std::time::Duration;
+  use std::time::{Duration, SystemTime};
+
+  use serde_json::{Value, json};
 
   use super::*;
-  use crate::model::{StepCategory, TestId, TestOutcome, TestStatus, TestStep};
-  use crate::reporter::RunStatus;
+  use crate::model::{
+    Attachment, AttachmentBody, StepCategory, StepStatus, TestFailure, TestOutcome, TestStatus, TestStep,
+  };
+  use crate::reporter::api::{PlanDocuments, RunPreamble};
+  use crate::reporter::{RunHookOutcome, RunStatus};
 
-  struct ScopedDir(std::path::PathBuf);
-  impl Drop for ScopedDir {
-    fn drop(&mut self) {
-      let _ = std::fs::remove_dir_all(&self.0);
+  fn started() -> ReporterEvent {
+    let messages = vec![
+      json!({ "pickle": { "id": "p", "steps": [{ "id": "given" }, { "id": "then" }] } }),
+      json!({ "suggestion": { "id": "s", "pickleStepId": "then", "snippets": [] } }),
+      json!({ "testCase": { "id": "case", "pickleId": "p", "testSteps": [
+        { "id": "1", "hookId": "before" },
+        { "id": "2", "pickleStepId": "given" },
+        { "id": "3", "pickleStepId": "then" },
+      ] } }),
+    ];
+    ReporterEvent::RunStarted {
+      total_tests: 1,
+      num_workers: 1,
+      metadata: Value::Null,
+      start_time: SystemTime::UNIX_EPOCH,
+      preamble: Arc::new(RunPreamble {
+        documents: vec![PlanDocuments {
+          projects: vec!["chromium".into(), "firefox".into()],
+          messages,
+        }],
+        ..RunPreamble::empty()
+      }),
     }
   }
 
-  fn scoped(name: &str) -> ScopedDir {
-    let path = std::env::temp_dir().join(format!("ferri-bdd-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).expect("temp dir");
-    ScopedDir(path)
+  fn step(metadata: Value, status: StepStatus, error: Option<&str>) -> TestStep {
+    TestStep {
+      step_id: format!("step of {metadata}"),
+      title: "a step".into(),
+      category: StepCategory::TestStep,
+      duration: Duration::from_millis(1_500),
+      subtitle: None,
+      params: None,
+      start_time: SystemTime::UNIX_EPOCH,
+      status,
+      error: error.map(str::to_string),
+      location: None,
+      annotations: Vec::new(),
+      parent_step_id: None,
+      metadata: Some(metadata),
+      steps: Vec::new(),
+    }
   }
 
-  fn scenario(name: &str, status: TestStatus, steps: Vec<TestStep>) -> Arc<TestOutcome> {
-    Arc::new(TestOutcome {
-      test_id: TestId {
-        root_path: None,
-        repeat_each_index: 0,
-        file: "features/login.feature".into(),
-        suite: Some("Login".into()),
-        name: name.into(),
-        line: Some(4),
-        column: None,
-      },
+  fn before() -> TestStep {
+    step(json!({ "bdd_hook": "before" }), StepStatus::Passed, None)
+  }
+
+  fn given(status: StepStatus, error: Option<&str>) -> TestStep {
+    step(json!({ "bdd_step": "given" }), status, error)
+  }
+
+  fn outcome(status: TestStatus, steps: Vec<TestStep>) -> TestOutcome {
+    TestOutcome {
       status,
-      duration: Duration::from_millis(60),
-      max_attempts: 1,
       steps,
-      ..Default::default()
-    })
-  }
-
-  fn run_finished(failed: usize, status: RunStatus) -> ReporterEvent {
-    ReporterEvent::RunFinished {
-      total: 1,
-      passed: usize::from(failed == 0),
-      failed,
-      skipped: 0,
-      flaky: 0,
-      duration: Duration::from_millis(90),
-      status,
+      project_name: "chromium".into(),
+      case_metadata: Some(json!({ "pickleId": "p" })),
+      max_attempts: 1,
+      ..TestOutcome::default()
     }
   }
 
-  fn messages_of(path: &std::path::Path) -> Vec<serde_json::Value> {
-    std::fs::read_to_string(path)
-      .expect("read ndjson")
-      .lines()
-      .filter(|line| !line.trim().is_empty())
-      .map(|line| serde_json::from_str(line).expect("parse ndjson line"))
+  fn finished(outcome: TestOutcome) -> ReporterEvent {
+    ReporterEvent::TestFinished {
+      outcome: Arc::new(outcome),
+    }
+  }
+
+  /// What the report of `events` holds, by envelope.
+  async fn report(events: Vec<ReporterEvent>) -> Vec<(String, Value)> {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("nested").join("m.ndjson");
+    let mut reporter = CucumberMessagesReporter::new(path.clone());
+    for event in events {
+      reporter.on_event(&event).await;
+    }
+    reporter.finalize().await.expect("finalize");
+    let text = std::fs::read_to_string(&path).expect("the report");
+    let envelopes = text.lines().map(|line| {
+      let envelope: serde_json::Map<String, Value> = serde_json::from_str(line).expect("an envelope");
+      envelope.into_iter().next().expect("one message")
+    });
+    envelopes.collect()
+  }
+
+  fn all<'a>(report: &'a [(String, Value)], kind: &str) -> Vec<&'a Value> {
+    report
+      .iter()
+      .filter(|(name, _)| name == kind)
+      .map(|(_, message)| message)
+      .collect()
+  }
+
+  fn statuses(report: &[(String, Value)]) -> Vec<&str> {
+    let finished = all(report, "testStepFinished").into_iter();
+    finished
+      .filter_map(|step| step["testStepResult"]["status"].as_str())
       .collect()
   }
 
   #[tokio::test]
-  async fn a_passing_scenario_is_not_marked_for_retry() {
-    // The bug this guards: `willBeRetried` was `attempt < max_attempts`,
-    // so every passing scenario in a suite with retries claimed it would
-    // be retried.
-    let dir = scoped("messages-retry");
-    let path = dir.0.join("m.ndjson");
-    let mut reporter = CucumberMessagesReporter::new(path.clone());
-    let mut passed = (*scenario("signs in", TestStatus::Passed, Vec::new())).clone();
-    passed.attempt = 1;
-    passed.max_attempts = 3;
-
-    reporter
-      .on_event(&ReporterEvent::TestFinished {
-        outcome: Arc::new(passed),
-      })
-      .await;
-    reporter.finalize().await.expect("finalize");
-
-    let finished = messages_of(&path)
-      .into_iter()
-      .find(|m| m.get("testCaseFinished").is_some())
-      .expect("testCaseFinished");
-    assert_eq!(finished["testCaseFinished"]["willBeRetried"], false);
+  async fn a_step_the_run_never_reached_is_skipped() {
+    let failed = given(StepStatus::Failed, Some("TypeError: x is not a function"));
+    let report = report(vec![
+      started(),
+      finished(outcome(TestStatus::Failed, vec![before(), failed])),
+    ])
+    .await;
+    assert_eq!(statuses(&report), ["PASSED", "FAILED", "SKIPPED"]);
+    let result = &all(&report, "testStepFinished")[1]["testStepResult"];
+    assert_eq!(result["duration"], json!({ "seconds": 1, "nanos": 500_000_000 }));
+    assert_eq!(result["exception"]["type"], "TypeError");
+    assert_eq!(result["exception"]["message"], "x is not a function");
   }
 
   #[tokio::test]
-  async fn a_failing_attempt_with_retries_left_is_marked() {
-    let dir = scoped("messages-willretry");
-    let path = dir.0.join("m.ndjson");
-    let mut reporter = CucumberMessagesReporter::new(path.clone());
-    let mut failed = (*scenario("signs in", TestStatus::Failed, Vec::new())).clone();
-    failed.attempt = 1;
-    failed.max_attempts = 2;
-
-    reporter
-      .on_event(&ReporterEvent::TestFinished {
-        outcome: Arc::new(failed),
-      })
-      .await;
-    reporter.finalize().await.expect("finalize");
-
-    let finished = messages_of(&path)
-      .into_iter()
-      .find(|m| m.get("testCaseFinished").is_some())
-      .expect("testCaseFinished");
-    assert_eq!(finished["testCaseFinished"]["willBeRetried"], true);
+  async fn an_undefined_step_comes_with_its_suggestion() {
+    let metadata = json!({ "bdd_step": "then", "bdd_status": "UNDEFINED" });
+    let undefined = step(metadata, StepStatus::Pending, Some("undefined step"));
+    let steps = vec![before(), given(StepStatus::Passed, None), undefined];
+    let report = report(vec![started(), finished(outcome(TestStatus::Failed, steps))]).await;
+    assert_eq!(statuses(&report), ["PASSED", "PASSED", "UNDEFINED"]);
+    assert_eq!(all(&report, "suggestion").len(), 1);
   }
 
   #[tokio::test]
-  async fn the_run_reports_whether_it_actually_succeeded() {
-    // `success` used to be hardcoded true, so a failing run told every
-    // Cucumber consumer it had passed.
-    for (failed, status, expected) in [(0_usize, RunStatus::Passed, true), (1, RunStatus::Failed, false)] {
-      let dir = scoped(&format!("messages-success-{failed}"));
-      let path = dir.0.join("m.ndjson");
-      let mut reporter = CucumberMessagesReporter::new(path.clone());
-      reporter.on_event(&run_finished(failed, status)).await;
-      reporter.finalize().await.expect("finalize");
+  async fn a_failure_around_the_steps_is_told_by_the_last_one_that_ran() {
+    let mut torn = outcome(TestStatus::Failed, vec![before(), given(StepStatus::Passed, None)]);
+    torn.error = Some(TestFailure::msg("the fixture did not close"));
+    let report = report(vec![started(), finished(torn)]).await;
+    assert_eq!(statuses(&report), ["PASSED", "FAILED", "SKIPPED"]);
+    let result = &all(&report, "testStepFinished")[1]["testStepResult"];
+    assert_eq!(result["message"], "the fixture did not close");
+  }
 
-      let run = messages_of(&path)
-        .into_iter()
-        .find(|m| m.get("testRunFinished").is_some())
-        .expect("testRunFinished");
-      assert_eq!(run["testRunFinished"]["success"], expected, "failed={failed}");
+  #[tokio::test]
+  async fn attempts_share_a_case_and_projects_do_not() {
+    let attempt = |project: &str, attempt, status| {
+      let mut outcome = outcome(status, vec![before()]);
+      outcome.project_name = project.into();
+      outcome.attempt = attempt;
+      outcome.max_attempts = 2;
+      finished(outcome)
+    };
+    let report = report(vec![
+      started(),
+      attempt("chromium", 1, TestStatus::Failed),
+      attempt("chromium", 2, TestStatus::Passed),
+      attempt("firefox", 1, TestStatus::Passed),
+    ])
+    .await;
+    assert_eq!(all(&report, "testCase").len(), 2);
+    let started = all(&report, "testCaseStarted");
+    let attempts: Vec<&Value> = started.iter().map(|case| &case["attempt"]).collect();
+    assert_eq!(attempts, [0, 1, 0]);
+    let retried = all(&report, "testCaseFinished").into_iter();
+    let retried: Vec<&Value> = retried.map(|case| &case["willBeRetried"]).collect();
+    assert_eq!(retried, [true, false, false]);
+  }
+
+  #[tokio::test]
+  async fn attachments_belong_to_the_step_that_made_them() {
+    let step = given(StepStatus::Passed, None);
+    let attachment = |name: &str, content_type: &str, body: &[u8], step_id: Option<&str>| Attachment {
+      name: name.into(),
+      content_type: content_type.into(),
+      body: AttachmentBody::Bytes(body.to_vec()),
+      step_id: step_id.map(str::to_string),
+    };
+    let mut passed = outcome(TestStatus::Passed, vec![before(), step.clone()]);
+    passed.attachments = vec![
+      attachment("log", "text/x.cucumber.log+plain", b"hello", Some(&step.step_id)),
+      attachment("dot.png", "image/png", &[0x89, 0x50], None),
+    ];
+    let report = report(vec![started(), finished(passed)]).await;
+    let attachments = all(&report, "attachment");
+    assert_eq!(attachments[0]["testStepId"], "2 chromium");
+    assert_eq!(attachments[0]["body"], "hello");
+    assert_eq!(attachments[0]["contentEncoding"], "IDENTITY");
+    assert_eq!(attachments[0].get("fileName"), None);
+    assert_eq!(attachments[1]["body"], "iVA=");
+    assert_eq!(attachments[1]["contentEncoding"], "BASE64");
+    assert_eq!(attachments[1]["fileName"], "dot.png");
+  }
+
+  #[tokio::test]
+  async fn a_scenario_a_failed_run_hook_kept_from_running_is_left_out() {
+    let hook = ReporterEvent::RunHookFinished(Arc::new(RunHookOutcome {
+      hook_id: "all".into(),
+      project: "chromium".into(),
+      worker_id: 0,
+      error: Some("no database".into()),
+      start_time: SystemTime::UNIX_EPOCH,
+      duration: Duration::ZERO,
+      attachments: Vec::new(),
+    }));
+    let report = report(vec![started(), hook, finished(outcome(TestStatus::Failed, Vec::new()))]).await;
+    assert_eq!(all(&report, "testCaseStarted").len(), 0);
+    let result = &all(&report, "testRunHookFinished")[0]["result"];
+    assert_eq!(result["status"], "FAILED");
+    assert_eq!(result["message"], "no database");
+  }
+
+  #[tokio::test]
+  async fn the_run_reports_whether_it_succeeded() {
+    for (status, expected) in [(RunStatus::Passed, true), (RunStatus::Failed, false)] {
+      let run = ReporterEvent::RunFinished {
+        total: 1,
+        passed: 1,
+        failed: 0,
+        skipped: 0,
+        flaky: 0,
+        duration: Duration::ZERO,
+        status,
+      };
+      let report = report(vec![started(), run]).await;
+      assert_eq!(all(&report, "testRunFinished")[0]["success"], expected);
     }
   }
 
   #[tokio::test]
-  async fn a_step_result_records_its_status_and_duration() {
-    let dir = scoped("messages-steps");
-    let path = dir.0.join("m.ndjson");
-    let mut reporter = CucumberMessagesReporter::new(path.clone());
-    reporter
-      .on_event(&ReporterEvent::StepFinished(Arc::new(
-        crate::reporter::StepFinishedEvent {
-          project: String::new(),
-          test_id: TestId {
-            root_path: None,
-            repeat_each_index: 0,
-            file: "features/login.feature".into(),
-            suite: Some("Login".into()),
-            name: "signs in".into(),
-            line: Some(4),
-            column: None,
-          },
-          step_id: "s1".into(),
-          title: "Given a user".into(),
-          category: StepCategory::TestStep,
-          duration: Duration::from_millis(1_500),
-          error: None,
-          metadata: None,
-          annotations: Vec::new(),
-        },
-      )))
-      .await;
-    reporter.finalize().await.expect("finalize");
-
-    let step = messages_of(&path)
-      .into_iter()
-      .find(|m| m.get("testStepFinished").is_some())
-      .expect("testStepFinished");
-    let result = &step["testStepFinished"]["testStepResult"];
-    assert_eq!(result["status"], "PASSED");
-    assert_eq!(result["duration"]["seconds"], 1);
-    assert_eq!(result["duration"]["nanos"], 500_000_000_u64);
-  }
-
-  #[tokio::test]
-  async fn empty_run_creates_an_empty_ndjson_file() {
-    let dir = scoped("messages-empty");
-    let path = dir.0.join("nested").join("empty.ndjson");
-    let mut reporter = CucumberMessagesReporter::new(path.clone());
-    reporter.finalize().await.expect("finalize");
-
-    assert!(path.exists(), "empty run still creates output file");
-    assert_eq!(messages_of(&path), Vec::<serde_json::Value>::new());
-  }
-
-  #[tokio::test]
-  async fn full_lifecycle_streams_expected_ndjson_schema() {
-    let dir = scoped("messages-lifecycle");
-    let path = dir.0.join("nested").join("stream.ndjson");
-    let mut reporter = CucumberMessagesReporter::new(path.clone());
-    let outcome = scenario("signs in", TestStatus::Failed, Vec::new());
-    let test_id = outcome.test_id.clone();
-    let expected_key = test_id.execution_key();
-
-    reporter
-      .on_event(&ReporterEvent::RunStarted {
-        total_tests: 1,
-        num_workers: 1,
-        metadata: serde_json::Value::Null,
-        start_time: std::time::SystemTime::UNIX_EPOCH,
-        preamble: Arc::new(crate::reporter::api::RunPreamble::empty()),
-      })
-      .await;
-    reporter
-      .on_event(&ReporterEvent::TestStarted {
-        test_id: test_id.clone(),
-        project: String::new(),
-        attempt: 0,
-        worker_id: 0,
-      })
-      .await;
-    // Invisible step should not produce an envelope.
-    reporter
-      .on_event(&ReporterEvent::StepFinished(Arc::new(
-        crate::reporter::StepFinishedEvent {
-          project: String::new(),
-          test_id: test_id.clone(),
-          step_id: "hidden".into(),
-          title: "internal".into(),
-          category: StepCategory::PwApi,
-          duration: Duration::from_millis(5),
-          error: None,
-          metadata: None,
-          annotations: Vec::new(),
-        },
-      )))
-      .await;
-    reporter
-      .on_event(&ReporterEvent::StepFinished(Arc::new(
-        crate::reporter::StepFinishedEvent {
-          project: String::new(),
-          test_id: test_id.clone(),
-          step_id: "s-fail".into(),
-          title: "Then it works".into(),
-          category: StepCategory::TestStep,
-          duration: Duration::from_millis(250),
-          error: Some("boom".into()),
-          metadata: None,
-          annotations: Vec::new(),
-        },
-      )))
-      .await;
-    reporter.on_event(&ReporterEvent::TestFinished { outcome }).await;
-    reporter.on_event(&run_finished(1, RunStatus::Failed)).await;
-    reporter.finalize().await.expect("finalize");
-
-    let msgs = messages_of(&path);
-    assert_eq!(msgs.len(), 5);
-    assert!(msgs[0]["testRunStarted"]["timestamp"]["seconds"].is_u64());
-    assert_eq!(msgs[1]["testCaseStarted"]["id"], expected_key);
-    assert_eq!(msgs[1]["testCaseStarted"]["testCaseId"], expected_key);
-    assert_eq!(msgs[1]["testCaseStarted"]["attempt"], 0);
-    assert_eq!(msgs[2]["testStepFinished"]["testStepId"], "s-fail");
-    assert_eq!(msgs[2]["testStepFinished"]["testCaseStartedId"], expected_key);
-    assert_eq!(msgs[2]["testStepFinished"]["testStepResult"]["status"], "FAILED");
-    assert_eq!(msgs[2]["testStepFinished"]["testStepResult"]["message"], "boom");
-    assert_eq!(msgs[3]["testCaseFinished"]["testCaseStartedId"], expected_key);
-    assert_eq!(msgs[3]["testCaseFinished"]["willBeRetried"], false);
-    assert_eq!(msgs[4]["testRunFinished"]["success"], false);
+  async fn an_empty_run_still_writes_its_file() {
+    assert_eq!(report(Vec::new()).await, []);
   }
 }

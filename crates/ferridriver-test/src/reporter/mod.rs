@@ -166,6 +166,9 @@ pub enum ReporterEvent {
     error: Box<crate::model::TestFailure>,
     worker_info: Option<Box<api::WorkerInfo>>,
   },
+  /// A hook that belongs to the run rather than to a test, such as a
+  /// Cucumber `BeforeAll`, has run on a worker.
+  RunHookFinished(Arc<RunHookOutcome>),
   /// A worker has shut down.
   WorkerFinished { worker_id: u32 },
   /// The entire run completed.
@@ -178,6 +181,19 @@ pub enum ReporterEvent {
     duration: Duration,
     status: RunStatus,
   },
+}
+
+/// How a hook of the run went.
+#[derive(Debug, Clone)]
+pub struct RunHookOutcome {
+  /// Which hook, as [`crate::model::TestPlan::documents`] calls it.
+  pub hook_id: String,
+  pub project: String,
+  pub worker_id: u32,
+  pub error: Option<String>,
+  pub start_time: std::time::SystemTime,
+  pub duration: Duration,
+  pub attachments: Vec<crate::model::Attachment>,
 }
 
 /// A reporter's edits to the corpus, from Playwright's
