@@ -395,14 +395,15 @@ fn install_test_info_getters<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) -> Result
   install_bridge_getter(ctx, proto, "error", |ctx: &Ctx<'js>| -> rquickjs::Result<Value<'js>> {
     let bridge = current_bridge(ctx, "testInfo.error")?;
     match bridge.errors().into_iter().next() {
-      Some(first) => rquickjs::IntoJs::into_js(first, ctx),
+      Some(first) => Ok(test_info_error(ctx, first)?.into_value()),
       None => Ok(Value::new_undefined(ctx.clone())),
     }
   })
   .map_err(se)?;
   install_bridge_getter(ctx, proto, "errors", |ctx: &Ctx<'js>| -> rquickjs::Result<Value<'js>> {
     let bridge = current_bridge(ctx, "testInfo.errors")?;
-    rquickjs::IntoJs::into_js(bridge.errors(), ctx)
+    let errors = bridge.errors().into_iter().map(|error| test_info_error(ctx, error));
+    rquickjs::IntoJs::into_js(errors.collect::<rquickjs::Result<Vec<_>>>()?, ctx)
   })
   .map_err(se)?;
   install_bridge_getter(ctx, proto, "status", |ctx: &Ctx<'js>| -> rquickjs::Result<Value<'js>> {
@@ -418,6 +419,22 @@ fn install_test_info_getters<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) -> Result
     rquickjs::IntoJs::into_js(bridge.test_id().unwrap_or_default(), ctx)
   })
   .map_err(se)
+}
+
+/// Playwright's `TestInfoError`.
+fn test_info_error<'js>(
+  ctx: &Ctx<'js>,
+  failure: ferridriver_test::model::TestFailure,
+) -> rquickjs::Result<Object<'js>> {
+  let error = Object::new(ctx.clone())?;
+  error.set("message", failure.message)?;
+  if let Some(stack) = failure.stack {
+    error.set("stack", stack)?;
+  }
+  if let Some(context) = failure.error_context {
+    error.set("errorContext", context)?;
+  }
+  Ok(error)
 }
 
 pub(super) fn build_test_info<'js>(ctx: &Ctx<'js>, info: &TestInfoData) -> Result<Object<'js>, ScriptError> {
@@ -723,6 +740,8 @@ pub(crate) fn set_current_test(
       test_info: info_saved,
       bridge,
       pending: Vec::new(),
+      fixture_set: 0,
+      use_options: world.use_options.clone(),
       resolved: Vec::new(),
       opened: false,
       has_globals: false,

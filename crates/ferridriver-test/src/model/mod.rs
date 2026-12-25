@@ -42,6 +42,16 @@ pub type OptionsFn = Arc<
   dyn Fn(FixturePool) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, TestFailure>> + Send>> + Send + Sync,
 >;
 
+/// What a host makes for a test on the test's own budget.
+#[derive(Clone)]
+pub struct Prepare {
+  /// Runs before the `beforeEach` hooks, and registers its own teardown on
+  /// the pool.
+  pub before_hooks: TestFn,
+  /// Runs after them, for what only the body needs.
+  pub before_body: Option<TestFn>,
+}
+
 /// A single test case with metadata and body.
 #[derive(Clone)]
 pub struct TestCase {
@@ -60,9 +70,8 @@ pub struct TestCase {
   /// Per-test fixture overrides from `test.use()`. Merged with global config by the worker.
   pub use_options: Option<serde_json::Value>,
   /// Makes what the test's hooks and body run in, for a host that keeps it
-  /// outside the fixture pool. Runs on the test's budget before its
-  /// `beforeEach` hooks, and registers its own teardown on the pool.
-  pub prepare: Option<TestFn>,
+  /// outside the fixture pool.
+  pub prepare: Option<Prepare>,
   /// Sets up the test's own versions of the built-in options, such as a
   /// `storageState` a fixture makes, before a context is made from them.
   pub option_fixtures: Option<OptionsFn>,

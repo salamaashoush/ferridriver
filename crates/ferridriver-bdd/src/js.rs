@@ -2140,7 +2140,7 @@ fn build_js_test_case(
   ctx: &JsPlanContext,
   probe: Option<&StepPlanProbe>,
 ) -> ferridriver_test::model::TestCase {
-  use ferridriver_test::model::{ExpectedStatus, TestCase, TestFn};
+  use ferridriver_test::model::{ExpectedStatus, Prepare, TestCase, TestFn};
 
   let id = crate::translate::scenario_id(&scenario, crate::translate::scenario_line(&scenario));
   let scenario_key = scenario_vm_key(&scenario);
@@ -2180,7 +2180,10 @@ fn build_js_test_case(
     option_fixtures: None,
     metadata,
     id,
-    prepare: Some(prepare),
+    prepare: Some(Prepare {
+      before_hooks: prepare,
+      before_body: None,
+    }),
     test_fn,
     fixture_requests,
     annotations,

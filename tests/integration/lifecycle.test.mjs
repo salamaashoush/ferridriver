@@ -57,6 +57,55 @@ const WORKER_FIXTURE = `const test = base.extend({
   pool: [async ({}, use) => { await use(1); throw new Error('pool would not drain'); }, { scope: 'worker' }],
 });`;
 
+test('a hook and the body each set up the fixtures they ask for', async () => {
+  const result = await spec(`import { test as base } from '@ferridriver/test';
+    const fixture = (name, options = {}) => [async ({}, use) => {
+      note(name + ' up');
+      await use(name);
+      note(name + ' down');
+    }, options];
+    const test = base.extend({
+      auto: fixture('auto', { auto: true }),
+      before: fixture('before'),
+      both: fixture('both'),
+      body: fixture('body'),
+      after: fixture('after'),
+      skipped: fixture('skipped'),
+    });
+    test.describe('one', () => {
+      test.beforeEach(({ before, both }) => note('beforeEach'));
+      test.afterEach(({ after }) => note('afterEach'));
+      test('body', ({ body, both }) => note('test'));
+    });
+    test.describe('two', () => {
+      test.beforeEach(() => { note('fails'); throw new Error('hook'); });
+      test.afterEach(({ after }) => note('afterEach'));
+      test('unreached', ({ skipped }) => note('never'));
+    });`);
+  assert.equal(result.code, 1, result.output);
+  // As Playwright 1.60 runs the same file.
+  assert.deepEqual(result.events, [
+    ...['auto up', 'before up', 'both up', 'beforeEach', 'body up', 'test', 'after up', 'afterEach'],
+    ...['after down', 'body down', 'both down', 'before down', 'auto down'],
+    ...['auto up', 'fails', 'after up', 'afterEach', 'after down', 'auto down'],
+  ]);
+});
+
+test('every beforeEach hook runs, though one before it failed', async () => {
+  const hooks = second => `import { test } from '@ferridriver/test';
+    test.beforeEach(() => { note('first'); throw new Error('first broke'); });
+    test.beforeEach(() => { note('second'); ${second} });
+    test.beforeEach(() => note('third'));
+    test.afterEach(({}, info) => note(info.errors.map(error => error.message).join()));
+    test('one', () => note('body'));`;
+  const failed = await spec(hooks(`throw new Error('second broke');`));
+  assert.equal(failed.code, 1, failed.output);
+  assert.deepEqual(failed.events, ['first', 'second', 'third', 'first broke,second broke']);
+  const skipped = await spec(hooks('test.skip();'));
+  assert.equal(skipped.code, 1, skipped.output);
+  assert.deepEqual(skipped.events, ['first', 'second', 'first broke']);
+});
+
 test('a worker fixture that fails to tear down fails the run', async () => {
   const fromSpec = await spec(`import { test as base } from '@ferridriver/test';
     ${WORKER_FIXTURE}

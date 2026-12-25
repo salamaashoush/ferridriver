@@ -76,7 +76,7 @@ export interface TestInfo {
   readonly attachments: ReporterAttachment[];
   readonly attachmentCount: number;
   readonly error?: TestInfoError;
-  readonly errors: Array<TestInfoError | string>;
+  readonly errors: TestInfoError[];
   attach(
     name: string,
     contentType: string,

@@ -162,8 +162,12 @@ impl TestHostBridge for MockBridge {
     Ok(format!("/snap/{kind}/{}", name.join("/")))
   }
 
-  fn errors(&self) -> Vec<String> {
-    self.state(|s| s.soft_errors.clone())
+  fn errors(&self) -> Vec<ferridriver_test::model::TestFailure> {
+    let messages = self.state(|s| s.soft_errors.clone());
+    messages
+      .into_iter()
+      .map(ferridriver_test::model::TestFailure::msg)
+      .collect()
   }
 
   fn match_value_snapshot(

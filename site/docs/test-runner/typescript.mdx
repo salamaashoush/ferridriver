@@ -84,7 +84,7 @@ Every test and hook receives fixtures as its first argument and `testInfo` as it
 ### Organizing suites, hooks, and modifiers
 
 - **Suites & execution mode:** `test.describe`, `test.describe.serial`, `test.describe.parallel`, `test.describe.each`, and `test.describe.configure({ mode, retries, timeout, lock })`.
-- **Hooks:** `test.beforeAll`, `test.afterAll`, `test.beforeEach`, and `test.afterEach` at file or `describe` scope.
+- **Hooks:** `test.beforeAll`, `test.afterAll`, `test.beforeEach`, and `test.afterEach` at file or `describe` scope. A hook sets up the fixtures it asks for, and those of the test body come after the `beforeEach` hooks. Every `beforeEach` hook runs even if one before it failed.
 - **Scoped options:** `test.use({ locale: 'de-DE', colorScheme: 'dark', baseURL: '...' })` overrides context and option fixtures for the enclosing file or `describe` block.
 - **Annotations & guards:** `test.skip`, `test.fixme`, `test.fail`, `test.slow`, and `test.only` work both as test declarations (`test.skip('wip', ...)`) and runtime/conditional guards (`test.skip(({ browserName }) => browserName === 'webkit', 'WebKit bug')`).
 - **Steps & timeouts:** Group actions in traces and reports with `await test.step('name', async () => { ... })`, and adjust timeouts per test with `test.setTimeout(60_000)`.

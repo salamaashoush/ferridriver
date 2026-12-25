@@ -97,7 +97,8 @@ pub trait TestHostBridge: crate::step::StepDriver {
   fn test_id(&self) -> Option<String> {
     None
   }
-  fn errors(&self) -> Vec<String>;
+  /// What failed so far, soft assertions last, for `testInfo.errors`.
+  fn errors(&self) -> Vec<crate::model::TestFailure>;
   /// The identity the test's calls are filed under, so a timeout can name
   /// the call it interrupted ([`crate::model::TestInfo::call_owner`]).
   fn call_owner(&self) -> Option<String> {

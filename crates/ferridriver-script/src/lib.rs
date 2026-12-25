@@ -65,7 +65,7 @@ pub use bindings::{
   ScriptAttachment, StepOutcome, TEST_SKIP_SENTINEL, TOOL_CONTEXT_KEYS, begin_scenario, begin_script, begin_test,
   close_test, collect_registry, collect_tests, drain_attachments, end_scenario, install_extensions, invoke_hook,
   invoke_step, open_test, run_script_body, run_standalone_hook, run_test_body, run_test_hook, set_hook_world,
-  teardown_worker_fixtures,
+  set_up_test_body, teardown_worker_fixtures,
 };
 pub use bundle::{
   BundleSourceMap, BundledSource, CompiledBundle, CompiledBundleExt, CompiledExtension, ExtensionSnapshot,

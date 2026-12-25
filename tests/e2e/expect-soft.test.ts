@@ -18,7 +18,7 @@ describe('expect.soft', () => {
     const reached = true;
     expect(reached).toBe(true);
     expect(testInfo.errors.length).toBe(before + 1);
-    expect(testInfo.errors[before]).toContain('toBe');
+    expect(testInfo.errors[before].message).toContain('toBe');
   });
 
   test('records every soft failure, not just the first', async ({ testInfo }) => {
@@ -46,7 +46,7 @@ describe('expect.soft', () => {
     // It polled and then recorded instead of throwing.
     expect(Date.now() - started).toBeGreaterThanOrEqual(300);
     expect(testInfo.errors.length).toBe(before + 1);
-    expect(testInfo.errors[before]).toContain('toBeVisible');
+    expect(testInfo.errors[before].message).toContain('toBeVisible');
     // The test is still running, so the page is still usable.
     await expect(page.locator('#t')).toHaveText('here');
   });
@@ -70,7 +70,7 @@ describe('expect.soft', () => {
     const before = testInfo.errors.length;
     withMatcher.soft('z').toBeAlpha();
     expect(testInfo.errors.length).toBe(before + 1);
-    expect(testInfo.errors[before]).toContain('not alpha: z');
+    expect(testInfo.errors[before].message).toContain('not alpha: z');
   });
 
   test('a hard assertion still throws while soft ones are pending', async ({ testInfo }) => {

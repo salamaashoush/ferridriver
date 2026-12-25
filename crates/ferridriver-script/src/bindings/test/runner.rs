@@ -661,9 +661,6 @@ pub async fn teardown_worker_fixtures(vm: &ferrijs::VmHandle) -> Result<(), Scri
   .await?
 }
 
-/// Names of custom fixtures a test + its each-hooks request (their
-/// requested lists intersected with the fixture set happens in
-/// `resolve_custom_fixtures`).
 /// What each function of this test asks for, labelled the way
 /// Playwright labels it in the unknown-parameter message
 /// (`common/poolBuilder.ts:66-71`: `'Test'` for the body,
@@ -690,30 +687,9 @@ fn requested_per_function(reg: &TestRegistry, spec: &RunTestSpec) -> Vec<(String
   out
 }
 
-fn requested_names(reg: &TestRegistry, spec: &RunTestSpec) -> Vec<String> {
-  let mut names: Vec<String> = Vec::new();
-  let mut add = |req: &Option<Vec<String>>| {
-    if let Some(list) = req {
-      for n in list {
-        if !names.contains(n) {
-          names.push(n.clone());
-        }
-      }
-    }
-  };
-  add(&reg.tests[spec.test_idx].requested);
-  for &h in spec.hooks_before.iter().chain(spec.hooks_after.iter()) {
-    add(&reg.hooks[h].requested);
-  }
-  for &m in &spec.modifiers {
-    add(&reg.modifiers[m].requested);
-  }
-  names
-}
-
-/// Make a registered test the VM's current one and set up what its hooks
-/// and body ask for: its fixtures, then its suite modifiers, one of which may
-/// skip it. The test stays open, whatever comes of it, until [`close_test`].
+/// Make a registered test the VM's current one and apply its suite modifiers,
+/// one of which may skip it. A modifier, a hook and the body each set up the
+/// fixtures they ask for when their turn comes. The test stays open, whatever comes of it, until [`close_test`].
 ///
 /// # Errors
 ///
@@ -735,7 +711,7 @@ pub async fn begin_test(
       )));
     }
     enter_test(&ctx, &route_vm, &world, bridge)?;
-    set_up_current_test(&ctx, &spec, &world).await
+    set_up_current_test(&ctx, &spec).await
   })
   .await?
 }
@@ -748,20 +724,65 @@ pub async fn begin_test(
 pub async fn run_test_hook(vm: &ferrijs::VmHandle, hook_idx: usize, source_label: String) -> Result<(), ScriptError> {
   crate::vm_with!(vm => |ctx| {
     let CurrentHandles { world, info, bridge, interrupt } = current_handles(&ctx)?;
-    let after = with_test_registry(&ctx, |r| r.hooks.get(hook_idx).is_some_and(|hook| hook.kind == "afterEach"))?;
-    let hook = invoke_hook_fn(&ctx, hook_idx, &world, &info, &source_label);
+    let hook = async {
+      let requested = with_test_registry(&ctx, |r| r.hooks.get(hook_idx).and_then(|hook| hook.requested.clone()))?;
+      set_up_requested(&ctx, &world, &requested.unwrap_or_default(), &source_label).await?;
+      invoke_hook_fn(&ctx, hook_idx, &world, &info, &source_label).await
+    };
     race_abort(&interrupt, hook).await.map_err(|thrown| {
-      if after {
-        // The runner records the error itself, for the hooks after it.
-        record_extra_errors(&bridge, &thrown);
-      } else {
-        record_thrown_errors(&bridge, &thrown);
-      }
+      // The runner records the error itself, for the hooks after it.
+      record_extra_errors(&bridge, &thrown);
       bridge.set_failure_context(thrown.aria_snapshot);
       thrown.error
     })
   })
   .await?
+}
+
+/// Set up what the body of the VM's current test asks for and its hooks have
+/// not: a `beforeEach` hook may prepare what one of those fixtures reads.
+///
+/// # Errors
+///
+/// When the VM has shut down, no test is open or a fixture fails to set up.
+pub async fn set_up_test_body(
+  vm: &ferrijs::VmHandle,
+  test_idx: usize,
+  source_label: String,
+) -> Result<(), ScriptError> {
+  crate::vm_with!(vm => |ctx| {
+    let CurrentHandles { world, interrupt, .. } = current_handles(&ctx)?;
+    let requested = with_test_registry(&ctx, |r| r.tests.get(test_idx).and_then(|test| test.requested.clone()))?;
+    let set_up = async {
+      set_up_requested(&ctx, &world, &requested.unwrap_or_default(), &source_label)
+        .await
+        .map_err(Thrown::from)
+    };
+    race_abort(&interrupt, set_up).await.map_err(|thrown| thrown.error)
+  })
+  .await?
+}
+
+/// Set up the fixtures a function of the VM's current test asks for, those
+/// that are automatic with the first.
+async fn set_up_requested<'js>(
+  ctx: &Ctx<'js>,
+  world_obj: &Object<'js>,
+  requested: &[String],
+  source_label: &str,
+) -> Result<(), ScriptError> {
+  let current = with_test_registry(ctx, |r| {
+    let current = r.current.as_ref()?;
+    let has_fixtures = r
+      .fixture_sets
+      .get(current.fixture_set)
+      .is_some_and(|set| !set.is_empty());
+    has_fixtures.then(|| (current.fixture_set, current.use_options.clone()))
+  })?;
+  let Some((fixture_set, use_options)) = current else {
+    return Ok(());
+  };
+  resolve_custom_fixtures(ctx, world_obj, fixture_set, requested, &use_options, source_label).await
 }
 
 /// Run the body of the VM's current test. The returned error carries the
@@ -1041,41 +1062,29 @@ fn current_handles<'js>(ctx: &Ctx<'js>) -> Result<CurrentHandles<'js>, ScriptErr
   })
 }
 
-async fn set_up_current_test(ctx: &Ctx<'_>, spec: &RunTestSpec, world: &TestWorldData) -> Result<(), ScriptError> {
+async fn set_up_current_test(ctx: &Ctx<'_>, spec: &RunTestSpec) -> Result<(), ScriptError> {
   let CurrentHandles {
     world: world_obj,
     info,
     interrupt,
     ..
   } = current_handles(ctx)?;
-  let (fixture_set, func, per_function, custom) = with_test_registry(ctx, |r| {
+  let (fixture_set, func, per_function) = with_test_registry(ctx, |r| {
     let t = &r.tests[spec.test_idx];
-    let has_custom = r.fixture_sets.get(t.fixture_set).is_some_and(|s| !s.is_empty());
-    (
-      t.fixture_set,
-      t.func.clone(),
-      requested_per_function(r, spec),
-      has_custom.then(|| requested_names(r, spec)),
-    )
+    if let Some(current) = r.current.as_mut() {
+      current.fixture_set = t.fixture_set;
+    }
+    (t.fixture_set, t.func.clone(), requested_per_function(r, spec))
   })?;
   if let Ok(func) = func.restore(ctx) {
     info.set("fn", func).map_err(se)?;
   }
   validate_requested_names(ctx, &world_obj, fixture_set, &per_function)?;
   let set_up = async {
-    if let Some(custom) = custom {
-      resolve_custom_fixtures(
-        ctx,
-        &world_obj,
-        fixture_set,
-        &custom,
-        &world.use_options,
-        &spec.source_label,
-      )
-      .await?;
-    }
     // Before the hooks, as Playwright has them (`worker/workerMain.ts`).
     for &modifier in &spec.modifiers {
+      let requested = with_test_registry(ctx, |r| r.modifiers[modifier].requested.clone())?;
+      set_up_requested(ctx, &world_obj, &requested.unwrap_or_default(), &spec.source_label).await?;
       apply_suite_modifier(ctx, modifier, &world_obj, &info, &spec.source_label).await?;
     }
     Ok(())

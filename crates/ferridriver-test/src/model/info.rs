@@ -449,32 +449,16 @@ impl TestInfo {
       .collect()
   }
 
-  /// The failures a soft assertion has recorded so far, without
-  /// draining them — what `testInfo.errors` reads.
+  /// What was recorded on this attempt so far, hard errors first, then
+  /// soft-assertion errors: what `testInfo.errors` reads.
   #[must_use]
-  pub fn soft_error_messages(&self) -> Vec<String> {
-    self
+  pub fn all_errors(&self) -> Vec<TestFailure> {
+    let hard = self.errors.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let soft = self
       .soft_errors
       .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .iter()
-      .map(|e| e.message.clone())
-      .collect()
-  }
-
-  /// All error messages recorded on this attempt so far (hard errors first,
-  /// then soft-assertion errors) — what `testInfo.errors` reads.
-  #[must_use]
-  pub fn all_error_messages(&self) -> Vec<String> {
-    let mut out: Vec<String> = self
-      .errors
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .iter()
-      .map(|e| e.message.clone())
-      .collect();
-    out.extend(self.soft_error_messages());
-    out
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    hard.iter().chain(soft.iter()).cloned().collect()
   }
 
   /// Record a test step.

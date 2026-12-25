@@ -37,7 +37,7 @@ pub use registry::{CollectedAnnotation, CollectedSuiteMode, TEST_SKIP_SENTINEL, 
 pub(crate) use registry::{TestRegistry, current_bridge, destructured_keys, fixture_set_of, with_test_registry};
 pub use runner::{
   OptionFixtures, begin_script, begin_test, close_test, open_test, run_script_body, run_standalone_hook, run_test_body,
-  run_test_hook, teardown_worker_fixtures,
+  run_test_hook, set_up_test_body, teardown_worker_fixtures,
 };
 pub(crate) use runner::{finish_test, resolve_custom_fixtures, until_interrupted};
 pub(crate) use step::{
@@ -278,8 +278,12 @@ mod tests {
     fn snapshot_path(&self, name: &[String], _: &str) -> Result<String, String> {
       Ok(name.join("/"))
     }
-    fn errors(&self) -> Vec<String> {
-      self.errors.lock().expect("lock").clone()
+    fn errors(&self) -> Vec<ferridriver_test::model::TestFailure> {
+      let messages = self.errors.lock().expect("lock").clone();
+      messages
+        .into_iter()
+        .map(ferridriver_test::model::TestFailure::msg)
+        .collect()
     }
     fn match_value_snapshot(
       &self,
@@ -575,8 +579,8 @@ const observed: Array<{ errors: string[]; error: string | undefined; status: str
 
 test.afterEach(async ({}, testInfo) => {
   observed.push({
-    errors: [...testInfo.errors],
-    error: (testInfo as any).error,
+    errors: testInfo.errors.map(error => error.message),
+    error: testInfo.error?.message,
     status: (testInfo as any).status,
   });
 });

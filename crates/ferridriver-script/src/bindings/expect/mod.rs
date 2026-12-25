@@ -37,7 +37,7 @@ impl ExpectHost for BridgeExpectHost {
   }
 
   fn errors(&self) -> Vec<String> {
-    self.0.errors()
+    self.0.errors().into_iter().map(|error| error.message).collect()
   }
 
   fn open_step_now(&self, spec: StepSpec, nests: bool) -> Option<String> {

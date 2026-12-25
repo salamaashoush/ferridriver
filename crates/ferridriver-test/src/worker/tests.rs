@@ -279,7 +279,8 @@ async fn info_bridge_tracks_flattened_errors_attachments_status_and_test_id() {
   bridge.record_error("second leaf".into(), None, None, None);
   bridge.record_soft_error("soft leaf".into(), None, None);
 
-  assert_eq!(bridge.errors(), vec!["first leaf", "second leaf", "soft leaf"]);
+  let messages: Vec<String> = bridge.errors().into_iter().map(|error| error.message).collect();
+  assert_eq!(messages, ["first leaf", "second leaf", "soft leaf"]);
   assert_eq!(bridge.status().as_deref(), Some("failed"));
 
   let drained = info.drain_errors();

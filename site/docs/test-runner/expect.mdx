@@ -263,7 +263,7 @@ Every synchronous custom matcher registered via `expect.extend` is automatically
 
 ### Soft assertions & modifiers
 
-`expect.soft(...)` and `expect.configure({ soft: true })` record failures against the running test and continue executing. The test fails at the end with every soft failure listed, and `testInfo.errors` exposes them while the test is running. Value, web-first, and custom matchers all honor soft mode.
+`expect.soft(...)` and `expect.configure({ soft: true })` record failures against the running test and continue executing. The test fails at the end with every soft failure listed, and `testInfo.errors` lists them, each with its `message`, while the test is running. Value, web-first, and custom matchers all honor soft mode.
 
 :::info Outside a test runner
 When a soft assertion fails outside a test (for example, in `ferridriver run` or a standalone Rust `#[tokio::test]`), there is no test sink to collect it, so the failure is raised immediately. Both JS/TS and Rust (`ferridriver_expect::soft`) follow this rule.

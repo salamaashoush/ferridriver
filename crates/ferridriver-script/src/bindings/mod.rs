@@ -111,7 +111,7 @@ pub use test::{
   CONTEXT_OPTIONS, CollectedAnnotation, CollectedFileConfigure, CollectedFileUse, CollectedFixture, CollectedSuite,
   CollectedTest, CollectedTestHook, CollectedTests, OptionFixtures, TEST_SKIP_SENTINEL, begin_script, begin_test,
   close_test, collect_tests, install_test, open_test, run_script_body, run_standalone_hook, run_test_body,
-  run_test_hook, teardown_worker_fixtures,
+  run_test_hook, set_up_test_body, teardown_worker_fixtures,
 };
 pub use test_debug::{PendingAction, TestDebugControl};
 pub use video::VideoJs;

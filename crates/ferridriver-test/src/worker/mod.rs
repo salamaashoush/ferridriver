@@ -1026,7 +1026,7 @@ impl Worker {
     }
 
     if let Some(prepare) = &test.prepare {
-      let prepare = run.in_test_scope(run_caught(prepare(run.test_pool.clone())));
+      let prepare = run.in_test_scope(run_caught((prepare.before_hooks)(run.test_pool.clone())));
       before.then(FIXTURES, self.within(run, budget, prepare)).await;
     }
     // A test that never got to its `beforeEach` hooks has nothing for the
@@ -1038,6 +1038,10 @@ impl Worker {
         Box::pin(self.run_before_each(run, scope, budget)),
       )
       .await;
+    if let Some(before_body) = test.prepare.as_ref().and_then(|prepare| prepare.before_body.as_ref()) {
+      let set_up = run.in_test_scope(run_caught(before_body(run.test_pool.clone())));
+      before.then(FIXTURES, self.within(run, budget, set_up)).await;
+    }
     Ok(AttemptSetup {
       budget,
       budget_started,
@@ -1049,8 +1053,9 @@ impl Worker {
     })
   }
 
-  /// Run the `beforeEach` hooks, outer scopes first, stopping at the first
-  /// that fails or runs the budget out.
+  /// Run the `beforeEach` hooks, outer scopes first, and answer the first
+  /// failure. One that fails keeps none of the others from running, one that
+  /// skips the test or runs the budget out does.
   async fn run_before_each(
     &self,
     run: &AttemptRun,
@@ -1062,6 +1067,7 @@ impl Worker {
       .iter()
       .flat_map(|scope| &scope.hooks.before_each)
       .collect();
+    let mut failure = None;
     for (i, hook) in hooks.iter().enumerate() {
       let step = run.hook_step(hook, "beforeEach", i, hooks.len()).await;
       let ended = self.within(run, budget, run.call_hook(hook)).await;
@@ -1076,12 +1082,20 @@ impl Worker {
           Err(Cut::Interrupted) => Some("Test was interrupted.".to_string()),
         });
       }
-      match ended {
-        Ok(Ok(())) => {},
-        ended => return ended,
+      let error = match ended {
+        Ok(Ok(())) => continue,
+        Ok(Err(error)) => error,
+        Err(cut) => return Err(cut),
+      };
+      if error.message.contains(SKIP_SENTINEL) {
+        failure.get_or_insert(error);
+        break;
       }
+      // Recorded where the hooks after it look (`testInfo.errors`).
+      run.test_info.add_error(error.clone());
+      failure.get_or_insert(error);
     }
-    Ok(Ok(()))
+    Ok(failure.map_or(Ok(()), Err))
   }
 
   /// Run the test's own option fixtures and make its context from what they answer.

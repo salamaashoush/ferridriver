@@ -11,8 +11,8 @@ use ferridriver_script::TEST_SKIP_SENTINEL;
 use ferridriver_test::FixturePool;
 use ferridriver_test::config::TestConfig;
 use ferridriver_test::model::{
-  AttachmentBody, EachHook, ExpectedStatus, Hooks, ScopeLifetime, StepCategory, SuiteMode, SuiteScope, TestAnnotation,
-  TestCase, TestFailure, TestFn, TestId, TestInfo, TestPlan, TestStatus, TestSuite,
+  AttachmentBody, EachHook, ExpectedStatus, Hooks, Prepare, ScopeLifetime, StepCategory, SuiteMode, SuiteScope,
+  TestAnnotation, TestCase, TestFailure, TestFn, TestId, TestInfo, TestPlan, TestStatus, TestSuite,
 };
 
 use crate::executor::{ScenarioExecutor, StepEvent, StepObserver};
@@ -565,7 +565,10 @@ fn translate_scenario(scenario: ScenarioExecution, registry: Arc<StepRegistry>, 
   TestCase {
     option_fixtures: None,
     id,
-    prepare: Some(prepare),
+    prepare: Some(Prepare {
+      before_hooks: prepare,
+      before_body: None,
+    }),
     test_fn,
     fixture_requests: vec![
       "browser".to_string(),

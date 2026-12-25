@@ -178,6 +178,10 @@ pub(crate) struct CurrentTest {
   pub(crate) test_info: Persistent<Object<'static>>,
   pub(crate) bridge: Arc<dyn TestHostBridge>,
   pub(crate) pending: Vec<PendingFixture>,
+  /// The `test.extend` chain the test was registered on.
+  pub(crate) fixture_set: usize,
+  /// What the config and `test.use` say, which option fixtures read.
+  pub(crate) use_options: serde_json::Value,
   /// The registrations already set up for this test.
   pub(crate) resolved: Vec<usize>,
   /// [`open_test`](super::open_test) set the option fixtures up, and the

@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use ferridriver_script::{ScriptError, VmHandle, begin_test, close_test, run_test_body, run_test_hook};
+use ferridriver_script::{
+  ScriptError, VmHandle, begin_test, close_test, run_test_body, run_test_hook, set_up_test_body,
+};
 use ferridriver_test::host::{RunTestSpec, TestHostBridge, TestWorldData};
 
 /// Run a test through; `ended` is told how its body did before the
@@ -22,6 +24,9 @@ pub(super) async fn run_test_observed(
     if result.is_ok() {
       result = run_test_hook(vm, hook, label.clone()).await;
     }
+  }
+  if result.is_ok() {
+    result = set_up_test_body(vm, test_idx, label.clone()).await;
   }
   if result.is_ok() {
     result = run_test_body(vm, test_idx, label.clone()).await;

@@ -11,8 +11,8 @@ use std::time::Duration;
 use ferridriver_script::{CollectedAnnotation, CollectedTests, CompiledBundle};
 use ferridriver_test::config::TestConfig;
 use ferridriver_test::model::{
-  ExpectedStatus, HookDef, HookFn, HookKind, SuiteDef, SuiteMode, TestAnnotation, TestCase, TestFailure, TestFn,
-  TestId, TestInfo, TestPlan, TestPlanBuilder,
+  ExpectedStatus, HookDef, HookFn, HookKind, Prepare, SuiteDef, SuiteMode, TestAnnotation, TestCase, TestFailure,
+  TestFn, TestId, TestInfo, TestPlan, TestPlanBuilder,
 };
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -645,8 +645,7 @@ fn make_options_fn(p: Arc<TestFnParams>, overridden: OverriddenOptions) -> ferri
   })
 }
 
-/// Make the test the VM's current one, with the fixtures and modifiers its
-/// hooks and body need.
+/// Make the test the VM's current one, and apply its suite modifiers.
 fn make_prepare_fn(p: Arc<TestFnParams>) -> TestFn {
   Arc::new(move |pool| {
     let p = Arc::clone(&p);
@@ -660,6 +659,22 @@ fn make_prepare_fn(p: Arc<TestFnParams>) -> TestFn {
         TestBody::Script => ferridriver_script::begin_script(&vm, p.file.to_string(), world, bridge).await,
       };
       open.settle(begun).await
+    })
+  })
+}
+
+/// Set up the fixtures the body of the open test asks for.
+fn make_body_fixtures_fn(p: Arc<TestFnParams>) -> TestFn {
+  Arc::new(move |pool| {
+    let p = Arc::clone(&p);
+    Box::pin(async move {
+      let TestBody::Registered(spec) = &p.body else {
+        return Ok(());
+      };
+      let open = OpenTest::of(&pool, &p).await?;
+      let vm = open.session.vm_handle();
+      let set_up = ferridriver_script::set_up_test_body(&vm, spec.test_idx, spec.source_label.clone()).await;
+      open.settle(set_up).await
     })
   })
 }
@@ -922,11 +937,15 @@ fn lower_test(
   let option_fixtures = overridden_options(collected, test.fixture_set, &params.spec_use)
     .map(|overridden| make_options_fn(Arc::clone(&params), overridden));
 
+  let has_fixtures = !collected.fixture_slots(test.fixture_set).is_empty();
   let case = TestCase {
     option_fixtures,
     metadata: None,
     id,
-    prepare: Some(make_prepare_fn(Arc::clone(&params))),
+    prepare: Some(Prepare {
+      before_hooks: make_prepare_fn(Arc::clone(&params)),
+      before_body: has_fixtures.then(|| make_body_fixtures_fn(Arc::clone(&params))),
+    }),
     test_fn: make_test_fn(params),
     fixture_requests: requests,
     annotations: meta.annotations,
@@ -1001,7 +1020,10 @@ fn lower_script(cx: &PlanCx<'_>, script: &crate::ScriptSource, builder: &mut Tes
     option_fixtures: None,
     metadata: None,
     id,
-    prepare: Some(make_prepare_fn(Arc::clone(&params))),
+    prepare: Some(Prepare {
+      before_hooks: make_prepare_fn(Arc::clone(&params)),
+      before_body: None,
+    }),
     test_fn: make_test_fn(params),
     fixture_requests: requests,
     annotations,

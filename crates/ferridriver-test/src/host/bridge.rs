@@ -280,7 +280,7 @@ impl TestHostBridge for InfoBridge {
     if self.modifiers.skipped.load(Ordering::Relaxed) {
       return Some("skipped".to_string());
     }
-    if !self.test_info.all_error_messages().is_empty() {
+    if !self.test_info.all_errors().is_empty() {
       return Some("failed".to_string());
     }
     None
@@ -295,8 +295,8 @@ impl TestHostBridge for InfoBridge {
     )
   }
 
-  fn errors(&self) -> Vec<String> {
-    self.test_info.all_error_messages()
+  fn errors(&self) -> Vec<crate::model::TestFailure> {
+    self.test_info.all_errors()
   }
 
   fn call_owner(&self) -> Option<String> {
