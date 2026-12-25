@@ -18,8 +18,8 @@ use crate::network::{
 };
 
 /// A request is sent, or a redirect of the one before it under the same id.
-pub(super) async fn handle_request_will_be_sent(ctx: &TargetListenerCtx, event: RequestWillBeSentEvent) {
-  let previous = event.redirect_response.zip(ctx.requests.take(&event.request_id));
+pub(super) async fn handle_request_will_be_sent(ctx: &TargetListenerCtx, mut event: RequestWillBeSentEvent) {
+  let previous = event.redirect_response.take().zip(ctx.requests.take(&event.request_id));
   let mut redirected_from = None;
   if let Some((redirect, open)) = previous {
     tell_sent_headers(ctx, &open.request, &redirect).await;
@@ -38,8 +38,18 @@ pub(super) async fn handle_request_will_be_sent(ctx: &TargetListenerCtx, event: 
 
   let kind = event.r#type.map_or_default(resource_type);
   let document =
-    (kind == ResourceType::Document && super::is_main_frame(ctx, &event.frame_id)).then_some(event.loader_id);
-  let init = RequestInit {
+    (kind == ResourceType::Document && super::is_main_frame(ctx, &event.frame_id)).then(|| event.loader_id.clone());
+  let sent_at = event.timestamp;
+  if let Some(request) = ctx.requests.begin(sent(event, redirected_from), sent_at) {
+    let log = arc_swap::Guard::into_inner(ctx.network_log.load());
+    ctx.requests.announce(request, document.as_deref(), &log).await;
+  }
+}
+
+/// The request `event` tells of.
+pub(super) fn sent(event: RequestWillBeSentEvent, redirected_from: Option<NetworkRequest>) -> RequestInit {
+  let kind = event.r#type.map_or_default(resource_type);
+  RequestInit {
     id: event.request_id,
     url: event.request.url,
     method: event.request.method,
@@ -56,10 +66,6 @@ pub(super) async fn handle_request_will_be_sent(ctx: &TargetListenerCtx, event: 
       ..RequestTiming::empty()
     }),
     raw_headers_fn: None,
-  };
-  if let Some(request) = ctx.requests.begin(init, event.timestamp) {
-    let log = arc_swap::Guard::into_inner(ctx.network_log.load());
-    ctx.requests.announce(request, document.as_deref(), &log).await;
   }
 }
 

@@ -13,12 +13,16 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use arc_swap::ArcSwapOption;
 use rustc_hash::FxHashMap;
 use tokio::sync::{Notify, RwLock};
 
 use crate::error::{FerriError, Result};
+use crate::route::ContinueOverrides;
+use crate::secret_fill::ScopedSecretStore;
 
 mod headers;
 mod resource_type;
@@ -30,7 +34,7 @@ mod websocket;
 use headers::url_decode_form;
 pub(crate) use headers::{
   get_header_value, headers_array_to_map, headers_map_to_split_array, headers_to_array, known_raw_headers,
-  lowercase_names,
+  lowercase_names, overridden,
 };
 pub use resource_type::ResourceType;
 pub(crate) use response::ResponseState;
@@ -275,6 +279,22 @@ pub(crate) struct RequestState {
 
   // Async fetcher (immutable after construction).
   raw_headers_fn: Option<RawHeadersFn>,
+
+  /// What the handlers of its route changed.
+  overridden: OnceLock<Box<Overridden>>,
+  /// It was given to a route.
+  routed: AtomicBool,
+  /// The main frame sent it, whatever that is called by now.
+  of_main_frame: AtomicBool,
+  /// Those of its page, which no header may show.
+  secrets: Option<Arc<ArcSwapOption<ScopedSecretStore>>>,
+}
+
+/// All that was overridden by now, and by the handler after: a getter borrows
+/// from it, so none is ever replaced.
+struct Overridden {
+  by_now: ContinueOverrides,
+  next: OnceLock<Box<Overridden>>,
 }
 
 struct RequestMutState {
@@ -289,6 +309,14 @@ impl Request {
   /// prior request's redirect chain synchronously.
   #[must_use]
   pub fn new(init: RequestInit) -> Self {
+    Self::with_secrets(init, None)
+  }
+
+  /// [`Self::new`] for a page whose `secrets` no header may show.
+  pub(crate) fn with_secrets(mut init: RequestInit, secrets: Option<Arc<ArcSwapOption<ScopedSecretStore>>>) -> Self {
+    if let Some(store) = secrets.as_ref().and_then(|secrets| secrets.load_full()) {
+      store.scrub_headers(&mut init.headers);
+    }
     let timing = init.timing.unwrap_or_else(|| RequestTiming {
       // Wall-clock anchor at capture time — backends without a
       // wall-time sample in their request event still satisfy the
@@ -318,6 +346,10 @@ impl Request {
       outcome_notify: Notify::new(),
       headers_notify: Notify::new(),
       raw_headers_fn: init.raw_headers_fn,
+      overridden: OnceLock::new(),
+      routed: AtomicBool::new(false),
+      of_main_frame: AtomicBool::new(false),
+      secrets,
     });
 
     let (chain, hop) = match init.redirected_from {
@@ -331,15 +363,87 @@ impl Request {
     Self { inner, chain, hop }
   }
 
+  /// What the handlers of its route have changed so far.
+  fn overrides(&self) -> Option<&ContinueOverrides> {
+    let mut last = self.inner.overridden.get()?;
+    while let Some(next) = last.next.get() {
+      last = next;
+    }
+    Some(&last.by_now)
+  }
+
+  /// A handler of its route sent it on with `overrides`, which it reads with
+  /// from here on (`client/network.ts::_applyFallbackOverrides`).
+  pub(crate) fn apply_overrides(&self, mut overrides: ContinueOverrides) {
+    if let Some(headers) = &mut overrides.headers
+      && let Some(store) = self.inner.secrets.as_ref().and_then(|secrets| secrets.load_full())
+    {
+      store.scrub_pairs(headers);
+    }
+    let mut slot = &self.inner.overridden;
+    let mut before = None;
+    while let Some(overridden) = slot.get() {
+      before = Some(&overridden.by_now);
+      slot = &overridden.next;
+    }
+    // One handler decides at a time, so nobody else is filling the slot.
+    let _ = slot.set(Box::new(Overridden {
+      by_now: before.map_or_else(|| overrides.clone(), |before| overrides.clone().over(before)),
+      next: OnceLock::new(),
+    }));
+  }
+
+  /// Give it to a route. Whether it was the first time.
+  pub(crate) fn begin_route(&self) -> bool {
+    !self.inner.routed.swap(true, Ordering::Relaxed)
+  }
+
+  pub(crate) fn is_routed(&self) -> bool {
+    self.inner.routed.load(Ordering::Relaxed)
+  }
+
+  /// The main frame sent it from a process that is yet to take the page over,
+  /// and with it to name the frame anew.
+  pub(crate) fn sent_by_main_frame(&self) {
+    self.inner.of_main_frame.store(true, Ordering::Relaxed);
+  }
+
+  pub(crate) fn is_of_main_frame(&self) -> bool {
+    self.inner.of_main_frame.load(Ordering::Relaxed)
+  }
+
+  /// The address the page asked for, whatever a route made of it.
+  pub(crate) fn asked_url(&self) -> &str {
+    &self.inner.url
+  }
+
+  fn body(&self) -> Option<&[u8]> {
+    let overridden = self.overrides().and_then(|overrides| overrides.post_data.as_deref());
+    overridden.or(self.inner.post_data.as_deref())
+  }
+
+  /// The headers a route's handler gave it, which go before those the
+  /// browser tells.
+  fn overridden_headers(&self) -> Option<Vec<HeaderEntry>> {
+    let headers = self.overrides()?.headers.as_ref()?;
+    let entries = headers.iter().map(|(name, value)| HeaderEntry {
+      name: name.clone(),
+      value: value.clone(),
+    });
+    Some(entries.collect())
+  }
+
   // -- Sync getters ---------------------------------------------------------
 
   #[must_use]
   pub fn url(&self) -> &str {
-    &self.inner.url
+    let overridden = self.overrides().and_then(|overrides| overrides.url.as_deref());
+    overridden.unwrap_or(&self.inner.url)
   }
   #[must_use]
   pub fn method(&self) -> &str {
-    &self.inner.method
+    let overridden = self.overrides().and_then(|overrides| overrides.method.as_deref());
+    overridden.unwrap_or(&self.inner.method)
   }
   #[must_use]
   pub fn resource_type(&self) -> &str {
@@ -372,17 +476,13 @@ impl Request {
   /// `None` for non-POST requests or non-UTF-8 bodies.
   #[must_use]
   pub fn post_data(&self) -> Option<String> {
-    self
-      .inner
-      .post_data
-      .as_ref()
-      .and_then(|b| std::str::from_utf8(b).ok().map(std::string::ToString::to_string))
+    std::str::from_utf8(self.body()?).ok().map(str::to_owned)
   }
 
   /// POST body as raw bytes (matches Playwright's `postDataBuffer()`).
   #[must_use]
   pub fn post_data_buffer(&self) -> Option<Vec<u8>> {
-    self.inner.post_data.clone()
+    self.body().map(<[u8]>::to_vec)
   }
 
   /// POST body parsed as JSON or `application/x-www-form-urlencoded`.
@@ -399,10 +499,9 @@ impl Request {
       return Ok(None);
     };
     if self
-      .inner
-      .provisional_headers
-      .iter()
-      .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.contains("application/x-www-form-urlencoded"))
+      .headers()
+      .get("content-type")
+      .is_some_and(|kind| kind.contains("application/x-www-form-urlencoded"))
     {
       let mut entries = serde_json::Map::new();
       for (k, v) in url_decode_form(&body) {
@@ -419,7 +518,10 @@ impl Request {
   /// For the post-extraInfo headers use `all_headers()`.
   #[must_use]
   pub fn headers(&self) -> Headers {
-    lowercase_names(&self.inner.provisional_headers)
+    self.overridden_headers().map_or_else(
+      || lowercase_names(&self.inner.provisional_headers),
+      |headers| headers_array_to_map(&headers),
+    )
   }
 
   /// Headers as `[{name, value}]` preserving order and duplicates.
@@ -458,6 +560,9 @@ impl Request {
   }
 
   async fn fetch_raw_headers(&self) -> Result<Vec<HeaderEntry>> {
+    if let Some(headers) = self.overridden_headers() {
+      return Ok(headers);
+    }
     {
       let state = self.inner.state.read().await;
       if let Some(raw) = state.raw_headers.clone() {
@@ -601,7 +706,7 @@ impl Request {
     Ok(RequestSizes {
       request_body: measured
         .request_body
-        .unwrap_or_else(|| self.inner.post_data.as_ref().map_or(0, Vec::len) as u64),
+        .unwrap_or_else(|| self.body().map_or(0, <[u8]>::len) as u64),
       request_headers: head_size(request_line, &sent),
       response_body: response_body.unwrap_or(0),
       response_headers,

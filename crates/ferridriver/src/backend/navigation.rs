@@ -409,7 +409,7 @@ impl Documents {
     let named = requests().find(|(id, _)| id == navigation);
     let (_, request) = named.or_else(|| {
       let address = self.address_of(navigation)?;
-      requests().find(|(id, request)| request.url() == address && self.address_of(id).is_none())
+      requests().find(|(id, request)| request.asked_url() == address && self.address_of(id).is_none())
     })?;
     Some(request)
   }

@@ -218,6 +218,9 @@ impl fmt::Debug for ScopedOtpProviderEntry {
   }
 }
 
+/// What a header reads as that holds a secret.
+pub(crate) const REDACTED: &str = "[REDACTED]";
+
 /// Host-side store mapping secret names to their plaintext values, allowed
 /// origin patterns, network header bindings, driver-boundary OTP providers,
 /// and dynamically generated ephemeral redactions (such as TOTP/OTP codes).
@@ -357,7 +360,16 @@ impl ScopedSecretStore {
   pub fn scrub_headers(&self, headers: &mut crate::network::Headers) {
     for (name, value) in headers.iter_mut() {
       if self.is_bound_header_name(name) || matches!(self.redact(value), Cow::Owned(_)) {
-        "[REDACTED]".clone_into(value);
+        REDACTED.clone_into(value);
+      }
+    }
+  }
+
+  /// [`Self::scrub_headers`] for headers as pairs.
+  pub(crate) fn scrub_pairs(&self, headers: &mut [(String, String)]) {
+    for (name, value) in headers {
+      if self.is_bound_header_name(name) || matches!(self.redact(value), Cow::Owned(_)) {
+        REDACTED.clone_into(value);
       }
     }
   }
@@ -367,7 +379,7 @@ impl ScopedSecretStore {
   pub fn scrub_header_entries(&self, entries: &mut [crate::network::HeaderEntry]) {
     for entry in entries {
       if self.is_bound_header_name(&entry.name) || matches!(self.redact(&entry.value), Cow::Owned(_)) {
-        "[REDACTED]".clone_into(&mut entry.value);
+        REDACTED.clone_into(&mut entry.value);
       }
     }
   }

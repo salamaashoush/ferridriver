@@ -264,9 +264,7 @@ impl RequestJs {
 
   #[qjs(skip)]
   fn frame_of(&self) -> Option<ferridriver::Frame> {
-    let page = self.page.as_ref()?;
-    let frame_id = self.inner.frame_id()?;
-    page.frames().into_iter().find(|f| f.frame_id() == frame_id)
+    self.page.as_ref()?.frame_of(&self.inner)
   }
 
   /// Mirrors Playwright `request.serviceWorker(): Worker | null`.

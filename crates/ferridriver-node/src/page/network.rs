@@ -38,9 +38,13 @@ impl Page {
     handler: crate::route_registry::RouteHandlerFn<'_>,
     options: Option<crate::types::RouteOptions>,
   ) -> Result<napi::bindgen_prelude::AsyncBlock<crate::disposable::Disposable>> {
-    let prepared = self
-      .routes
-      .prepare_route(env, Some(&self.inner), url, handler, options)?;
+    let prepared = self.routes.prepare_route(
+      env,
+      ferridriver::route::RoutedOn::Page(self.inner.clone()),
+      url,
+      handler,
+      options,
+    )?;
     let inner = self.inner.clone();
     napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
       let matcher = prepared.matcher?;

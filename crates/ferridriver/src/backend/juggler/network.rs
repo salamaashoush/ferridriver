@@ -154,16 +154,14 @@ impl JugglerPage {
     let post_data = event.post_data.and_then(|data| BASE64.decode(data).ok());
     let raw = entries(event.headers);
     let kind = resource_type(&event.cause, &event.internal_cause);
-    if event.is_intercepted {
-      self.intercepted(InterceptedRequest {
-        request_id: event.request_id.clone(),
-        url: event.url.clone(),
-        method: event.method.clone(),
-        headers: by_name(&raw),
-        post_data: post_data.clone(),
-        resource_type: kind,
-      });
-    }
+    let intercepted = event.is_intercepted.then(|| InterceptedRequest {
+      request_id: event.request_id.clone(),
+      url: event.url.clone(),
+      method: event.method.clone(),
+      headers: by_name(&raw),
+      post_data: post_data.clone(),
+      resource_type: kind,
+    });
     let init = RequestInit {
       id: event.request_id.clone(),
       url: event.url,
@@ -178,9 +176,11 @@ impl JugglerPage {
       timing: None,
       raw_headers_fn: None,
     };
-    let Some(request) = requests.begin(init, 0.0) else {
-      return;
-    };
+    let begun = requests.begin(init, 0.0);
+    if let Some(intercepted) = intercepted {
+      self.intercepted(intercepted, begun.clone());
+    }
+    let Some(request) = begun else { return };
     let document = event.navigation_id.filter(|_| self.documents.is_main(&frame_id));
     if let Some(navigation) = &document {
       self.documents.navigations.pending(&event.request_id, navigation);
@@ -378,13 +378,13 @@ impl JugglerPage {
     Ok(())
   }
 
-  fn intercepted(&self, request: InterceptedRequest) {
+  fn intercepted(&self, request: InterceptedRequest, announced: Option<Request>) {
     let (session, routes) = (self.session.clone(), Arc::clone(&self.network.routes));
     tokio::spawn(async move {
       let id = request.request_id.clone();
       let matched = crate::route::any_matching_route(&routes.read().await, &request.url);
       let action = if matched {
-        crate::route::run_route_chain(&routes, request).await
+        crate::route::route_request(&routes, request, announced).await
       } else {
         RouteAction::Continue(ContinueOverrides::default())
       };

@@ -241,22 +241,9 @@ impl NetworkTracker {
     &self.transport
   }
 
-  /// What the page asked for the request of `network_id` as. Chromium calls
-  /// a `fetch()` it pauses "XHR", and which it was only the announcement
-  /// says, on its way from another process.
-  pub(super) async fn asked_as(
-    &self,
-    paused: ferridriver_cdp_proto::network::ResourceType,
-    network_id: Option<&str>,
-  ) -> network::ResourceType {
-    /// One that is never announced is not held up for long.
-    const ANNOUNCED: std::time::Duration = std::time::Duration::from_secs(1);
-    let kind = resource_type(paused);
-    let Some(id) = network_id.filter(|_| kind == network::ResourceType::Xhr) else {
-      return kind;
-    };
-    let told = tokio::time::timeout(ANNOUNCED, self.requests.told(id)).await;
-    told.map_or(kind, |request| request.kind())
+  /// The request that was paused, as the page is told of it.
+  pub(super) async fn paused(&self, id: Option<&str>, url: &str, redirected: bool) -> Option<network::Request> {
+    self.requests.to_route(id?, url, redirected).await
   }
 
   pub(super) async fn on_request_will_be_sent(

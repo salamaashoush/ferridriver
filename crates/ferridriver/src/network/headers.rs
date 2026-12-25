@@ -166,3 +166,56 @@ fn hex_digit(b: u8) -> Option<u8> {
     _ => None,
   }
 }
+
+/// Whether only the browser may set this header of a request
+/// (<https://developer.mozilla.org/en-US/docs/Glossary/Forbidden_request_header>).
+fn is_forbidden(name: &str, value: &str) -> bool {
+  const NAMES: &[&str] = &[
+    "accept-charset",
+    "accept-encoding",
+    "access-control-request-headers",
+    "access-control-request-method",
+    "connection",
+    "content-length",
+    "cookie",
+    "date",
+    "dnt",
+    "expect",
+    "host",
+    "keep-alive",
+    "origin",
+    "referer",
+    "set-cookie",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "via",
+  ];
+  const OVERRIDE_METHOD: &[&str] = &["x-http-method", "x-http-method-override", "x-method-override"];
+  let name = name.to_ascii_lowercase();
+  let is_one_of = |list: &[&str], it: &str| list.iter().any(|entry| entry.eq_ignore_ascii_case(it));
+  is_one_of(NAMES, &name)
+    || name.starts_with("proxy-")
+    || name.starts_with("sec-")
+    || (is_one_of(OVERRIDE_METHOD, &name) && is_one_of(&["CONNECT", "TRACE", "TRACK"], value))
+}
+
+/// The headers to send when a handler overrides those of a request by
+/// `overrides`: what only the browser may set stays as it was
+/// (`server/network.ts::applyHeadersOverrides`).
+pub(crate) fn overridden(original: &Headers, overrides: Vec<(String, String)>) -> Vec<(String, String)> {
+  let mut headers: Vec<(String, String)> = Vec::with_capacity(overrides.len());
+  let allowed = overrides.into_iter().filter(|(name, value)| !is_forbidden(name, value));
+  let kept = original.iter().filter(|(name, value)| is_forbidden(name, value));
+  for header in allowed.chain(kept.map(|(name, value)| (name.clone(), value.clone()))) {
+    match headers
+      .iter_mut()
+      .find(|(name, _)| name.eq_ignore_ascii_case(&header.0))
+    {
+      Some(known) => *known = header,
+      None => headers.push(header),
+    }
+  }
+  headers
+}

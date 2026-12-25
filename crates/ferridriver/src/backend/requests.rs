@@ -36,6 +36,8 @@ pub(crate) struct Requests {
   events: EventEmitter,
   secrets: Arc<ArcSwapOption<ScopedSecretStore>>,
   open: Mutex<FxHashMap<String, Open>>,
+  /// Those made ahead of what tells of them.
+  ahead: Mutex<FxHashMap<String, Request>>,
   announced: Notify,
 }
 
@@ -53,6 +55,7 @@ impl Requests {
       events,
       secrets,
       open: Mutex::default(),
+      ahead: Mutex::default(),
       announced: Notify::new(),
     }
   }
@@ -70,13 +73,23 @@ impl Requests {
     self.open().remove(id)
   }
 
-  /// The request of `id`, waited for while nobody has told of it.
-  pub(crate) async fn told(&self, id: &str) -> Request {
+  /// The request of `id` for `url` that a route is to be given, waited for
+  /// while nobody has told of it. A `redirected` one goes by the id of the
+  /// request before it, maybe for the same address. `None` for one that is
+  /// never told of, which is not held up for long.
+  pub(crate) async fn to_route(&self, id: &str, url: &str, redirected: bool) -> Option<Request> {
+    const TOLD: std::time::Duration = std::time::Duration::from_secs(1);
+    let url = crate::network::without_fragment(url.to_owned());
+    let is_it = |request: &Request| request.asked_url() == url && !(redirected && request.is_routed());
+    tokio::time::timeout(TOLD, self.told(id, is_it)).await.ok()
+  }
+
+  async fn told(&self, id: &str, is_it: impl Fn(&Request) -> bool) -> Request {
     loop {
       let announced = self.announced.notified();
       tokio::pin!(announced);
       announced.as_mut().enable();
-      if let Some(open) = self.get(id) {
+      if let Some(open) = self.get(id).filter(|open| is_it(&open.request)) {
         return open.request;
       }
       announced.await;
@@ -85,16 +98,13 @@ impl Requests {
 
   /// A request is sent. `None` for one that asks nobody for anything: a
   /// `data:` URL carries its own answer, and Playwright tells of none.
-  pub(crate) fn begin(&self, mut init: RequestInit, sent_at: f64) -> Option<Request> {
+  pub(crate) fn begin(&self, init: RequestInit, sent_at: f64) -> Option<Request> {
     if init.url.starts_with("data:") {
       return None;
     }
-    if let Some(store) = self.secrets.load_full() {
-      store.scrub_headers(&mut init.headers);
-    }
-    init.page_guid = Some(self.page.to_string());
     let id = init.id.clone();
-    let request = Request::new(init);
+    let ahead = self.ahead().remove(&id);
+    let request = ahead.unwrap_or_else(|| self.make(init));
     let open = Open {
       request: request.clone(),
       sent_at,
@@ -102,6 +112,35 @@ impl Requests {
     self.open().insert(id, open);
     self.announced.notify_waiters();
     Some(request)
+  }
+
+  fn make(&self, mut init: RequestInit) -> Request {
+    init.page_guid = Some(self.page.to_string());
+    Request::with_secrets(init, Some(Arc::clone(&self.secrets)))
+  }
+
+  fn ahead(&self) -> MutexGuard<'_, FxHashMap<String, Request>> {
+    self.ahead.lock().unwrap_or_else(PoisonError::into_inner)
+  }
+
+  /// The request [`Self::begin`] is going to begin, for a route that has to
+  /// answer before then. `main` for one of the main frame.
+  pub(crate) fn make_ahead(&self, init: RequestInit, main: bool) {
+    let id = init.id.clone();
+    let request = self.make(init);
+    if main {
+      request.sent_by_main_frame();
+    }
+    self.ahead().insert(id, request);
+  }
+
+  pub(crate) fn made_ahead(&self, id: &str) -> Option<Request> {
+    self.ahead().get(id).cloned()
+  }
+
+  /// The request of `id` ended, whether or not it was to begin.
+  pub(crate) fn forget_ahead(&self, id: &str) {
+    self.ahead().remove(id);
   }
 
   /// Tell of a request that has begun. `document` names the navigation of the

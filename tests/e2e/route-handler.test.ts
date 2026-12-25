@@ -32,6 +32,91 @@ describe('route handler arguments', () => {
     expect(seen).toEqual(['page POST /fx/of-page true', 'context POST /fx/of-context true']);
   });
 
+  test('the request of a route is the one of the request event', async ({ page, context }) => {
+    const told: Request[] = [];
+    page.on('request', request => told.push(request));
+    const routed: Request[] = [];
+    const take = (route: Route, request: Request) => {
+      routed.push(request);
+      return route.fulfill({ contentType: 'text/html', body: 'routed' });
+    };
+    await page.route('**/fx/of-page', take);
+    await context.route('**/fx/of-context', take);
+    await post(page, '/fx/of-page', '{}');
+    await post(page, '/fx/of-context', '{}');
+    for (const path of ['/fx/of-page', '/fx/of-context']) {
+      const [request] = routed.filter(it => it.url().endsWith(path));
+      expect(request, path).toBeTruthy();
+      expect(told.includes(request), path).toBe(true);
+      expect(request.isNavigationRequest(), path).toBe(false);
+      expect(request.frame() === page.mainFrame(), path).toBe(true);
+    }
+  });
+
+  test('a document that is routed is a navigation of its frame', async ({ page, context }) => {
+    const told: Request[] = [];
+    page.on('request', request => told.push(request));
+    const routed: Request[] = [];
+    const seen: unknown[] = [];
+    await context.route('**/document*', (route, request) => {
+      routed.push(request);
+      seen.push([request.isNavigationRequest(), request.frame() === page.mainFrame(), request.resourceType()]);
+      return route.fulfill({ contentType: 'text/html', body: 'routed' });
+    });
+    // The second is another site's, for which the browser may change process.
+    for (const url of ['/fx/document', 'http://other.example.com/document']) {
+      const response = await page.goto(url);
+      expect(response!.request() === routed.at(-1), url).toBe(true);
+      expect(told.includes(routed.at(-1)!), url).toBe(true);
+    }
+    expect(seen).toEqual([
+      [true, true, 'document'],
+      [true, true, 'document'],
+    ]);
+  });
+
+  test('what a handler overrides shows on the request', async ({ page }) => {
+    const told: Request[] = [];
+    page.on('request', request => told.push(request));
+    const seen: unknown[] = [];
+    const read = (request: Request) => ({
+      method: request.method(),
+      path: new URL(request.url()).pathname,
+      body: request.postData(),
+      header: request.headers()['x-by'] ?? null,
+    });
+    await page.route('**/fx/*', (route, request) => {
+      seen.push(read(request));
+      return route.fulfill({ body: 'last' });
+    });
+    await page.route('**/fx/*', (route, request) => {
+      seen.push(read(request));
+      return route.fallback({ headers: { 'X-By': 'second' }, postData: 'changed' });
+    });
+    await page.route('**/fx/asked', (route, request) => {
+      seen.push(read(request));
+      return route.fallback({ method: 'PUT', url: request.url().replace('asked', 'moved') });
+    });
+    expect(await post(page, '/fx/asked', 'sent')).toBe('last');
+    const last = { method: 'PUT', path: '/fx/moved', body: 'changed', header: 'second' };
+    expect(seen).toEqual([
+      { method: 'POST', path: '/fx/asked', body: 'sent', header: null },
+      { method: 'PUT', path: '/fx/moved', body: 'sent', header: null },
+      last,
+    ]);
+    expect(read(told.at(-1)!)).toEqual(last);
+    expect((await told.at(-1)!.allHeaders())['x-by']).toBe('second');
+  });
+
+  test('continue leaves the headers only a browser may set', async ({ page, context }) => {
+    await context.addCookies([{ name: 'sid', value: 'sashoush', url: new URL(page.url()).origin }]);
+    await page.route('**/_api/sent', route =>
+      route.continue({ headers: { 'x-by': 'handler', cookie: 'sid=forged' } }),
+    );
+    const { headers } = JSON.parse(await post(page, '/_api/sent', '{}')) as { headers: Record<string, string> };
+    expect(headers).toMatchObject({ 'x-by': 'handler', cookie: 'sid=sashoush', host: new URL(page.url()).host });
+  });
+
   test('the request of a route is a whole Request', async ({ page }) => {
     let read: Record<string, unknown> = {};
     await page.route('**/fx/whole', async (route, request) => {

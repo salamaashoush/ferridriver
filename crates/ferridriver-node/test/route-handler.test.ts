@@ -61,6 +61,29 @@ describe(`[${backend}] route handlers`, () => {
     expect(seen).toEqual(["page POST /of-page true", "context POST /of-context true"]);
   });
 
+  it("the request of a route is the one of the request event, with what was overridden", async () => {
+    const told: Request[] = [];
+    page.on("request", request => told.push(request));
+    const routed: [Request, boolean, boolean][] = [];
+    const take = (route: Route, request: Request) => {
+      routed.push([request, request.isNavigationRequest(), request.frame() === page.mainFrame()]);
+      return route.fulfill({ contentType: "text/html", body: "routed" });
+    };
+    await page.route("**/of-page", take);
+    await page.context().route("**/document", take);
+    await page.route("**/of-page", route => route.fallback({ method: "PUT", postData: "changed" }));
+    await post("/of-page");
+    const response = await page.goto(new URL("/document", page.url()).href);
+
+    expect(routed.map(([, ...told]) => told)).toEqual([
+      [false, true],
+      [true, true],
+    ]);
+    for (const [request] of routed) expect(told.includes(request)).toBe(true);
+    expect(response!.request() === routed[1][0]).toBe(true);
+    expect([routed[0][0].method(), routed[0][0].postData()]).toEqual(["PUT", "changed"]);
+  });
+
   it("every answer is a promise, and a second one is refused", async () => {
     const refused: string[] = [];
     const answered = Promise.withResolvers<string>();

@@ -235,6 +235,9 @@ pub struct BidiPageInner {
   mobile: Arc<AtomicBool>,
   pub(crate) network_idle: Arc<crate::network_idle::NetworkIdle>,
   system_input: tokio::sync::Mutex<system::SystemInput>,
+  /// The requests of the page, for its listener to tell of and its routes to
+  /// be given.
+  requests: Arc<crate::backend::requests::Requests>,
   /// Idempotent latch for the route (`network.beforeRequestSent`) listener.
   /// Spawned once per page: it reads the shared `routes` map live, so a
   /// `route`/`unroute` cycle (which drains `intercept_ids`) must NOT
@@ -390,6 +393,8 @@ impl BidiPage {
     let downloads_subdir = downloads_dir.path().join(&context_id);
     let _ = std::fs::create_dir_all(&downloads_subdir);
     let shared = crate::backend::SharedPageState::new(&context_id);
+    let navigations = Arc::default();
+    let requests = shared.requests(Arc::from(context_id.as_str()), &navigations);
     let page = Self(Arc::new(BidiPageInner {
       shared,
       system_input: tokio::sync::Mutex::default(),
@@ -405,7 +410,8 @@ impl BidiPage {
       exposed_fns: Arc::default(),
       binding_controller: Arc::new(tokio::sync::Mutex::new(false)),
       injected_script: Arc::new(InjectedScriptManager::new()),
-      navigations: Arc::default(),
+      navigations,
+      requests,
       screencast_hub: crate::backend::screencast::ScreencastHub::default(),
       downloads_dir,
       first_navigation: Arc::default(),

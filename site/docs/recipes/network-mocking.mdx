@@ -91,6 +91,8 @@ await page.route('**/{google-analytics,segment,mixpanel}.com/**', (route) =>
 
 Forward a request to the real server while injecting headers or overriding the URL or method.
 
+Headers that only the browser may set, such as `Cookie`, `Host` and `Origin`, are sent as they were whatever you pass for them. To change a cookie, use `context.addCookies()`.
+
 <Tabs groupId="lang">
 <Tab label="Rust">
 

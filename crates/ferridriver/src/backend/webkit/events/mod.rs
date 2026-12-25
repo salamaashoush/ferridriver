@@ -284,21 +284,26 @@ async fn handle_provisional_target_created(target: TargetInfo, page: &WebKitPage
   let mut raw_rx = new_target.events();
   let drain_session = new_target.clone();
   let drain_routes = Arc::clone(&page.routes);
+  let requests = Arc::clone(&page.requests);
   tokio::spawn(async move {
-    let mut asked = interception::Asked::default();
+    // The first to ask for anything is the main frame.
+    let mut main_frame = None;
     while let Some(env) = raw_rx.recv().await {
       match env.method.as_deref() {
         Some("Network.requestIntercepted") => {
           if let Some(WebKitEvent::NetworkRequestIntercepted(event)) = env.event() {
-            let kind = asked.of(&event.request_id);
-            handle_request_intercepted(event, kind, &drain_session, &drain_routes);
+            let announced = requests.made_ahead(&event.request_id);
+            handle_request_intercepted(event, announced, &drain_session, &drain_routes);
           }
           continue;
         },
         Some("Network.requestWillBeSent" | "Network.loadingFinished" | "Network.loadingFailed") => match env.event() {
-          Some(WebKitEvent::NetworkRequestWillBeSent(event)) => asked.sent(&event),
-          Some(WebKitEvent::NetworkLoadingFinished(event)) => asked.ended(&event.request_id),
-          Some(WebKitEvent::NetworkLoadingFailed(event)) => asked.ended(&event.request_id),
+          Some(WebKitEvent::NetworkRequestWillBeSent(event)) if event.redirect_response.is_none() => {
+            let main = *main_frame.get_or_insert_with(|| event.frame_id.clone()) == event.frame_id;
+            requests.make_ahead(network::sent(*event, None), main);
+          },
+          Some(WebKitEvent::NetworkLoadingFinished(event)) => requests.forget_ahead(&event.request_id),
+          Some(WebKitEvent::NetworkLoadingFailed(event)) => requests.forget_ahead(&event.request_id),
           _ => {},
         },
         _ => {},
@@ -531,9 +536,8 @@ async fn dispatch_target_event(ctx: &TargetListenerCtx, env: super::protocol::En
       handle_loading_failed(ctx, event).await;
     },
     WebKitEvent::NetworkRequestIntercepted(event) => {
-      let asked = ctx.requests.get(&event.request_id);
-      let kind = asked.map_or_default(|open| open.request.kind());
-      handle_request_intercepted(event, kind, &ctx.target(), &ctx.routes);
+      let announced = ctx.requests.get(&event.request_id).map(|open| open.request);
+      handle_request_intercepted(event, announced, &ctx.target(), &ctx.routes);
     },
     WebKitEvent::RuntimeExecutionContextCreated(event) => {
       ctx.engine_injected.context_created(event.context.id);

@@ -16,6 +16,7 @@ use super::{
   Arc, BINDING_CHANNEL, BidiPage, BidiSession, CONTEXT_SCRIPT, FerriError, NetworkSettings, Ordering, Result, RwLock,
   execute_bidi_route_action, listeners,
 };
+use crate::backend::requests::Requests;
 
 impl BidiPage {
   // ── File upload ─────────────────────────────────────────────────────────
@@ -125,6 +126,7 @@ impl BidiPage {
     session: &Arc<BidiSession>,
     routes: &Arc<RwLock<Vec<crate::route::RegisteredRoute>>>,
     network: &Arc<std::sync::Mutex<NetworkSettings>>,
+    requests: &Arc<Requests>,
     sent: &BeforeRequestSentParameters,
   ) {
     let request = &sent.request;
@@ -142,6 +144,7 @@ impl BidiPage {
       let orig_method = request.method.clone();
       let orig_headers = headers.clone();
       let body_size = request.body_size.unwrap_or(0);
+      let redirected = sent.redirect_count > 0;
       let mut intercepted = crate::route::InterceptedRequest {
         request_id: request.request.clone(),
         url: request.url.clone(),
@@ -161,13 +164,15 @@ impl BidiPage {
       let request_id_owned = request.request.clone();
       let routes2 = Arc::clone(routes);
       let network = Arc::clone(network);
+      let requests = Arc::clone(requests);
       tokio::spawn(async move {
-        if body_size > 0
-          && let Some(bytes) = session2.get_request_body(&request_id_owned).await
-        {
-          intercepted.post_data = Some(bytes);
-        }
-        let action = crate::route::run_route_chain(&routes2, intercepted).await;
+        let announced = requests.to_route(&request_id_owned, &intercepted.url, redirected).await;
+        intercepted.post_data = match &announced {
+          Some(request) => request.post_data_buffer(),
+          None if body_size > 0 => session2.get_request_body(&request_id_owned).await,
+          None => None,
+        };
+        let action = crate::route::route_request(&routes2, intercepted, announced).await;
         let network = network.lock().map_or_default(|settings| settings.clone());
         execute_bidi_route_action(
           &session2,
@@ -219,6 +224,7 @@ impl BidiPage {
     let session = Arc::clone(&self.session);
     let routes = Arc::clone(&self.routes);
     let network = Arc::clone(&self.network);
+    let requests = Arc::clone(&self.requests);
 
     let route_listener = tokio::spawn(async move {
       loop {
@@ -246,7 +252,7 @@ impl BidiPage {
           continue;
         }
 
-        Self::resolve_blocked_request(&session, &routes, &network, sent).await;
+        Self::resolve_blocked_request(&session, &routes, &network, &requests, sent).await;
       }
     });
     self.track_listener(route_listener.abort_handle());

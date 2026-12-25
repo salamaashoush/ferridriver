@@ -148,6 +148,18 @@ pub struct ContinueOverrides {
   pub post_data: Option<Vec<u8>>,
 }
 
+impl ContinueOverrides {
+  /// These, and those of `before` that they leave alone.
+  pub(crate) fn over(self, before: &Self) -> Self {
+    Self {
+      url: self.url.or_else(|| before.url.clone()),
+      method: self.method.or_else(|| before.method.clone()),
+      headers: self.headers.or_else(|| before.headers.clone()),
+      post_data: self.post_data.or_else(|| before.post_data.clone()),
+    }
+  }
+}
+
 /// A mocked response for fulfilling an intercepted request.
 #[derive(Debug, Clone)]
 pub struct FulfillResponse {
@@ -430,6 +442,36 @@ pub struct RouteFetchOptions {
 }
 
 impl InterceptedRequest {
+  /// A handler reads no secret in the headers of its request. Those it hands
+  /// back as it read them are sent as the page did.
+  fn restore_redacted(&self, headers: &mut [(String, String)]) {
+    for (name, value) in headers {
+      if value == crate::secret_fill::REDACTED
+        && let Some(sent) = self.header(name)
+      {
+        sent.clone_into(value);
+      }
+    }
+  }
+
+  /// The request to give the handlers when the browser never told of it.
+  fn unannounced(&self) -> crate::network::Request {
+    crate::network::Request::new(crate::network::RequestInit {
+      id: self.request_id.clone(),
+      url: self.url.clone(),
+      method: self.method.clone(),
+      resource_type: self.resource_type,
+      is_navigation_request: false,
+      post_data: self.post_data.clone(),
+      headers: self.headers.clone(),
+      frame_id: None,
+      page_guid: None,
+      redirected_from: None,
+      timing: None,
+      raw_headers_fn: None,
+    })
+  }
+
   /// The body as text. `None` without one, or where it is not UTF-8.
   #[must_use]
   pub fn post_data_text(&self) -> Option<&str> {
@@ -472,7 +514,11 @@ impl InterceptedRequest {
     options: RouteFetchOptions,
     net_guard: Option<crate::http_client::NetGuard>,
   ) -> crate::error::Result<crate::http_client::HttpResponse> {
-    let headers = options.headers.unwrap_or_else(|| {
+    let given = options.headers.map(|mut headers| {
+      self.restore_redacted(&mut headers);
+      headers
+    });
+    let headers = given.unwrap_or_else(|| {
       // Drop the browser's `cookie` header when inheriting from the paused
       // request so the context's `HttpClient` attaches the authoritative
       // context cookies itself (Playwright's `_innerFetch` strips `cookie`
@@ -513,11 +559,35 @@ pub const ALREADY_HANDLED: &str = "Route is already handled!";
 /// handler panic) aborts the request with `"blockedbyclient"` (fail-closed).
 pub struct Route {
   request: InterceptedRequest,
+  announced: Option<crate::network::Request>,
   action_tx: Option<tokio::sync::oneshot::Sender<RouteAction>>,
   client: Option<crate::http_client::HttpClient>,
   net_guard: Option<crate::http_client::NetGuard>,
   fail_closed: bool,
   undecided: Option<std::sync::Arc<Undecided>>,
+}
+
+/// What a route was registered on.
+#[doc(hidden)]
+#[derive(Clone)]
+pub enum RoutedOn {
+  Page(crate::Page),
+  Context(crate::BrowserContext),
+}
+
+impl RoutedOn {
+  /// The page that sent `request`, `None` once it has closed.
+  #[must_use]
+  pub fn page_of(&self, request: &crate::network::Request) -> Option<crate::Page> {
+    match self {
+      Self::Page(page) => Some(page.clone()),
+      Self::Context(context) => {
+        let sender = request.page_guid()?;
+        let mut pages = context.pages().into_iter();
+        pages.find(|page| page.inner().page_guid() == sender)
+      },
+    }
+  }
 }
 
 /// Holds a request whose route was dropped without a decision until the
@@ -592,6 +662,7 @@ impl Route {
     request.headers = crate::network::lowercase_names(&request.headers);
     Self {
       request,
+      announced: None,
       action_tx: Some(action_tx),
       client: None,
       net_guard: None,
@@ -610,6 +681,7 @@ impl Route {
     request.headers = crate::network::lowercase_names(&request.headers);
     Self {
       request,
+      announced: None,
       action_tx: Some(action_tx),
       client: None,
       net_guard: None,
@@ -677,27 +749,15 @@ impl Route {
     })
   }
 
-  /// Playwright: `route.request(): Request`. The request as it was
-  /// intercepted. It has no response, timing or redirects yet.
+  /// Playwright: `route.request(): Request`, the one the page's `request`
+  /// event tells of. It has no response yet.
   #[must_use]
   pub fn request(&self) -> crate::network::Request {
-    crate::network::Request::new(crate::network::RequestInit {
-      id: self.request.request_id.clone(),
-      url: self.request.url.clone(),
-      method: self.request.method.clone(),
-      resource_type: self.request.resource_type,
-      is_navigation_request: false,
-      post_data: self.request.post_data.clone(),
-      headers: self.request.headers.clone(),
-      frame_id: None,
-      page_guid: None,
-      redirected_from: None,
-      timing: None,
-      raw_headers_fn: None,
-    })
+    let announced = self.announced.clone();
+    announced.unwrap_or_else(|| self.request.unannounced())
   }
 
-  /// The record [`Self::request`] is made from.
+  /// The request as it was intercepted, with what was overridden since.
   #[doc(hidden)]
   #[must_use]
   pub fn intercepted(&self) -> &InterceptedRequest {
@@ -1082,6 +1142,7 @@ fn take_next_handler(routes: &mut Vec<RegisteredRoute>, url: &str, tried: &[usiz
   });
   let removed = exhausted.then(|| routes.remove(idx));
   Some(PickedRoute {
+    internal: false,
     handler,
     client,
     net_guard,
@@ -1096,6 +1157,8 @@ fn take_next_handler(routes: &mut Vec<RegisteredRoute>, url: &str, tried: &[usiz
 /// to refund the consumed `times` unit when the handler's JS predicate
 /// reports the request as unmatched.
 struct PickedRoute {
+  /// A handler of our own, not one the user registered.
+  internal: bool,
   handler: RouteHandler,
   client: Option<crate::http_client::HttpClient>,
   net_guard: Option<crate::http_client::NetGuard>,
@@ -1109,16 +1172,44 @@ struct PickedRoute {
   removed: Option<RegisteredRoute>,
 }
 
-/// Layer `top` over `base`: fields set by `top` win, unset fields keep
-/// the accumulated fallback value. Mirrors Playwright's
-/// `route.continue()` merging with `_fallbackOverrides`.
-fn merge_overrides(base: &ContinueOverrides, top: ContinueOverrides) -> ContinueOverrides {
-  ContinueOverrides {
-    url: top.url.or_else(|| base.url.clone()),
-    method: top.method.or_else(|| base.method.clone()),
-    headers: top.headers.or_else(|| base.headers.clone()),
-    post_data: top.post_data.or_else(|| base.post_data.clone()),
+impl PickedRoute {
+  /// What the handler decides on `request`. A handler of our own that never
+  /// decides blocks it, one of the user lets it go on.
+  async fn offer(&self, request: &InterceptedRequest, announced: &crate::network::Request) -> RouteAction {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut route = if self.internal {
+      Route::new_fail_closed(request.clone(), tx)
+    } else {
+      Route::new(request.clone(), tx)
+    };
+    route.announced = Some(announced.clone());
+    route.client = self.client.clone();
+    route.net_guard = self.net_guard.clone();
+    // Unwinding drops the route, which answers as for one never decided.
+    let _ = crate::callback::contained(|| (self.handler)(route));
+    rx.await.unwrap_or_else(|_| {
+      if self.internal {
+        RouteAction::Abort("blockedbyclient".to_owned())
+      } else {
+        RouteAction::go()
+      }
+    })
   }
+}
+
+/// Take on what a handler overrode, and return it as it goes to the network.
+fn changed(
+  request: &mut InterceptedRequest,
+  announced: &crate::network::Request,
+  mut overrides: ContinueOverrides,
+) -> ContinueOverrides {
+  announced.apply_overrides(overrides.clone());
+  if let Some(mut headers) = overrides.headers.take() {
+    request.restore_redacted(&mut headers);
+    overrides.headers = Some(crate::network::overridden(&request.headers, headers));
+  }
+  apply_overrides(request, &overrides);
+  overrides
 }
 
 /// Apply fallback overrides to the request view the next handler sees.
@@ -1148,6 +1239,7 @@ fn take_next_internal_handler(
     .enumerate()
     .find(|(_, r)| r.scope == scope && r.live() && !tried.contains(&r.handler_id()) && r.takes(url))?;
   Some(PickedRoute {
+    internal: true,
     handler: std::sync::Arc::clone(&route.handler),
     client: route.client.clone(),
     net_guard: route.net_guard.clone(),
@@ -1176,9 +1268,21 @@ fn take_next_internal_handler(
 ///    handlers or mocked fulfillments.
 pub async fn run_route_chain(
   routes: &tokio::sync::RwLock<Vec<RegisteredRoute>>,
+  request: InterceptedRequest,
+) -> RouteAction {
+  route_request(routes, request, None).await
+}
+
+/// [`run_route_chain`] for the request the page's `request` event tells of,
+/// if there is one. It takes on what 1 and 2 override, and nothing of 3.
+pub(crate) async fn route_request(
+  routes: &tokio::sync::RwLock<Vec<RegisteredRoute>>,
   mut request: InterceptedRequest,
+  announced: Option<crate::network::Request>,
 ) -> RouteAction {
   request.url = crate::network::without_fragment(request.url);
+  let announced = announced.unwrap_or_else(|| request.unannounced());
+  announced.begin_route();
   let mut accumulated = ContinueOverrides::default();
 
   // Phase 1: internal pre-route security guards (registration order).
@@ -1192,19 +1296,10 @@ pub async fn run_route_chain(
       break;
     };
     tried_guards.push(picked.id);
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let mut route = Route::new_fail_closed(request.clone(), tx);
-    route.client = picked.client.clone();
-    route.net_guard = picked.net_guard.clone();
-    // Unwinding drops the route, which answers as for one never decided.
-    let _ = crate::callback::contained(|| (picked.handler)(route));
-    let action = rx
-      .await
-      .unwrap_or_else(|_| RouteAction::Abort("blockedbyclient".to_owned()));
-    match action {
+    match picked.offer(&request, &announced).await {
       RouteAction::Fallback(overrides) | RouteAction::Continue(overrides) => {
-        apply_overrides(&mut request, &overrides);
-        accumulated = merge_overrides(&accumulated, overrides);
+        let overrides = changed(&mut request, &announced, overrides);
+        accumulated = overrides.over(&accumulated);
       },
       RouteAction::PredicateRejected => {},
       terminal @ (RouteAction::Abort(_) | RouteAction::Fulfill(_)) => return terminal,
@@ -1222,18 +1317,10 @@ pub async fn run_route_chain(
       break accumulated;
     };
     tried.push(picked.id);
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let mut route = Route::new(request.clone(), tx);
-    route.client = picked.client.clone();
-    route.net_guard = picked.net_guard.clone();
-    let _ = crate::callback::contained(|| (picked.handler)(route));
-    let action = rx
-      .await
-      .unwrap_or_else(|_| RouteAction::Continue(ContinueOverrides::default()));
-    match action {
+    match picked.offer(&request, &announced).await {
       RouteAction::Fallback(overrides) => {
-        apply_overrides(&mut request, &overrides);
-        accumulated = merge_overrides(&accumulated, overrides);
+        let overrides = changed(&mut request, &announced, overrides);
+        accumulated = overrides.over(&accumulated);
       },
       RouteAction::PredicateRejected => {
         // The JS predicate did not match, so the handler never really
@@ -1250,8 +1337,8 @@ pub async fn run_route_chain(
         }
       },
       RouteAction::Continue(overrides) => {
-        apply_overrides(&mut request, &overrides);
-        break merge_overrides(&accumulated, overrides);
+        let overrides = changed(&mut request, &announced, overrides);
+        break overrides.over(&accumulated);
       },
       terminal => return terminal,
     }
@@ -1270,18 +1357,10 @@ pub async fn run_route_chain(
       return RouteAction::Continue(egress_overrides);
     };
     tried_egress.push(picked.id);
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let mut route = Route::new_fail_closed(request.clone(), tx);
-    route.client = picked.client.clone();
-    route.net_guard = picked.net_guard.clone();
-    let _ = crate::callback::contained(|| (picked.handler)(route));
-    let action = rx
-      .await
-      .unwrap_or_else(|_| RouteAction::Abort("blockedbyclient".to_owned()));
-    match action {
+    match picked.offer(&request, &announced).await {
       RouteAction::Fallback(overrides) | RouteAction::Continue(overrides) => {
         apply_overrides(&mut request, &overrides);
-        egress_overrides = merge_overrides(&egress_overrides, overrides);
+        egress_overrides = overrides.over(&egress_overrides);
       },
       RouteAction::PredicateRejected => {},
       terminal @ (RouteAction::Abort(_) | RouteAction::Fulfill(_)) => return terminal,
@@ -1370,6 +1449,76 @@ pub fn status_text(code: u16) -> &'static str {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[tokio::test]
+  async fn headers_only_the_browser_may_set_stay_as_they_were() {
+    let mut request = sample_request();
+    request.headers = [("Host", "example.com"), ("Cookie", "a=1"), ("accept", "*/*")]
+      .map(|(name, value)| (name.to_owned(), value.to_owned()))
+      .into_iter()
+      .collect();
+    let of = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+    let given = vec![of("X-By", "one"), of("cookie", "b=2"), of("x-by", "two")];
+    let handler: RouteHandler = std::sync::Arc::new(move |route: Route| {
+      route.answer(RouteAction::Continue(ContinueOverrides {
+        headers: Some(given.clone()),
+        ..Default::default()
+      }));
+    });
+    let routes = tokio::sync::RwLock::new(vec![RegisteredRoute::new(any_matcher(), handler, None)]);
+    let RouteAction::Continue(overrides) = run_route_chain(&routes, request).await else {
+      panic!("the request goes on");
+    };
+    let mut headers = overrides.headers.unwrap();
+    headers.sort();
+    assert_eq!(
+      headers,
+      [of("Cookie", "a=1"), of("Host", "example.com"), of("x-by", "two")]
+    );
+  }
+
+  #[tokio::test]
+  async fn a_secret_is_hidden_from_a_handler_and_sent_as_it_was() {
+    let mut store = crate::secret_fill::ScopedSecretStore::new();
+    store.insert("API_TOKEN", "tok-secret-8888", vec!["https://example.com".to_owned()]);
+    let secrets = std::sync::Arc::new(arc_swap::ArcSwapOption::from_pointee(store));
+    let sent = "Bearer tok-secret-8888";
+    let mut request = sample_request();
+    request.headers.insert("Authorization".into(), sent.into());
+    let init = crate::network::RequestInit {
+      id: request.request_id.clone(),
+      url: request.url.clone(),
+      method: request.method.clone(),
+      resource_type: request.resource_type,
+      is_navigation_request: false,
+      post_data: None,
+      headers: request.headers.clone(),
+      frame_id: None,
+      page_guid: None,
+      redirected_from: None,
+      timing: None,
+      raw_headers_fn: None,
+    };
+    let announced = crate::network::Request::with_secrets(init, Some(secrets));
+    let forward: RouteHandler = std::sync::Arc::new(|route: Route| {
+      let mut headers: Vec<_> = route.request().headers().into_iter().collect();
+      assert!(headers.iter().all(|(_, value)| !value.contains("8888")), "{headers:?}");
+      headers.push(("x-copy".into(), "tok-secret-8888".into()));
+      route.answer(RouteAction::Continue(ContinueOverrides {
+        headers: Some(headers),
+        ..Default::default()
+      }));
+    });
+    let routes = tokio::sync::RwLock::new(vec![RegisteredRoute::new(any_matcher(), forward, None)]);
+    let RouteAction::Continue(overrides) = route_request(&routes, request, Some(announced.clone())).await else {
+      panic!("the request goes on");
+    };
+    let headers = overrides.headers.unwrap();
+    assert!(headers.contains(&("authorization".into(), sent.into())), "{headers:?}");
+    let shown = announced.headers();
+    assert_eq!(shown["authorization"], "[REDACTED]");
+    assert_eq!(shown["x-copy"], "[REDACTED]");
+  }
 
   #[tokio::test]
   async fn fulfillment_preserves_null_and_rejects_conflicting_bodies() {

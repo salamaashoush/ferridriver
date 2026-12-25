@@ -310,15 +310,8 @@ impl Request {
   /// page reference.
   #[napi(ts_return_type = "Frame | null")]
   pub fn frame(&self) -> Option<crate::identity::FrameObject> {
-    let page = self.page.as_ref()?;
-    let frame_id = self.inner.frame_id()?;
-    let frames = page.frames();
-    for f in frames {
-      if f.frame_id() == frame_id {
-        return Some(crate::identity::FrameObject(f));
-      }
-    }
-    None
+    let frame = self.page.as_ref()?.frame_of(&self.inner)?;
+    Some(crate::identity::FrameObject(frame))
   }
 
   /// Mirrors Playwright `request.serviceWorker(): Worker | null`.

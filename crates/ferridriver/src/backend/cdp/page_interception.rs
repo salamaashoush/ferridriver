@@ -650,7 +650,7 @@ impl CdpPage {
         method: request.method.clone(),
         headers: request.headers.clone().into_iter().collect(),
         post_data: super::network_tracker::post_data(request),
-        resource_type: crate::network::ResourceType::Other,
+        resource_type: super::network_tracker::resource_type(event.resource_type),
       };
 
       // Each paused request is resolved on its own task. Running the
@@ -665,10 +665,14 @@ impl CdpPage {
       // (`webkit/events.rs::handle_request_intercepted`).
       let routes2 = Arc::clone(routes);
       let network = Arc::clone(network);
-      let (paused, network_id) = (event.resource_type, event.network_id.clone());
+      let (id, redirected) = (event.network_id.clone(), event.redirected_request_id.is_some());
       tokio::spawn(async move {
-        intercepted.resource_type = network.asked_as(paused, network_id.as_deref()).await;
-        let action = crate::route::run_route_chain(&routes2, intercepted).await;
+        let announced = network.paused(id.as_deref(), &intercepted.url, redirected).await;
+        if let Some(request) = &announced {
+          // Chromium calls a `fetch()` it pauses "XHR".
+          intercepted.resource_type = request.kind();
+        }
+        let action = crate::route::route_request(&routes2, intercepted, announced).await;
         Self::execute_route_action(&transport2, sid2.as_deref(), &request_id, Some(action)).await;
       });
     } else {

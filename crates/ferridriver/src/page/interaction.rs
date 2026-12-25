@@ -838,6 +838,17 @@ impl Page {
     ids.into_iter().map(|id| Frame::new(self.clone(), id)).collect()
   }
 
+  /// Playwright: `request.frame(): Frame`, the frame of this page that sent
+  /// `request`. `None` once it is gone, and for a request of a worker.
+  #[must_use]
+  pub fn frame_of(&self, request: &crate::network::Request) -> Option<Frame> {
+    if request.is_of_main_frame() {
+      return Some(self.main_frame());
+    }
+    let sender = request.frame_id()?;
+    self.frames().into_iter().find(|frame| frame.frame_id() == sender)
+  }
+
   /// Locate a frame by name or URL. Sync — reads the cache.
   /// Playwright: `page.frame(string | { name?, url? })` — see
   /// `/tmp/playwright/packages/playwright-core/types/types.d.ts:2755`.

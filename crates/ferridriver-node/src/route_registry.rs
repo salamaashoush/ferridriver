@@ -77,7 +77,7 @@ impl RouteRegistry {
   pub(crate) fn prepare_route(
     &self,
     env: napi::Env,
-    page: Option<&ferridriver::Page>,
+    on: ferridriver::route::RoutedOn,
     url: Either3<String, crate::types::JsRegExpLike, Function<'_, JsUrl, PredReturn>>,
     handler: RouteHandlerFn<'_>,
     options: Option<crate::types::RouteOptions>,
@@ -105,12 +105,12 @@ impl RouteRegistry {
         .max_queue_size::<0>()
         .build()?,
     );
-    let page = page.cloned();
     let handler: ferridriver::route::RouteHandler = Arc::new(move |route| {
       let tsfn = Arc::clone(&tsfn);
-      let page = page.clone();
+      let on = on.clone();
       tokio::spawn(async move {
         let request = route.request();
+        let page = on.page_of(&request);
         let shared = Arc::new(Mutex::new(Some(route)));
         let args = FnArgs::from((
           Route::new(Arc::clone(&shared), request.clone(), page.clone()),

@@ -428,7 +428,8 @@ impl BrowserContext {
     handler: crate::route_registry::RouteHandlerFn<'_>,
     options: Option<crate::types::RouteOptions>,
   ) -> Result<napi::bindgen_prelude::AsyncBlock<()>> {
-    let prepared = self.routes.prepare_route(env, None, url, handler, options)?;
+    let on = ferridriver::route::RoutedOn::Context(self.inner.clone());
+    let prepared = self.routes.prepare_route(env, on, url, handler, options)?;
     let inner = self.inner.clone();
     napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
       let matcher = prepared.matcher?;

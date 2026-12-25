@@ -58,7 +58,7 @@ impl BidiPage {
     let tracker = Arc::new(BidiNetworkTracker::new(
       Arc::clone(&self.session),
       Arc::clone(&self.context_id),
-      self.shared.requests(Arc::clone(&self.context_id), &self.navigations),
+      Arc::clone(&self.requests),
       Arc::clone(&self.http_credentials),
       Arc::clone(&self.network),
     ));

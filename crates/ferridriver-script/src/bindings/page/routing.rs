@@ -78,7 +78,7 @@ pub(crate) fn prepare_route<'js>(
   ctx: &Ctx<'js>,
   vm: ferrijs::VmHandle,
   owner: RouteOwner,
-  page: Option<&ferridriver::Page>,
+  on: ferridriver::route::RoutedOn,
   url: &Value<'js>,
   handler: Function<'js>,
   options: &Opt<Value<'js>>,
@@ -101,18 +101,18 @@ pub(crate) fn prepare_route<'js>(
     None => (url_value_to_matcher(ctx, url)?, None),
   };
 
-  let handler_page = page.cloned();
   let emitter = match &owner {
     RouteOwner::Page(id) => Emitter::Page(*id),
     RouteOwner::Context(name) => Emitter::Context(name.clone()),
   };
   let rust_handler: ferridriver::route::RouteHandler = Arc::new(move |route| {
     let vm = vm.clone();
-    let page = handler_page.clone();
+    let on = on.clone();
     let emitter = emitter.clone();
     tokio::spawn(async move {
       let _: Result<(), crate::error::ScriptError> = crate::vm_with!(vm => |ctx| {
         let request = route.request();
+        let page = on.page_of(&request);
         let route: SharedRoute = Arc::new(std::sync::Mutex::new(Some(route)));
         if let Err(error) = run_handler(&ctx, id, has_predicate, &route, request, page).await {
           // Playwright leaves the request pending where nobody listens for the

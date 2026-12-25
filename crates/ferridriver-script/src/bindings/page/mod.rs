@@ -1266,7 +1266,7 @@ crate::bindings::macros::qjs_impl! {
       &ctx,
       vm,
       self.route_owner(),
-      Some(&self.inner),
+      ferridriver::route::RoutedOn::Page(self.inner.clone()),
       &url,
       handler,
       &options,
