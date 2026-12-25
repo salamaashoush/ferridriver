@@ -104,7 +104,7 @@ fn arguments(config: &LaunchConfig, profile: &std::path::Path) -> Result<Vec<Str
   Ok(args)
 }
 
-fn environment(config: &LaunchConfig) -> Vec<(String, Option<String>)> {
+fn environment(config: &LaunchConfig, folder: &std::path::Path) -> Result<Vec<(String, Option<String>)>> {
   let mut env: Vec<(String, Option<String>)> = [
     ("MOZ_DISABLE_SAFE_MODE_KEY", "1"),
     // No polling, no sync, no attachments at startup.
@@ -125,7 +125,19 @@ fn environment(config: &LaunchConfig) -> Vec<(String, Option<String>)> {
     // Firefox takes these for its own, and this build never is a snap.
     env.extend(["SNAP_NAME", "SNAP_INSTANCE_NAME"].map(|name| (name.to_string(), None)));
   }
-  env
+  if !config.env.contains_key("MOZ_APP_DATA") && std::env::var_os("MOZ_APP_DATA").is_none() {
+    // Firefox writes there before it reads its profile, and would
+    // otherwise in the user's own data.
+    let data = folder.join("data");
+    std::fs::create_dir(&data)?;
+    env.push(("MOZ_APP_DATA".into(), Some(data.to_string_lossy().into_owned())));
+    // On Linux its startup cache and the fonts' go under XDG_CACHE_HOME.
+    if cfg!(target_os = "linux") && !config.env.contains_key("XDG_CACHE_HOME") {
+      let cache = data.join("cache");
+      env.push(("XDG_CACHE_HOME".into(), Some(cache.to_string_lossy().into_owned())));
+    }
+  }
+  Ok(env)
 }
 
 /// Start the browser and enable its protocol. `listen` is called before the
@@ -149,6 +161,11 @@ pub async fn launch(config: &LaunchConfig, listen: impl FnOnce(&Session)) -> Res
     dir
   } else {
     std::fs::create_dir(&own)?;
+    // Firefox makes the user's download folder where it is told of no other.
+    let folder = Value::from(downloads.to_string_lossy());
+    let prefs =
+      format!("user_pref(\"browser.download.folderList\", 2);\nuser_pref(\"browser.download.dir\", {folder});\n");
+    std::fs::write(own.join("user.js"), prefs)?;
     &own
   };
   let args = arguments(config, profile)?;
@@ -164,14 +181,7 @@ pub async fn launch(config: &LaunchConfig, listen: impl FnOnce(&Session)) -> Res
     },
     None => None,
   };
-  let mut env = environment(config);
-  if !config.env.contains_key("MOZ_APP_DATA") && std::env::var_os("MOZ_APP_DATA").is_none() {
-    // Firefox writes there before it reads its profile, and would
-    // otherwise in the user's own data.
-    let data = folder.path().join("data");
-    std::fs::create_dir(&data)?;
-    env.push(("MOZ_APP_DATA".into(), Some(data.to_string_lossy().into_owned())));
-  }
+  let env = environment(config, folder.path())?;
   let (reader, writer) = std::io::pipe()?;
   let PipedChild { child, read, write } = pipe_child::spawn(&binary, &args, &env, Some(writer))?;
   let output = drain_pipe(reader)?;
