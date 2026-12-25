@@ -1755,6 +1755,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tracing",
+ "tracing-subscriber",
  "url",
  "webp",
  "windows-sys 0.61.2",

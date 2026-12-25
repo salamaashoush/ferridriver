@@ -259,5 +259,14 @@ fn trace_from_env() {
 #[tokio::test(flavor = "multi_thread")]
 async fn waits_listen_from_the_call_on_bidi() -> anyhow::Result<()> {
   trace_from_env();
+  let firefox = ferridriver::BrowserType::with_backend(
+    ferridriver::options::BrowserKind::Firefox,
+    ferridriver::backend::BackendKind::Bidi,
+  );
+  Box::pin(waits_listen_from_the_call(launch(firefox).await?)).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waits_listen_from_the_call_on_juggler() -> anyhow::Result<()> {
   Box::pin(waits_listen_from_the_call(launch(ferridriver::firefox()).await?)).await
 }
