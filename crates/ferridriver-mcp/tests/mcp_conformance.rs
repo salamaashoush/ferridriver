@@ -353,10 +353,11 @@ fn extract_last_rpc_from_sse(body: &str) -> Option<Value> {
   last
 }
 
+/// `request` has to ask for `Connection: close`: a server may drop a client
+/// that closes its own half before it is answered.
 async fn raw_http(addr: SocketAddr, request: &str) -> anyhow::Result<String> {
   let mut stream = tokio::net::TcpStream::connect(addr).await.context("connect raw TCP")?;
   stream.write_all(request.as_bytes()).await.context("write raw HTTP")?;
-  stream.shutdown().await.context("shutdown write half")?;
   let mut buf = Vec::new();
   stream.read_to_end(&mut buf).await.context("read raw HTTP response")?;
   Ok(String::from_utf8_lossy(&buf).into_owned())
