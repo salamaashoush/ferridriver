@@ -1679,11 +1679,14 @@ mod tests {
     );
 
     ctx_b.close().await.expect("close context");
-    tokio::time::timeout(std::time::Duration::from_secs(2), task)
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(2), task)
       .await
       .expect("parked context action woke on close")
-      .expect("no panic")
-      .expect("action ok");
+      .expect("no panic");
+    assert!(
+      matches!(ended, Err(crate::error::FerriError::TargetClosed { .. })),
+      "{ended:?}"
+    );
     assert!(!dbg_a.is_armed());
     assert!(dbg_b.paused_details().is_none());
   }

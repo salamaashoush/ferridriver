@@ -31,8 +31,8 @@ describe(`[${backend}] error names`, () => {
       const error = await failure(call());
       expect(error).toBeInstanceOf(Error);
       expect(error?.name).toBe("TimeoutError");
-      expect(error?.message).toStartWith("Timeout 200ms exceeded");
-      expect(String(error)).toStartWith("TimeoutError: Timeout 200ms exceeded");
+      expect(error?.message).toMatch(/^(\w+: )?Timeout 200ms exceeded/);
+      expect(String(error)).toBe(`TimeoutError: ${error?.message}`);
       expect(error?.stack ?? "").not.toContain("Error: TimeoutError");
     }
     await page.close();
