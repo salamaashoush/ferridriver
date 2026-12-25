@@ -1013,10 +1013,7 @@ impl BrowserInstaller {
     progress(InstallProgress::Resolving);
 
     // Fetch the latest stable Firefox version from Mozilla's API
-    let versions: rustc_hash::FxHashMap<String, String> = self
-      .client()?
-      .get(FIREFOX_VERSIONS_URL)
-      .send()
+    let versions: rustc_hash::FxHashMap<String, String> = answer(self.client()?.get(FIREFOX_VERSIONS_URL))
       .await
       .map_err(|e| backend_err(format!("failed to fetch Firefox versions: {e}")))?
       .json()
@@ -1143,4 +1140,31 @@ impl Default for BrowserInstaller {
   fn default() -> Self {
     Self::new()
   }
+}
+
+/// The answer to `request`, asked for again when the server or the network is
+/// having trouble: a release cannot be looked up without it.
+pub(crate) async fn answer(request: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+  answer_with(request, &[500, 2000, 5000]).await
+}
+
+/// [`answer`], asking again after each of `pauses`, in milliseconds.
+async fn answer_with(mut request: reqwest::RequestBuilder, pauses: &[u64]) -> reqwest::Result<reqwest::Response> {
+  let in_trouble = |error: &reqwest::Error| match error.status() {
+    Some(status) => status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS,
+    None => error.is_connect() || error.is_timeout(),
+  };
+  for pause in pauses {
+    let again = request.try_clone();
+    let answered = request.send().await.and_then(reqwest::Response::error_for_status);
+    match (answered, again) {
+      (Err(error), Some(again)) if in_trouble(&error) => {
+        tracing::debug!(%error, "asking again");
+        tokio::time::sleep(std::time::Duration::from_millis(*pause)).await;
+        request = again;
+      },
+      (answered, _) => return answered,
+    }
+  }
+  request.send().await?.error_for_status()
 }

@@ -208,13 +208,8 @@ impl BrowserInstaller {
     let url = format!(
       "https://api.adoptium.net/v3/assets/latest/21/hotspot?architecture={arch}&image_type=jre&os={os}&vendor=eclipse"
     );
-    let assets: serde_json::Value = self
-      .client()?
-      .get(url)
-      .send()
+    let assets: serde_json::Value = crate::answer(self.client()?.get(url))
       .await
-      .map_err(backend_err)?
-      .error_for_status()
       .map_err(backend_err)?
       .json()
       .await

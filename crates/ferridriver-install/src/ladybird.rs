@@ -92,12 +92,8 @@ impl BrowserInstaller {
     F: Fn(InstallProgress),
   {
     progress(InstallProgress::Resolving);
-    let releases: Releases = self
-      .client()?
-      .get(LADYBIRD_RELEASES_URL)
-      .send()
+    let releases: Releases = crate::answer(self.client()?.get(LADYBIRD_RELEASES_URL))
       .await
-      .and_then(reqwest::Response::error_for_status)
       .map_err(|e| backend_err(format!("failed to fetch Ladybird releases: {e}")))?
       .json()
       .await
@@ -215,11 +211,8 @@ impl BrowserInstaller {
 
     let client = self.client()?;
     let text = |url: String| async move {
-      client
-        .get(&url)
-        .send()
+      crate::answer(client.get(&url))
         .await
-        .and_then(reqwest::Response::error_for_status)
         .map_err(|e| backend_err(format!("failed to fetch {url}: {e}")))?
         .text()
         .await

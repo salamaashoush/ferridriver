@@ -54,10 +54,8 @@ impl BrowserInstaller {
     {
       request = request.bearer_auth(token);
     }
-    let release: GithubRelease = request
-      .send()
+    let release: GithubRelease = crate::answer(request)
       .await
-      .and_then(reqwest::Response::error_for_status)
       .map_err(|e| backend_err(format!("failed to resolve the latest Lightpanda release: {e}")))?
       .json()
       .await

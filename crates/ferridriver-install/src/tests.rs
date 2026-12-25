@@ -542,3 +542,39 @@ mod webkit_revision_tests {
     );
   }
 }
+
+#[tokio::test]
+async fn a_server_in_trouble_is_asked_again_and_a_refusal_stands() {
+  for (statuses, asked, answered) in [
+    (
+      &["503 Service Unavailable", "429 Too Many Requests", "200 OK"][..],
+      3,
+      true,
+    ),
+    (&["404 Not Found", "200 OK"][..], 1, false),
+    (&["500 Oops"; 9][..], 4, false),
+  ] {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = std::sync::Arc::clone(&requests);
+    let serving = tokio::spawn(async move {
+      use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+      for status in statuses {
+        let (mut socket, _) = listener.accept().await.expect("connection");
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = socket.read(&mut [0; 1024]).await;
+        let reply = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        socket.write_all(reply.as_bytes()).await.expect("reply");
+      }
+    });
+    let answer = crate::answer_with(reqwest::Client::new().get(&url), &[1, 1, 1]).await;
+    assert_eq!(answer.is_ok(), answered, "{statuses:?}");
+    assert_eq!(
+      requests.load(std::sync::atomic::Ordering::SeqCst),
+      asked,
+      "{statuses:?}"
+    );
+    serving.abort();
+  }
+}

@@ -75,12 +75,8 @@ pub(crate) struct PwBrowserEntry {
 
 impl BrowserInstaller {
   pub(crate) async fn playwright_browsers(&self) -> Result<PwBrowsersJson> {
-    self
-      .client()?
-      .get(PW_BROWSERS_URL)
-      .send()
+    crate::answer(self.client()?.get(PW_BROWSERS_URL))
       .await
-      .and_then(reqwest::Response::error_for_status)
       .map_err(|e| backend_err(format!("failed to fetch Playwright's browsers.json: {e}")))?
       .json()
       .await
