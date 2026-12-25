@@ -181,7 +181,7 @@ Run Gherkin features (inline text or `.feature` files) against the session's liv
 | `dry_run` | `boolean` | `false` | Parse and report scenarios and steps without executing them. |
 | `fail_fast` | `boolean` | `false` | Stop after the first failing scenario. |
 | `strict` | `boolean` | `true` | Treat undefined or pending steps as failures. Inherits `[test].strict` (default `true`). |
-| `step_timeout` | `integer` | config | Per-step timeout in milliseconds for built-in Rust steps. |
+| `step_timeout` | `integer` | config | What one step may take, in milliseconds. A `setDefaultTimeout` in the step files wins. |
 | `language` | `string` | — | Gherkin keyword language for feature files (for example, `en`, `de`, `fr`). |
 | `world_parameters` | `object` | config | JSON object exposed to JS steps as `this.parameters`. |
 | `session` | `string` | `"default"` | Target `instance:context` session key. |

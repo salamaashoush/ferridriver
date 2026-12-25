@@ -164,6 +164,7 @@ pub struct JsScenarioResult {
   /// True when the scenario was dynamically skipped (`this.skip()`,
   /// `return 'skipped'`, `test.skip()`, `testInfo.skip()`) with no failure.
   pub skipped: bool,
+  pub duration: Duration,
 }
 
 /// Lifecycle point of a JS hook, used to partition hooks into dedicated
@@ -1081,6 +1082,18 @@ impl JsBddSession {
     world
   }
 
+  /// What a step may take from now on, in ms, unless the steps themselves
+  /// say with `setDefaultTimeout`.
+  ///
+  /// # Errors
+  ///
+  /// When the VM has shut down.
+  pub async fn set_step_timeout(&self, ms: u64) -> anyhow::Result<()> {
+    set_default_timeout_if_unset(&self.session.vm_handle(), ms)
+      .await
+      .map_err(|e| anyhow::anyhow!("set the step timeout: {}", e.message))
+  }
+
   /// Execute one expanded scenario: bind its World from the fixtures,
   /// run `Before` hooks, the steps, then `After` hooks.
   pub async fn run_scenario(&self, scenario: &ScenarioExecution, world: &mut BrowserWorld) -> JsScenarioResult {
@@ -1111,6 +1124,7 @@ impl JsBddSession {
       passed: !ran.failed && !ran.skipped,
       skipped: ran.skipped && !ran.failed,
       steps: ran.steps,
+      duration: started.elapsed(),
     }
   }
 

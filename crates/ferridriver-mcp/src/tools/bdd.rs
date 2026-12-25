@@ -27,7 +27,9 @@ use serde::{Deserialize, Serialize};
 use ferridriver_bdd::executor::ScenarioExecutor;
 use ferridriver_bdd::feature::FeatureSet;
 use ferridriver_bdd::filter::TagExpression;
-use ferridriver_bdd::js::{JsScenarioResult, JsStepStatus, discover_step_files, set_bdd_script_caps, set_bdd_sidecars};
+use ferridriver_bdd::js::{
+  JsScenarioResult, JsStepResult, JsStepStatus, discover_step_files, set_bdd_script_caps, set_bdd_sidecars,
+};
 use ferridriver_bdd::scenario::{ScenarioExecution, ScenarioResult, ScenarioStatus, expand_feature};
 use ferridriver_bdd::world::BrowserWorld;
 use ferridriver_test::model::{TestFixtures, TestInfo, TestModifiers};
@@ -73,10 +75,12 @@ pub struct RunBddParams {
   #[schemars(description = "Stop after the first failing scenario. Default false.")]
   pub fail_fast: Option<bool>,
 
-  #[schemars(description = "Treat undefined or pending steps as failures. Default false (or the [test] value).")]
+  #[schemars(description = "Treat undefined or pending steps as failures. Defaults to [test].strict, which is true.")]
   pub strict: Option<bool>,
 
-  #[schemars(description = "Per-step timeout in milliseconds (built-in Rust steps). Defaults to [test].timeout.")]
+  #[schemars(
+    description = "What one step may take, in milliseconds. A `setDefaultTimeout` in the step files wins. Defaults to [test].timeout."
+  )]
   pub step_timeout: Option<u64>,
 
   #[schemars(
@@ -161,6 +165,8 @@ struct BddRunResult {
   passed: usize,
   failed: usize,
   skipped: usize,
+  /// Without a definition for each step, in a run that is not strict.
+  undefined: usize,
   duration_ms: u128,
   scenarios: Vec<ScenarioJson>,
 }
@@ -173,26 +179,26 @@ impl BddRunResult {
       passed: 0,
       failed: 0,
       skipped: 0,
+      undefined: 0,
       duration_ms: 0,
       scenarios: Vec::new(),
     }
   }
 
   fn of(scenarios: Vec<ScenarioJson>) -> Self {
-    let count = |wanted: &[ScenarioOutcome]| scenarios.iter().filter(|s| wanted.contains(&s.status)).count();
-    let passed = count(&[ScenarioOutcome::Passed]);
-    let failed = count(&[ScenarioOutcome::Failed, ScenarioOutcome::Undefined]);
-    let total = scenarios.len();
+    let count = |wanted| scenarios.iter().filter(|s| s.status == wanted).count();
+    let failed = count(ScenarioOutcome::Failed);
     Self {
       status: if failed == 0 {
         RunOutcome::Passed
       } else {
         RunOutcome::Failed
       },
-      total,
-      passed,
+      total: scenarios.len(),
+      passed: count(ScenarioOutcome::Passed),
       failed,
-      skipped: total - passed - failed,
+      skipped: count(ScenarioOutcome::Skipped),
+      undefined: count(ScenarioOutcome::Undefined),
       duration_ms: scenarios.iter().map(|s| s.duration_ms).sum(),
       scenarios,
     }
@@ -229,8 +235,18 @@ impl From<ScenarioResult> for ScenarioJson {
   }
 }
 
-impl From<JsScenarioResult> for ScenarioJson {
-  fn from(r: JsScenarioResult) -> Self {
+impl ScenarioJson {
+  fn of_js(r: JsScenarioResult, strict: bool) -> Self {
+    let broke = |step: &JsStepResult| matches!(step.status, JsStepStatus::Failed(_));
+    let status = if r.passed {
+      ScenarioOutcome::Passed
+    } else if r.skipped {
+      ScenarioOutcome::Skipped
+    } else if strict || r.steps.iter().any(broke) {
+      ScenarioOutcome::Failed
+    } else {
+      ScenarioOutcome::Undefined
+    };
     let mut scenario_error = None;
     let steps = r
       .steps
@@ -259,12 +275,8 @@ impl From<JsScenarioResult> for ScenarioJson {
       .collect();
     ScenarioJson {
       name: r.name,
-      status: if r.passed {
-        ScenarioOutcome::Passed
-      } else {
-        ScenarioOutcome::Failed
-      },
-      duration_ms: 0,
+      status,
+      duration_ms: r.duration.as_millis(),
       tags: r.tags,
       steps,
       error: scenario_error,
@@ -337,14 +349,14 @@ impl McpServer {
     let run = BddRun {
       scenarios: &scenarios,
       fail_fast: p.fail_fast.unwrap_or(false),
+      strict: p.strict.unwrap_or(self.test_config.strict),
+      step_timeout: p.step_timeout.unwrap_or_else(|| self.test_config.step_timeout()),
       peer: &peer,
       progress: progress.as_ref(),
     };
     run.report(0, &format!("running {} scenario(s)", scenarios.len())).await;
     let out = if js_steps.is_empty() && self.extension_specs.is_empty() {
-      let step_timeout = Duration::from_millis(p.step_timeout.unwrap_or(self.test_config.timeout));
-      let strict = p.strict.unwrap_or(self.test_config.strict);
-      self.run_builtin_steps(&run, &mut world, step_timeout, strict).await
+      self.run_builtin_steps(&run, &mut world).await
     } else {
       let world_params = p
         .world_parameters
@@ -375,6 +387,9 @@ enum Features {
 struct BddRun<'a> {
   scenarios: &'a [ScenarioExecution],
   fail_fast: bool,
+  strict: bool,
+  /// In ms.
+  step_timeout: u64,
   peer: &'a rmcp::service::Peer<rmcp::RoleServer>,
   progress: Option<&'a rmcp::model::ProgressToken>,
 }
@@ -548,12 +563,15 @@ impl McpServer {
       .ensure(key, globs, &self.extension_specs, world_params, &cwd)
       .await
       .map_err(|e| McpServer::err(format!("step engine: {e}")))?;
+    let timeout = session.set_step_timeout(run.step_timeout).await;
+    timeout.map_err(|e| McpServer::err(e.to_string()))?;
     let mut out = Vec::with_capacity(run.scenarios.len());
     for scenario in run.scenarios {
       world.reset_scenario_state();
       let ran = Box::pin(session.run_scenario(scenario, world)).await;
-      let failed = !ran.passed;
-      out.push(ran.into());
+      let ran = ScenarioJson::of_js(ran, run.strict);
+      let failed = ran.status == ScenarioOutcome::Failed;
+      out.push(ran);
       run.report(out.len(), &scenario.name).await;
       if run.fail_fast && failed {
         break;
@@ -563,25 +581,20 @@ impl McpServer {
   }
 
   /// Run with the built-in Rust steps only.
-  async fn run_builtin_steps(
-    &self,
-    run: &BddRun<'_>,
-    world: &mut BrowserWorld,
-    step_timeout: Duration,
-    strict: bool,
-  ) -> Vec<ScenarioJson> {
+  async fn run_builtin_steps(&self, run: &BddRun<'_>, world: &mut BrowserWorld) -> Vec<ScenarioJson> {
     let executor = ScenarioExecutor::new(
       self.builtin_registry(),
-      step_timeout,
-      strict,
+      Duration::from_millis(run.step_timeout),
+      run.strict,
       self.test_config.screenshot_on_failure,
     );
     let mut out = Vec::with_capacity(run.scenarios.len());
     for scenario in run.scenarios {
       world.reset_scenario_state();
       let ran = executor.run_scenario(world, scenario).await;
-      let failed = matches!(ran.status, ScenarioStatus::Failed | ScenarioStatus::Undefined);
-      out.push(ran.into());
+      let ran = ScenarioJson::from(ran);
+      let failed = ran.status == ScenarioOutcome::Failed;
+      out.push(ran);
       run.report(out.len(), &scenario.name).await;
       if run.fail_fast && failed {
         break;
@@ -779,6 +792,7 @@ mod tests {
       passed: 0,
       failed: 1,
       skipped: 0,
+      undefined: 0,
       duration_ms: 12,
       scenarios: vec![ScenarioJson {
         name: "Login with 998877".to_string(),

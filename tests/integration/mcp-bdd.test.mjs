@@ -102,3 +102,26 @@ When('I increment the counter', async () => { globalThis.counter += 10; });`,
     }
   } finally { await client.close(); }
 });
+
+test('MCP BDD holds JS and built-in steps to the same strictness and step timeout', async () => {
+  const root = await workspace({
+    'steps.js': `Given('a step that hangs', () => new Promise(() => {}));
+Given('a step that skips', () => 'skipped');`,
+  });
+  const steps = [join(root, 'steps.js')];
+  const run = (client, step, options) => client.call('run_bdd', { gherkin: `Feature: F\n  Scenario: S\n    Given ${step}\n`, ...options }).then(payload);
+  const client = await McpClient.launch();
+  try {
+    for (const options of [{}, { steps }]) {
+      const strict = await run(client, 'nobody wrote this', { ...options, strict: true });
+      assert.deepEqual([strict.status, strict.failed, strict.scenarios[0].status], ['failed', 1, 'failed']);
+      const lenient = await run(client, 'nobody wrote this', { ...options, strict: false });
+      assert.deepEqual([lenient.status, lenient.failed, lenient.undefined, lenient.scenarios[0].status], ['passed', 0, 1, 'undefined']);
+    }
+    const hung = await run(client, 'a step that hangs', { steps, step_timeout: 300 });
+    assert.equal(hung.status, 'failed');
+    assert.ok(hung.duration_ms >= 300 && hung.duration_ms < 4000, String(hung.duration_ms));
+    const skipped = await run(client, 'a step that skips', { steps });
+    assert.deepEqual([skipped.status, skipped.skipped], ['passed', 1]);
+  } finally { await client.close(); }
+});
