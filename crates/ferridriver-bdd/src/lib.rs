@@ -61,6 +61,7 @@ pub mod executor;
 pub mod expression;
 pub mod feature;
 pub mod filter;
+pub mod gherkin;
 pub mod hook;
 pub mod js;
 pub mod param_type;

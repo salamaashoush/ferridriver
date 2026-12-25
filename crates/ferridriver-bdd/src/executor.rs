@@ -337,7 +337,7 @@ impl ScenarioExecutor {
     };
 
     let table_data = step.table.as_ref();
-    let docstring = step.docstring.as_deref();
+    let docstring = step.docstring.as_ref().map(|docstring| docstring.content.as_str());
     let handler = &step_match.def.handler;
     let params = step_match.params;
 
@@ -493,7 +493,6 @@ mod tests {
 
   use super::*;
   use crate::hook::{Hook, HookHandler};
-  use crate::scenario::ScenarioSource;
   use crate::step::{StepKind, StepLocation};
 
   fn make_world() -> BrowserWorld {
@@ -509,24 +508,18 @@ mod tests {
       feature_name: "Test Feature".into(),
       feature_path: std::path::PathBuf::from("test.feature"),
       name: "Test Scenario".into(),
-      describe_path: Vec::new(),
-      tags: Vec::new(),
       steps: steps
         .iter()
         .enumerate()
         .map(|(i, text)| ScenarioStep {
           keyword: "Given ".into(),
           text: (*text).to_string(),
-          table: None,
-          docstring: None,
-          docstring_media_type: None,
           line: i + 2,
-          docstring_line: 0,
+          ..Default::default()
         })
         .collect(),
       location: "test.feature:1".into(),
-      example_values: None,
-      source: ScenarioSource::default(),
+      ..Default::default()
     }
   }
 

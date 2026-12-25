@@ -5,10 +5,13 @@ use std::time::Duration;
 
 use rustc_hash::FxHashMap;
 
-use crate::feature::{ParsedFeature, SourceTag, extract_tags};
+use crate::data_table::DataTable;
+use crate::feature::{ParsedFeature, SourceTag};
+use crate::gherkin::{self, Child, Id, Ids, KeywordType, Location, Tag};
 
-/// A concrete scenario ready for execution (after Outline expansion).
-#[derive(Debug, Clone)]
+/// A concrete scenario ready for execution (after Outline expansion), which
+/// Cucumber calls a pickle.
+#[derive(Debug, Clone, Default)]
 pub struct ScenarioExecution {
   /// Parent feature name.
   pub feature_name: String,
@@ -32,6 +35,16 @@ pub struct ScenarioExecution {
   /// What a cucumber-json document needs and the execution model does
   /// not otherwise carry.
   pub source: ScenarioSource,
+  pub id: Id,
+  /// The scenario in the file, and the row of its examples.
+  pub ast_node_ids: Vec<Id>,
+  /// Where the scenario is, or the row.
+  pub position: Location,
+  /// The name as written, with the values of the row.
+  pub pickle_name: String,
+  /// The tags in the file, in the order of `tags`.
+  pub tag_ids: Vec<Id>,
+  pub language: String,
 }
 
 /// The Gherkin facts a report quotes but a run never reads.
@@ -55,22 +68,35 @@ pub struct ScenarioSource {
 }
 
 /// A step within a scenario, extracted from the Gherkin AST.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ScenarioStep {
   /// Keyword (Given, When, Then, And, But).
   pub keyword: String,
   /// Step text body (after keyword).
   pub text: String,
+  /// What the keyword begins, that of the step before it for an `And`.
+  /// `None` where nothing says.
+  pub kind: Option<KeywordType>,
   /// Optional data table.
-  pub table: Option<crate::data_table::DataTable>,
-  /// Optional doc string.
-  pub docstring: Option<String>,
-  /// Optional doc string media type (e.g. `json`, `xml`), extracted from the opening fence.
-  pub docstring_media_type: Option<String>,
+  pub table: Option<DataTable>,
+  pub docstring: Option<StepDocString>,
+  /// It is written before the doc string.
+  pub table_first: bool,
   /// Line number in the feature file.
   pub line: usize,
-  /// Line the step's docstring opens on, for a report that quotes it.
-  pub docstring_line: usize,
+  pub id: Id,
+  /// The step in the file, and the row of the examples.
+  pub ast_node_ids: Vec<Id>,
+}
+
+/// The doc string of a step.
+#[derive(Debug, Clone, Default)]
+pub struct StepDocString {
+  pub content: String,
+  /// What its opening fence calls it, such as `json`.
+  pub media_type: Option<String>,
+  /// The line of that fence.
+  pub line: usize,
 }
 
 impl ScenarioStep {
@@ -78,27 +104,78 @@ impl ScenarioStep {
   /// docstring as `{content, line[, content_type]}`, and an empty list for a bare step.
   #[must_use]
   pub fn cucumber_arguments(&self) -> serde_json::Value {
-    if let Some(table) = &self.table {
-      let rows: Vec<serde_json::Value> = table
-        .raw()
-        .iter()
-        .map(|row| serde_json::json!({ "cells": row }))
-        .collect();
-      return serde_json::json!([{ "rows": rows }]);
-    }
-    if let Some(docstring) = &self.docstring {
-      let mut arg = serde_json::Map::new();
-      arg.insert("content".to_string(), serde_json::Value::String(docstring.clone()));
-      arg.insert("line".to_string(), serde_json::Value::from(self.docstring_line));
-      if let Some(media_type) = &self.docstring_media_type {
-        arg.insert(
-          "content_type".to_string(),
-          serde_json::Value::String(media_type.clone()),
-        );
+    let table = self.table.as_ref().map(|table| {
+      let rows = table.raw().iter().map(|row| serde_json::json!({ "cells": row }));
+      serde_json::json!({ "rows": rows.collect::<Vec<_>>() })
+    });
+    let docstring = self.docstring.as_ref().map(|docstring| {
+      let mut argument = serde_json::json!({ "content": docstring.content, "line": docstring.line });
+      if let Some(media_type) = &docstring.media_type {
+        argument["content_type"] = serde_json::json!(media_type);
       }
-      return serde_json::Value::Array(vec![serde_json::Value::Object(arg)]);
+      argument
+    });
+    let both = if self.table_first {
+      [table, docstring]
+    } else {
+      [docstring, table]
+    };
+    both.into_iter().flatten().collect()
+  }
+
+  /// This step as Cucumber Messages have it in a pickle.
+  fn message(&self) -> serde_json::Value {
+    let mut step = serde_json::json!({
+      "id": self.id,
+      "astNodeIds": self.ast_node_ids,
+      "text": self.text,
+    });
+    if let Some(kind) = self.kind {
+      step["type"] = serde_json::json!(kind);
     }
-    serde_json::json!([])
+    let both = self.table.is_some() && self.docstring.is_some();
+    let mut argument = serde_json::Map::new();
+    if let Some(docstring) = &self.docstring {
+      let mut message = serde_json::json!({ "content": docstring.content });
+      if let Some(media_type) = &docstring.media_type {
+        message["mediaType"] = serde_json::json!(media_type);
+      }
+      if both {
+        message["argumentIndex"] = serde_json::json!(if self.table_first { 2 } else { 1 });
+      }
+      argument.insert("docString".into(), message);
+    }
+    if let Some(table) = &self.table {
+      let cell = |value: &String| serde_json::json!({ "value": value });
+      let row = |row: &Vec<String>| serde_json::json!({ "cells": row.iter().map(cell).collect::<Vec<_>>() });
+      let mut message = serde_json::json!({ "rows": table.raw().iter().map(row).collect::<Vec<_>>() });
+      if both {
+        message["argumentIndex"] = serde_json::json!(if self.table_first { 1 } else { 2 });
+      }
+      argument.insert("dataTable".into(), message);
+    }
+    if !argument.is_empty() {
+      step["argument"] = serde_json::Value::Object(argument);
+    }
+    step
+  }
+}
+
+impl ScenarioExecution {
+  /// This scenario as the `pickle` of Cucumber Messages.
+  #[must_use]
+  pub fn pickle(&self, uri: &str) -> serde_json::Value {
+    let tag = |(name, id): (&String, &Id)| serde_json::json!({ "name": name, "astNodeId": id });
+    serde_json::json!({
+      "id": self.id,
+      "uri": uri,
+      "location": self.position,
+      "astNodeIds": self.ast_node_ids,
+      "name": self.pickle_name,
+      "language": self.language,
+      "tags": self.tags.iter().zip(&self.tag_ids).map(tag).collect::<Vec<_>>(),
+      "steps": self.steps.iter().map(ScenarioStep::message).collect::<Vec<_>>(),
+    })
   }
 }
 
@@ -144,10 +221,8 @@ impl<'a> ExamplesTitle<'a> {
     if let Some(from_comment) = self.title_comment(examples) {
       return from_comment;
     }
-    if let Some(name) = examples.name.as_deref()
-      && names_a_column(name, headers)
-    {
-      return name.to_string();
+    if names_a_column(&examples.name, headers) {
+      return examples.name.clone();
     }
     if names_a_column(self.scenario_name, headers) {
       return self.scenario_name.to_string();
@@ -169,30 +244,12 @@ impl<'a> ExamplesTitle<'a> {
   /// The `# title-format:` comment directly above the Examples, or
   /// above its first tag. The one closest to Examples wins.
   fn title_comment(&self, examples: &gherkin::Examples) -> Option<String> {
-    const PREFIX: &str = "# title-format:";
-    let mut candidates = vec![examples.position.line.saturating_sub(1)];
-    // The AST does not place tags, so the run of tag lines above the
-    // keyword is walked instead: the comment above the FIRST of them is
-    // the second candidate.
-    let mut line = examples.position.line.saturating_sub(1);
-    while line >= 1
-      && let Some(text) = self.parsed.line(line).map(str::trim)
-    {
-      if text.starts_with('@') {
-        candidates.push(line.saturating_sub(1));
-      } else if !text.is_empty() && !text.starts_with('#') {
-        break;
-      }
-      line -= 1;
-    }
-    for candidate in candidates {
-      if let Some(comment) = self.parsed.comment_at(candidate)
-        && let Some(rest) = comment.strip_prefix(PREFIX)
-      {
-        return Some(rest.trim().to_string());
-      }
-    }
-    None
+    let first_tag = examples.tags.first().map(|tag| tag.location.line);
+    let mut below = [Some(examples.location.line), first_tag].into_iter().flatten();
+    below.find_map(|line| {
+      let comment = self.parsed.comment_at(line.checked_sub(1)?)?;
+      Some(comment.strip_prefix("# title-format:")?.trim().to_string())
+    })
   }
 }
 
@@ -281,10 +338,11 @@ pub struct ExpandOptions {
   pub tag_filter: Option<crate::filter::TagExpression>,
 }
 
-/// Expand a parsed feature into concrete scenarios.
+/// Expand a parsed feature into concrete scenarios, after Cucumber's
+/// `pickles/compile.ts`.
 ///
-/// - Background steps are prepended to every scenario, a Rule's own
-///   Background after the feature's
+/// - Background steps are prepended to every scenario that has steps, a
+///   Rule's own Background after the feature's
 /// - Scenario Outlines are expanded with each Examples row, under a
 ///   describe named for the outline
 /// - Tags are merged (feature + rule + scenario + example)
@@ -296,255 +354,197 @@ pub fn expand_feature(feature: &ParsedFeature) -> Vec<ScenarioExecution> {
 /// [`expand_feature`] under a run's configuration.
 #[must_use]
 pub fn expand_feature_with(parsed: &ParsedFeature, options: &ExpandOptions) -> Vec<ScenarioExecution> {
-  let feature = &parsed.feature;
-  let feature_tags = extract_tags(&feature.tags);
-  let feature_tag_refs = parsed.tag_lines(feature.position.line, &feature.tags);
-
-  let background_steps: Vec<ScenarioStep> = feature.background.as_ref().map_or_default(|bg| {
-    bg.steps
-      .iter()
-      .map(|s| gherkin_step_to_scenario_step(parsed, s))
-      .collect()
-  });
-
-  let mut scenarios = Vec::new();
-  let context = ExpandContext {
+  let mut expansion = Expansion {
     parsed,
     options,
-    feature_tags: &feature_tags,
-    feature_tag_refs: &feature_tag_refs,
-    background: &background_steps,
+    ids: parsed.ids.clone(),
+    scenarios: Vec::new(),
   };
-  context.expand_scenarios(&feature.scenarios, None, &mut scenarios);
-
-  for rule in &feature.rules {
-    let rule_background: Vec<ScenarioStep> = rule.background.as_ref().map_or_default(|bg| {
-      bg.steps
-        .iter()
-        .map(|s| gherkin_step_to_scenario_step(parsed, s))
-        .collect()
-    });
-    let rule_tags = extract_tags(&rule.tags);
-    let rule_tag_refs = parsed.tag_lines(rule.position.line, &rule.tags);
-    context.expand_scenarios(
-      &rule.scenarios,
-      Some(&RuleContext {
-        name: &rule.name,
-        tags: &rule_tags,
-        tag_refs: &rule_tag_refs,
-        background: &rule_background,
-      }),
-      &mut scenarios,
-    );
-  }
-
+  let around = Around {
+    rule: None,
+    tags: parsed.feature.tags.iter().collect(),
+    background: Vec::new(),
+  };
+  expansion.children(&parsed.feature.children, around);
+  let mut scenarios = expansion.scenarios;
   if let Some(expr) = &options.tag_filter {
     crate::filter::filter_scenarios(&mut scenarios, expr);
   }
   scenarios
 }
 
-struct RuleContext<'a> {
-  name: &'a str,
-  tags: &'a [String],
-  tag_refs: &'a [SourceTag],
-  background: &'a [ScenarioStep],
+/// What a scenario takes from the feature and the rule it is in.
+#[derive(Clone)]
+struct Around<'a> {
+  rule: Option<&'a gherkin::Rule>,
+  tags: Vec<&'a Tag>,
+  background: Vec<&'a gherkin::Step>,
 }
 
-struct ExpandContext<'a> {
+struct Expansion<'a> {
   parsed: &'a ParsedFeature,
   options: &'a ExpandOptions,
-  feature_tags: &'a [String],
-  feature_tag_refs: &'a [SourceTag],
-  background: &'a [ScenarioStep],
+  ids: Ids,
+  scenarios: Vec<ScenarioExecution>,
 }
 
-impl ExpandContext<'_> {
-  fn source(&self, rule: Option<&RuleContext<'_>>, scenario: &gherkin::Scenario) -> ScenarioSource {
+/// One row of the examples, with the columns it has values for.
+struct Row<'a> {
+  values: FxHashMap<String, String>,
+  row: &'a gherkin::TableRow,
+}
+
+impl<'a> Expansion<'a> {
+  fn children(&mut self, children: &'a [Child], mut around: Around<'a>) {
+    for child in children {
+      match child {
+        Child::Background(background) => around.background.extend(&background.steps),
+        Child::Scenario(scenario) if scenario.examples.is_empty() => {
+          let describe = around.rule.map(|rule| rule.name.clone()).into_iter().collect();
+          let tags: Vec<&Tag> = around.tags.iter().copied().chain(&scenario.tags).collect();
+          let expanded = self.scenario(scenario, &around, describe, &tags, scenario.name.clone(), None);
+          self.scenarios.push(expanded);
+        },
+        Child::Scenario(scenario) => self.outline(scenario, &around),
+        Child::Rule(rule) => {
+          let mut around = around.clone();
+          around.rule = Some(rule);
+          around.tags.extend(&rule.tags);
+          self.children(&rule.children, around);
+        },
+      }
+    }
+  }
+
+  /// A Scenario Outline is a describe named for the outline, with one
+  /// test per Examples row (`playwright-bdd`'s `renderScenarioOutline`).
+  fn outline(&mut self, scenario: &'a gherkin::Scenario, around: &Around<'a>) {
+    let rule = around.rule.map(|rule| rule.name.clone());
+    let describe: Vec<String> = rule.into_iter().chain([scenario.name.clone()]).collect();
+    let mut titles = ExamplesTitle::new(
+      self.parsed,
+      &scenario.name,
+      self.options.examples_title_format.as_deref(),
+    );
+    for examples in &scenario.examples {
+      let Some(header) = &examples.table_header else {
+        continue;
+      };
+      let headers: Vec<String> = header.values().map(str::to_string).collect();
+      let template = titles.template(examples, &headers);
+      let tags: Vec<&Tag> = around
+        .tags
+        .iter()
+        .copied()
+        .chain(&scenario.tags)
+        .chain(&examples.tags)
+        .collect();
+      for row in &examples.table_body {
+        let cells: Vec<String> = row.values().map(str::to_string).collect();
+        let title = titles.build_with_template(&template, &headers, &cells);
+        let row = Row {
+          // From the right, so that the first of two columns of a name stands.
+          values: headers.iter().cloned().zip(cells).rev().collect(),
+          row,
+        };
+        let expanded = self.scenario(scenario, around, describe.clone(), &tags, title, Some(row));
+        self.scenarios.push(expanded);
+      }
+    }
+  }
+
+  fn scenario(
+    &mut self,
+    scenario: &gherkin::Scenario,
+    around: &Around<'_>,
+    describe_path: Vec<String>,
+    tags: &[&Tag],
+    name: String,
+    row: Option<Row<'_>>,
+  ) -> ScenarioExecution {
+    let background = if scenario.steps.is_empty() {
+      &[][..]
+    } else {
+      &around.background
+    };
+    let mut kind = None;
+    let mut steps: Vec<ScenarioStep> = Vec::with_capacity(background.len() + scenario.steps.len());
+    // A background knows nothing of the examples.
+    steps.extend(background.iter().map(|step| self.step(step, None, &mut kind)));
+    steps.extend(
+      scenario
+        .steps
+        .iter()
+        .map(|step| self.step(step, row.as_ref(), &mut kind)),
+    );
+
     let feature = &self.parsed.feature;
-    ScenarioSource {
+    let position = row.as_ref().map_or(scenario.location, |row| row.row.location);
+    let source = ScenarioSource {
       feature_keyword: feature.keyword.clone(),
       feature_name: feature.name.clone(),
-      feature_description: description(feature.description.as_deref()),
-      feature_line: feature.position.line,
-      feature_tags: self.feature_tag_refs.to_vec(),
-      rule_name: rule.map(|r| r.name.to_string()),
+      feature_description: feature.description.clone(),
+      feature_line: feature.location.line,
+      feature_tags: feature.tags.iter().map(SourceTag::from).collect(),
+      rule_name: around.rule.map(|rule| rule.name.clone()),
       scenario_keyword: scenario.keyword.clone(),
-      scenario_description: description(scenario.description.as_deref()),
-      scenario_line: scenario.position.line,
-      tags: Vec::new(),
+      scenario_description: scenario.description.clone(),
+      scenario_line: position.line,
+      tags: tags.iter().copied().map(SourceTag::from).collect(),
+    };
+    ScenarioExecution {
+      feature_name: feature.name.clone(),
+      feature_path: self.parsed.path.clone(),
+      name,
+      describe_path,
+      tags: tags.iter().map(|tag| tag.name.clone()).collect(),
+      steps,
+      location: format!("{}:{}", self.parsed.path.display(), position.line),
+      source,
+      id: self.ids.take(),
+      ast_node_ids: std::iter::once(scenario.id)
+        .chain(row.as_ref().map(|row| row.row.id))
+        .collect(),
+      position,
+      pickle_name: match &row {
+        Some(row) => substitute_placeholders(&scenario.name, &row.values),
+        None => scenario.name.clone(),
+      },
+      tag_ids: tags.iter().map(|tag| tag.id).collect(),
+      language: feature.language.clone(),
+      example_values: row.map(|row| row.values),
     }
   }
 
-  fn expand_scenarios(
-    &self,
-    scenarios: &[gherkin::Scenario],
-    rule: Option<&RuleContext<'_>>,
-    out: &mut Vec<ScenarioExecution>,
-  ) {
-    let parsed = self.parsed;
-    let feature = &parsed.feature;
-    let rule_background = rule.map_or(&[][..], |r| r.background);
-    let describe_prefix: Vec<String> = rule.map_or_default(|r| vec![r.name.to_string()]);
-
-    for scenario in scenarios {
-      let scenario_tag_refs = parsed.tag_lines(scenario.position.line, &scenario.tags);
-      let base_tags: Vec<String> = self
-        .feature_tags
-        .iter()
-        .chain(rule.iter().flat_map(|r| r.tags.iter()))
-        .chain(extract_tags(&scenario.tags).iter())
-        .cloned()
-        .collect();
-      let base_tag_refs: Vec<SourceTag> = self
-        .feature_tag_refs
-        .iter()
-        .chain(rule.iter().flat_map(|r| r.tag_refs.iter()))
-        .chain(scenario_tag_refs.iter())
-        .cloned()
-        .collect();
-
-      let mut steps = self.background.to_vec();
-      steps.extend_from_slice(rule_background);
-
-      if scenario.examples.is_empty() {
-        // Per the Gherkin specification, a Scenario Outline with no Examples
-        // blocks produces zero pickles (skip instead of emitting an unexpanded template).
-        if is_scenario_outline_keyword(&scenario.keyword) {
-          continue;
-        }
-        let mut steps = steps;
-        steps.extend(scenario.steps.iter().map(|s| gherkin_step_to_scenario_step(parsed, s)));
-        let mut source = self.source(rule, scenario);
-        source.tags = base_tag_refs;
-        out.push(ScenarioExecution {
-          feature_name: feature.name.clone(),
-          feature_path: parsed.path.clone(),
-          name: scenario.name.clone(),
-          describe_path: describe_prefix.clone(),
-          tags: base_tags,
-          steps,
-          location: format!("{}:{}", parsed.path.display(), scenario.position.line),
-          example_values: None,
-          source,
-        });
-        continue;
-      }
-
-      // A Scenario Outline is a describe named for the outline, with one
-      // test per Examples row (`playwright-bdd`'s `renderScenarioOutline`).
-      let mut describe = describe_prefix.clone();
-      describe.push(scenario.name.clone());
-      let mut titles = ExamplesTitle::new(parsed, &scenario.name, self.options.examples_title_format.as_deref());
-
-      for example in &scenario.examples {
-        let Some(table) = &example.table else { continue };
-        if table.rows.len() < 2 {
-          continue;
-        }
-        let example_tags = extract_tags(&example.tags);
-        let example_tag_refs = parsed.tag_lines(example.position.line, &example.tags);
-        let row_lines = parsed.table_row_lines(table.position.line, table.rows.len());
-        let headers = &table.rows[0];
-        let title_template = titles.template(example, headers);
-
-        for (row_idx, row) in table.rows[1..].iter().enumerate() {
-          let mut values: FxHashMap<String, String> = FxHashMap::default();
-          for (i, header) in headers.iter().enumerate() {
-            if let Some(value) = row.get(i) {
-              values.insert(header.clone(), value.clone());
-            }
-          }
-
-          let mut row_steps = steps.clone();
-          row_steps.extend(scenario.steps.iter().map(|s| {
-            let mut step = gherkin_step_to_scenario_step(parsed, s);
-            substitute_step_placeholders(&mut step, &values);
-            step
-          }));
-
-          let row_line = row_lines.get(row_idx + 1).copied().unwrap_or(scenario.position.line);
-          let mut source = self.source(rule, scenario);
-          source.scenario_line = row_line;
-          source.tags = base_tag_refs
-            .iter()
-            .cloned()
-            .chain(example_tag_refs.iter().cloned())
-            .collect();
-
-          out.push(ScenarioExecution {
-            feature_name: feature.name.clone(),
-            feature_path: parsed.path.clone(),
-            name: titles.build_with_template(&title_template, headers, row),
-            describe_path: describe.clone(),
-            tags: base_tags.iter().cloned().chain(example_tags.iter().cloned()).collect(),
-            steps: row_steps,
-            location: format!("{}:{}", parsed.path.display(), row_line),
-            example_values: Some(values),
-            source,
-          });
-        }
-      }
+  fn step(&mut self, step: &gherkin::Step, row: Option<&Row<'_>>, kind: &mut Option<KeywordType>) -> ScenarioStep {
+    if step.keyword_type != KeywordType::Conjunction {
+      *kind = Some(step.keyword_type);
     }
-  }
-}
-
-/// Whether `keyword` is a Gherkin `Scenario Outline` / `Scenario Template` keyword
-/// (including localized i18n keywords).
-fn is_scenario_outline_keyword(keyword: &str) -> bool {
-  let kw = keyword.trim();
-  matches!(
-    kw,
-    "Scenario Outline"
-      | "Scenario Template"
-      | "Plan du scénario"
-      | "Plan du Scénario"
-      | "Szenariogrundriss"
-      | "Szenarien"
-      | "Esquema del escenario"
-      | "Esquema de escenario"
-      | "Esquema do Cenário"
-      | "Esquema do Cenario"
-      | "Delineação do Cenário"
-      | "Delineacao do Cenario"
-      | "Schema dello scenario"
-      | "Scenariovoorbeeld"
-      | "Abstract Scenario"
-      | "Szablon scenariusza"
-      | "Структура сценария"
-      | "シナリオアウトライン"
-      | "シナリオテンプレート"
-      | "テンプレ"
-      | "シナリオテンプレ"
-      | "场景大纲"
-      | "剧本大纲"
-      | "場景大綱"
-      | "劇本大綱"
-      | "시나리오 개요"
-      | "مخطط السيناريو"
-  )
-}
-
-fn description(text: Option<&str>) -> String {
-  text.map_or_default(|d| d.trim_end().to_string())
-}
-
-fn gherkin_step_to_scenario_step(parsed: &ParsedFeature, step: &gherkin::Step) -> ScenarioStep {
-  let (docstring, docstring_media_type, docstring_line) = match &step.docstring {
-    Some(raw) => {
-      let (content, media_type, line) = parsed.extract_docstring(step.position.line, raw);
-      (Some(content), media_type, line)
-    },
-    None => (None, None, 0),
-  };
-  ScenarioStep {
-    keyword: step.keyword.clone(),
-    text: step.value.clone(),
-    table: step.table.as_ref().map(crate::feature::table_to_vec),
-    docstring,
-    docstring_media_type,
-    line: step.position.line,
-    docstring_line,
+    let table = step.data_table.as_ref().map(|table| {
+      let rows = table.rows.iter().map(|row| row.values().map(str::to_string).collect());
+      DataTable::new(rows.collect())
+    });
+    let docstring = step.doc_string.as_ref().map(|docstring| StepDocString {
+      content: docstring.content.clone(),
+      media_type: docstring.media_type.clone(),
+      line: docstring.location.line,
+    });
+    let table_line = step.data_table.as_ref().map(|table| table.location.line);
+    let mut expanded = ScenarioStep {
+      keyword: step.keyword.clone(),
+      text: step.text.clone(),
+      kind: Some(kind.unwrap_or(KeywordType::Unknown)),
+      table_first: table_line.is_some_and(|line| docstring.as_ref().is_none_or(|docstring| line < docstring.line)),
+      table,
+      docstring,
+      line: step.location.line,
+      id: self.ids.take(),
+      ast_node_ids: std::iter::once(step.id).chain(row.map(|row| row.row.id)).collect(),
+    };
+    if let Some(row) = row {
+      substitute_step_placeholders(&mut expanded, &row.values);
+    }
+    expanded
   }
 }
 
@@ -557,8 +557,11 @@ fn substitute_step_placeholders(step: &mut ScenarioStep, values: &FxHashMap<Stri
       }
     }
   }
-  if let Some(ds) = &mut step.docstring {
-    *ds = substitute_placeholders(ds, values);
+  if let Some(docstring) = &mut step.docstring {
+    docstring.content = substitute_placeholders(&docstring.content, values);
+    if let Some(media_type) = &mut docstring.media_type {
+      *media_type = substitute_placeholders(media_type, values);
+    }
   }
 }
 
@@ -692,23 +695,29 @@ Feature: DocStrings
     assert_eq!(steps.len(), 3);
 
     // JSON docstring
-    assert_eq!(steps[0].docstring_media_type.as_deref(), Some("json"));
-    assert_eq!(steps[0].docstring.as_deref(), Some("{\n  \"hello\": \"world\"\n}"));
-    assert_eq!(steps[0].docstring_line, 5);
+    assert_eq!(steps[0].docstring.as_ref().unwrap().media_type.as_deref(), Some("json"));
+    assert_eq!(
+      steps[0].docstring.as_ref().unwrap().content,
+      "{\n  \"hello\": \"world\"\n}"
+    );
+    assert_eq!(steps[0].docstring.as_ref().unwrap().line, 5);
     let args = steps[0].cucumber_arguments();
     assert_eq!(args[0]["content_type"], "json");
     assert_eq!(args[0]["line"], 5);
     assert_eq!(args[0]["content"], "{\n  \"hello\": \"world\"\n}");
 
     // XML docstring with backtick fence
-    assert_eq!(steps[1].docstring_media_type.as_deref(), Some("xml"));
-    assert_eq!(steps[1].docstring.as_deref(), Some("<root>\n  <item/>\n</root>"));
-    assert_eq!(steps[1].docstring_line, 11);
+    assert_eq!(steps[1].docstring.as_ref().unwrap().media_type.as_deref(), Some("xml"));
+    assert_eq!(
+      steps[1].docstring.as_ref().unwrap().content,
+      "<root>\n  <item/>\n</root>"
+    );
+    assert_eq!(steps[1].docstring.as_ref().unwrap().line, 11);
     assert_eq!(steps[1].cucumber_arguments()[0]["content_type"], "xml");
 
     // Plain docstring has no content_type key
-    assert_eq!(steps[2].docstring_media_type, None);
-    assert_eq!(steps[2].docstring.as_deref(), Some("line one\n  indented two"));
+    assert_eq!(steps[2].docstring.as_ref().unwrap().media_type, None);
+    assert_eq!(steps[2].docstring.as_ref().unwrap().content, "line one\n  indented two");
     assert!(steps[2].cucumber_arguments()[0].get("content_type").is_none());
   }
 
@@ -730,34 +739,21 @@ Feature: DocStrings
   }
 
   #[test]
-  fn scenario_outline_with_zero_examples_is_skipped() {
+  fn an_outline_without_examples_is_a_scenario_as_it_is_written() {
+    // As in Cucumber, which runs it: its steps then fail for the
+    // placeholders, where leaving it out would hide it.
     let source = "\
 Feature: Empty outline
   Scenario Outline: No examples here
     Given I have <count> items
 
-  Scenario: Concrete scenario
-    Given I have 1 item
+  Scenario Outline: Nor here
+    Given I have <count> items
+    Examples:
 ";
     let set = FeatureSet::parse_text(source).unwrap();
     let scenarios = expand_feature(&set.features[0]);
     assert_eq!(scenarios.len(), 1);
-    assert_eq!(scenarios[0].name, "Concrete scenario");
-  }
-
-  #[test]
-  fn french_scenario_outline_with_zero_examples_is_skipped() {
-    let source = "\
-Fonctionnalité: Plan vide
-  Plan du scénario: Sans table
-    Soit <n> pommes
-
-  Scénario: Actif
-    Soit 1 pomme
-";
-    let set = FeatureSet::parse_text_with_language(source, Some("fr")).unwrap();
-    let scenarios = expand_feature(&set.features[0]);
-    assert_eq!(scenarios.len(), 1);
-    assert_eq!(scenarios[0].name, "Actif");
+    assert_eq!(scenarios[0].steps[0].text, "I have <count> items");
   }
 }

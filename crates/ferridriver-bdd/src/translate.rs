@@ -45,7 +45,12 @@ pub fn translate_features(
 
     let feature_name = feature.feature.name.clone();
     let feature_path = feature.path.display().to_string();
-    let feature_tags = crate::feature::extract_tags(&feature.feature.tags);
+    let feature_tags = feature
+      .feature
+      .tags
+      .iter()
+      .map(|tag| tag.name.clone())
+      .collect::<Vec<_>>();
     let mode = suite_mode_from_tags(scenarios.iter().flat_map(|s| s.tags.iter().map(String::as_str)));
     let mut hooks = suite_hooks(registry, &HookReach::Feature(feature_tags), config);
     hooks.after_each.push(after_scenario_hook());
@@ -747,15 +752,12 @@ mod use_options_tests {
 
   fn scenario_with_tags(tags: &[&str]) -> ScenarioExecution {
     ScenarioExecution {
-      describe_path: Vec::new(),
-      source: crate::scenario::ScenarioSource::default(),
       feature_name: "f".to_string(),
       feature_path: std::path::PathBuf::from("f.feature"),
       name: "s".to_string(),
       tags: tags.iter().map(|t| (*t).to_string()).collect(),
-      steps: Vec::new(),
       location: "f.feature:1".to_string(),
-      example_values: None,
+      ..Default::default()
     }
   }
 

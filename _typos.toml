@@ -10,6 +10,9 @@ extend-exclude = [
   "crates/ferridriver/src/injected/isomorphic/",
   # Diffs against upstream Appium; their hunk headers cut upstream code mid-word
   "crates/ferridriver-install/src/*.patch",
+  # The keywords of 80 languages, and Cucumber's test data
+  "crates/ferridriver-bdd/src/gherkin/dialects.rs",
+  "crates/ferridriver-bdd/tests/gherkin/",
 ]
 
 [default.extend-words]

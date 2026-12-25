@@ -133,6 +133,8 @@ Edit the source, then regenerate:
   way in `crates/ferridriver-annotate/src/injected/`.
 - `site/docs/contributing.md` and `site/docs/changelog.md` from the root
   `CONTRIBUTING.md` and `CHANGELOG.md`: `node site/scripts/sync-root-docs.mjs`.
+- `crates/ferridriver-bdd/src/gherkin/{grammar,dialects}.rs` from Cucumber's
+  `gherkin` repository: `python3 scripts/gherkin.py <checkout>`.
 - `CHANGELOG.md` from Conventional Commits, by git-cliff at release.
 - `Cargo.lock` and `bun.lock` through `cargo update` and `bun install`.
 

@@ -1361,7 +1361,12 @@ impl JsBddSession {
         },
         Ok(m) => {
           world.set_state(CurrentStepTitle(step.text.clone()));
-          let fut = (m.def.handler)(world, m.params, step.table.as_ref(), step.docstring.as_deref());
+          let fut = (m.def.handler)(
+            world,
+            m.params,
+            step.table.as_ref(),
+            step.docstring.as_ref().map(|docstring| docstring.content.as_str()),
+          );
           match fut.await {
             Ok(()) => JsStepStatus::Passed,
             Err(e) if e.is_pending() => JsStepStatus::Pending,
@@ -2315,7 +2320,6 @@ mod tests {
     ScenarioExecution {
       feature_name: "Demo".into(),
       feature_path: PathBuf::from("demo.feature"),
-      describe_path: Vec::new(),
       name: "demo scenario".into(),
       tags: tags.iter().map(|t| (*t).to_string()).collect(),
       steps: steps
@@ -2325,15 +2329,11 @@ mod tests {
           keyword: (*kw).to_string(),
           text: (*text).to_string(),
           line: i + 3,
-          table: None,
-          docstring: None,
-          docstring_line: 0,
-          docstring_media_type: None,
+          ..Default::default()
         })
         .collect(),
       location: "demo.feature:2".into(),
-      example_values: None,
-      source: crate::scenario::ScenarioSource::default(),
+      ..Default::default()
     }
   }
 

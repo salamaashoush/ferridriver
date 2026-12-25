@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use ferridriver_bdd::data_table::DataTable;
-use ferridriver_bdd::scenario::{ScenarioExecution, ScenarioStep};
+use ferridriver_bdd::scenario::{ScenarioExecution, ScenarioStep, StepDocString};
 use rustc_hash::FxHashMap;
 use std::hint::black_box;
 
@@ -27,15 +27,17 @@ fn make_scenario(n: usize) -> ScenarioExecution {
         vec!["Linus".into(), "linus@example.com".into()],
       ])
     });
-    let docstring = (i == 5).then(|| "a multi-line\npayload body\nfor the step".to_string());
+    let docstring = (i == 5).then(|| StepDocString {
+      content: "a multi-line\npayload body\nfor the step".to_string(),
+      ..Default::default()
+    });
     steps.push(ScenarioStep {
-      docstring_line: 0,
-      docstring_media_type: None,
       keyword: "When ".to_string(),
       text: format!("I click the \"submit-button-number-{i}\" control"),
       table,
       docstring,
       line: i + 3,
+      ..Default::default()
     });
   }
 
@@ -43,8 +45,6 @@ fn make_scenario(n: usize) -> ScenarioExecution {
   example_values.insert("count".to_string(), "42".to_string());
 
   ScenarioExecution {
-    describe_path: Vec::new(),
-    source: ferridriver_bdd::scenario::ScenarioSource::default(),
     feature_name: "Checkout flow with a fairly long descriptive name".to_string(),
     feature_path: PathBuf::from("tests/features/checkout.feature"),
     name: "Buy items as a returning customer (Examples: row 3)".to_string(),
@@ -57,6 +57,7 @@ fn make_scenario(n: usize) -> ScenarioExecution {
     steps,
     location: "tests/features/checkout.feature:17".to_string(),
     example_values: Some(example_values),
+    ..Default::default()
   }
 }
 

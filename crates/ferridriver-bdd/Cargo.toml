@@ -31,7 +31,6 @@ tracing = { workspace = true }
 anyhow = { workspace = true }
 regex = { workspace = true }
 
-gherkin = "0.16"
 cucumber-expressions = { version = "0.5", features = ["into-regex"] }
 inventory = "0.3"
 rustc-hash = "2"

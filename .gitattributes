@@ -1,0 +1,2 @@
+# Some of these files end their lines as on Windows, which is what they test
+crates/ferridriver-bdd/tests/gherkin/** -text
