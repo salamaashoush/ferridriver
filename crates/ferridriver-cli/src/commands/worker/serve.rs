@@ -187,15 +187,12 @@ where
     };
 
     if !authenticated {
-      let authorized = if cmd.verb == VERB_AUTH {
-        serde_json::from_value::<AuthArgs>(cmd.args.clone()).is_ok_and(|auth| {
+      let authorized = cmd.verb == VERB_AUTH
+        && serde_json::from_value::<AuthArgs>(cmd.args.clone()).is_ok_and(|auth| {
           required_token
             .as_deref()
             .is_some_and(|expected| constant_time_eq(auth.token.as_bytes(), expected.as_bytes()))
-        })
-      } else {
-        false
-      };
+        });
       if authorized {
         authenticated = true;
         let _ = tx

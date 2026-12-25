@@ -416,28 +416,6 @@ pub const CONTRIBUTION_POINTS: &[&str] = &[
   "bindSteps",
 ];
 
-#[cfg(test)]
-mod contribution_point_tests {
-  use super::CONTRIBUTION_POINTS;
-  use crate::bindings::bdd::{CUCUMBER_HOOKS, STEP_REGISTRARS};
-
-  /// The two lists the installers loop over cannot drift out of the
-  /// documented set, because this fails the moment one grows.
-  #[test]
-  fn every_step_registrar_and_hook_is_a_contribution_point() {
-    let missing: Vec<&str> = STEP_REGISTRARS
-      .iter()
-      .map(|(name, _)| *name)
-      .chain(CUCUMBER_HOOKS.iter().copied())
-      .filter(|name| !CONTRIBUTION_POINTS.contains(name))
-      .collect();
-    assert!(
-      missing.is_empty(),
-      "installed as globals but absent from CONTRIBUTION_POINTS (so undocumented, and unchecked): {missing:?}"
-    );
-  }
-}
-
 /// Log target every extension event carries, so an operator can filter
 /// exactly these (`RUST_LOG=ferridriver::extension=debug`) without
 /// turning on the rest of the engine.
@@ -1033,4 +1011,26 @@ pub async fn invoke_tool_by_name(
 
 fn convert_caught(ctx: &Ctx<'_>, e: rquickjs::Error, name: &str) -> ScriptError {
   crate::engine::caught_to_script_error(rquickjs::CaughtError::from_error(ctx, e), name)
+}
+
+#[cfg(test)]
+mod contribution_point_tests {
+  use super::CONTRIBUTION_POINTS;
+  use crate::bindings::bdd::{CUCUMBER_HOOKS, STEP_REGISTRARS};
+
+  /// The two lists the installers loop over cannot drift out of the
+  /// documented set, because this fails the moment one grows.
+  #[test]
+  fn every_step_registrar_and_hook_is_a_contribution_point() {
+    let missing: Vec<&str> = STEP_REGISTRARS
+      .iter()
+      .map(|(name, _)| *name)
+      .chain(CUCUMBER_HOOKS.iter().copied())
+      .filter(|name| !CONTRIBUTION_POINTS.contains(name))
+      .collect();
+    assert!(
+      missing.is_empty(),
+      "installed as globals but absent from CONTRIBUTION_POINTS (so undocumented, and unchecked): {missing:?}"
+    );
+  }
 }

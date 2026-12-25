@@ -106,6 +106,13 @@ lint-linux:
   cargo-zigbuild clippy --workspace --all-targets --exclude bdd-example \
     --target x86_64-unknown-linux-gnu --target-dir target/linux-lint -- -D warnings
 
+# What only a Windows build compiles, but for the two crates whose allocator
+# zig cannot build.
+lint-windows:
+  cargo-zigbuild clippy --workspace --all-targets --exclude bdd-example \
+    --exclude ferridriver-cli --exclude ferridriver-node --exclude ferridriver-gate \
+    --target x86_64-pc-windows-gnu --target-dir target/windows-lint -- -D warnings
+
 # The library with each browser alone beside Chromium. The workspace has them
 # all on, so nothing else notices code that needs one left out.
 lint-browsers:

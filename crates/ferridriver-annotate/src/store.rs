@@ -956,26 +956,7 @@ fn remove_all_event_descriptors_for_pid_in(dir: &Path, pid: u32) {
 }
 
 fn pid_is_alive(pid: u32) -> bool {
-  if pid == 0 {
-    return false;
-  }
-  #[cfg(unix)]
-  {
-    let Ok(raw) = i32::try_from(pid) else {
-      return false;
-    };
-    let Some(pid) = rustix::process::Pid::from_raw(raw) else {
-      return false;
-    };
-    matches!(
-      rustix::process::test_kill_process(pid),
-      Ok(()) | Err(rustix::io::Errno::PERM)
-    )
-  }
-  #[cfg(not(unix))]
-  {
-    ferridriver_process::process_is_live(pid)
-  }
+  pid != 0 && ferridriver_process::process::process_is_live(pid)
 }
 
 fn acknowledge(batch: &mut AnnotationBatch) {

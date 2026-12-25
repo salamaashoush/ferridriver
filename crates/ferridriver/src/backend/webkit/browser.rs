@@ -364,7 +364,7 @@ impl WebKitBrowser {
     // The launch-minted default context is "default" at the state layer,
     // and so is a kept profile's; popups in it carry no context id upward.
     let own = self.inner.default_context.as_deref();
-    let own = own.or(self.inner.profile_context.get().map(String::as_str));
+    let own = own.or_else(|| self.inner.profile_context.get().map(String::as_str));
     let browser_context_id = context_id.filter(|id| Some(id.as_str()) != own);
     async move {
       match attach.await {
