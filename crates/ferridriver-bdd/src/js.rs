@@ -1573,9 +1573,8 @@ fn js_step_handler(vm: VmHandle, idx: usize, bundle: Arc<CompiledBundle>) -> Ste
 
 fn step_param_to_jsarg(p: &StepParam) -> JsArg {
   match p {
-    StepParam::String(s) | StepParam::Word(s) | StepParam::BigInt(s) | StepParam::BigDecimal(s) => {
-      JsArg::Str(s.clone())
-    },
+    StepParam::BigInt(digits) => JsArg::BigInt(digits.clone()),
+    StepParam::String(s) | StepParam::Word(s) | StepParam::BigDecimal(s) => JsArg::Str(s.clone()),
     StepParam::Int(i) => JsArg::Int(*i),
     StepParam::Float(f) => JsArg::Float(*f),
     StepParam::Custom {
@@ -2460,7 +2459,7 @@ mod tests {
   fn step_param_to_jsarg_preserves_bigint_bigdecimal_and_multi_group_custom() {
     assert!(matches!(
       step_param_to_jsarg(&StepParam::BigInt("999999999999999999999".into())),
-      JsArg::Str(ref s) if s == "999999999999999999999"
+      JsArg::BigInt(ref s) if s == "999999999999999999999"
     ));
     assert!(matches!(
       step_param_to_jsarg(&StepParam::BigDecimal("123.4567890123456789".into())),

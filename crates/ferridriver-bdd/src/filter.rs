@@ -1,6 +1,4 @@
 //! Tag expression parser and evaluator, grep filtering.
-//!
-//! Supports: `@tag`, `not @tag`, `@a and @b`, `@a or @b`, `(@a or @b) and not @c`.
 
 use ferridriver::FerriError;
 use ferridriver::error::Result;
@@ -11,7 +9,8 @@ fn invalid(reason: impl Into<String>) -> FerriError {
   FerriError::invalid_argument("tag-expression", reason)
 }
 
-/// AST for tag filter expressions.
+/// A Cucumber tag expression: tags joined by `and`, `or`, `not` and
+/// parentheses, with `\` before a space, a parenthesis or a `\` of a tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TagExpression {
   /// Matches every scenario (returned for an empty or whitespace-only expression).
@@ -27,35 +26,17 @@ pub enum TagExpression {
 }
 
 impl TagExpression {
-  /// Parse a tag expression string.
-  ///
-  /// Empty or whitespace-only input produces [`TagExpression::Always`].
-  /// Tag names accept any non-whitespace character except unescaped `(` and `)`,
-  /// with `\` escaping `(`, `)`, space, or `\` (matching `@cucumber/tag-expressions`).
-  ///
-  /// Grammar:
-  /// ```text
-  /// expr     = "" | or_expr
-  /// or_expr  = and_expr ("or" and_expr)*
-  /// and_expr = not_expr ("and" not_expr)*
-  /// not_expr = "not" not_expr | atom
-  /// atom     = "@" TAG_CHARS | "(" expr ")"
-  /// ```
+  /// Parse a tag expression, as `@cucumber/tag-expressions` does.
   ///
   /// # Errors
   ///
-  /// When `input` does not follow the grammar above.
+  /// When `input` is no tag expression, in the words of Cucumber.
   pub fn parse(input: &str) -> Result<Self> {
-    let tokens = tokenize(input)?;
-    if tokens.is_empty() {
-      return Ok(Self::Always);
-    }
-    let mut pos = 0;
-    let result = parse_or(&tokens, &mut pos)?;
-    if pos < tokens.len() {
-      return Err(invalid(format!("unexpected token: {:?}", tokens[pos])));
-    }
-    Ok(result)
+    read(input).map_err(|problem| {
+      invalid(format!(
+        "Tag expression \"{input}\" could not be parsed because of syntax error: {problem}"
+      ))
+    })
   }
 
   /// Evaluate the expression against a set of tags.
@@ -71,133 +52,129 @@ impl TagExpression {
   }
 }
 
-// ── Tokenizer ──
-
-#[derive(Debug, Clone, PartialEq)]
-enum Token {
-  Tag(String),
-  And,
-  Or,
-  Not,
-  LParen,
-  RParen,
+impl std::fmt::Display for TagExpression {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::Always => Ok(()),
+      Self::Tag(tag) => {
+        for c in tag.chars() {
+          if matches!(c, '\\' | '(' | ')') || c.is_whitespace() {
+            f.write_str("\\")?;
+          }
+          write!(f, "{c}")?;
+        }
+        Ok(())
+      },
+      // The others have parentheses of their own.
+      Self::Not(inner) if matches!(**inner, Self::And(..) | Self::Or(..)) => write!(f, "not {inner}"),
+      Self::Not(inner) => write!(f, "not ( {inner} )"),
+      Self::And(a, b) => write!(f, "( {a} and {b} )"),
+      Self::Or(a, b) => write!(f, "( {a} or {b} )"),
+    }
+  }
 }
 
-fn tokenize(input: &str) -> Result<Vec<Token>> {
-  let mut tokens = Vec::new();
-  let mut chars = input.chars().peekable();
-
-  while let Some(&c) = chars.peek() {
+/// The words of an expression, with a parenthesis a word of its own.
+fn words(input: &str) -> std::result::Result<Vec<String>, String> {
+  let mut words = Vec::new();
+  let mut word = String::new();
+  let mut chars = input.chars();
+  while let Some(c) = chars.next() {
     match c {
-      c if c.is_whitespace() => {
-        chars.next();
+      // Kept with its `\`, which tells it from a word of the grammar.
+      '\\' => match chars.next() {
+        Some(escaped) if matches!(escaped, '(' | ')' | '\\') || escaped.is_whitespace() => word.extend(['\\', escaped]),
+        Some(other) => return Err(format!("Illegal escape before \"{other}\".")),
+        // Cucumber passes over one at the end.
+        None => {},
       },
-      '(' => {
-        tokens.push(Token::LParen);
-        chars.next();
+      '(' | ')' => {
+        words.extend((!word.is_empty()).then(|| std::mem::take(&mut word)));
+        words.push(c.to_string());
       },
-      ')' => {
-        tokens.push(Token::RParen);
-        chars.next();
-      },
-      '@' => {
-        chars.next();
-        let mut name = String::new();
-        while let Some(&nc) = chars.peek() {
-          if nc == '\\' {
-            chars.next();
-            let Some(escaped) = chars.next() else {
-              return Err(invalid("trailing backslash in tag name"));
-            };
-            name.push(escaped);
-          } else if nc.is_whitespace() || nc == '(' || nc == ')' {
-            break;
-          } else {
-            name.push(nc);
-            chars.next();
-          }
+      _ if c.is_whitespace() => words.extend((!word.is_empty()).then(|| std::mem::take(&mut word))),
+      _ => word.push(c),
+    }
+  }
+  words.extend((!word.is_empty()).then_some(word));
+  Ok(words)
+}
+
+fn unescaped(word: &str) -> String {
+  let mut chars = word.chars();
+  let mut text = String::with_capacity(word.len());
+  while let Some(c) = chars.next() {
+    text.push(if c == '\\' { chars.next().unwrap_or(c) } else { c });
+  }
+  text
+}
+
+fn precedence(operator: &str) -> u8 {
+  match operator {
+    "or" => 0,
+    "and" => 1,
+    "not" => 2,
+    _ => 3,
+  }
+}
+
+/// Two stacks, as in Cucumber: what is wrong is told of where it is.
+fn read(input: &str) -> std::result::Result<TagExpression, String> {
+  let words = words(input)?;
+  if words.is_empty() {
+    return Ok(TagExpression::Always);
+  }
+  let mut read: Vec<TagExpression> = Vec::new();
+  let mut operators: Vec<String> = Vec::new();
+  let mut operand_next = true;
+  for word in words {
+    let needs_operand = !matches!(word.as_str(), "and" | "or" | ")");
+    if needs_operand != operand_next {
+      let expected = if operand_next { "operand" } else { "operator" };
+      return Err(format!("Expected {expected}."));
+    }
+    match word.as_str() {
+      "not" | "(" => operators.push(word),
+      "and" | "or" => {
+        while let Some(last) = operators.pop_if(|last| last != "(" && precedence(&word) <= precedence(last)) {
+          join(&last, &mut read)?;
         }
-        if name.is_empty() {
-          return Err(invalid("expected tag name after '@'"));
+        operators.push(word);
+        operand_next = true;
+      },
+      ")" => loop {
+        match operators.pop() {
+          Some(open) if open == "(" => break,
+          Some(operator) => join(&operator, &mut read)?,
+          None => return Err("Unmatched ).".to_string()),
         }
-        tokens.push(Token::Tag(format!("@{name}")));
       },
       _ => {
-        let mut word = String::new();
-        while let Some(&nc) = chars.peek() {
-          if nc.is_whitespace() || nc == '(' || nc == ')' {
-            break;
-          }
-          word.push(nc);
-          chars.next();
-        }
-        match word.as_str() {
-          "and" => tokens.push(Token::And),
-          "or" => tokens.push(Token::Or),
-          "not" => tokens.push(Token::Not),
-          "" => return Err(invalid(format!("unexpected character: '{c}'"))),
-          _ => return Err(invalid(format!("unexpected word: '{word}'"))),
-        }
+        read.push(TagExpression::Tag(unescaped(&word)));
+        operand_next = false;
       },
     }
   }
-
-  Ok(tokens)
+  while let Some(operator) = operators.pop() {
+    if operator == "(" {
+      return Err("Unmatched (.".to_string());
+    }
+    join(&operator, &mut read)?;
+  }
+  read.pop().ok_or_else(|| "Expected operand.".to_string())
 }
 
-// ── Recursive descent parser ──
-
-fn parse_or(tokens: &[Token], pos: &mut usize) -> Result<TagExpression> {
-  let mut left = parse_and(tokens, pos)?;
-  while *pos < tokens.len() && tokens[*pos] == Token::Or {
-    *pos += 1;
-    let right = parse_and(tokens, pos)?;
-    left = TagExpression::Or(Box::new(left), Box::new(right));
-  }
-  Ok(left)
-}
-
-fn parse_and(tokens: &[Token], pos: &mut usize) -> Result<TagExpression> {
-  let mut left = parse_not(tokens, pos)?;
-  while *pos < tokens.len() && tokens[*pos] == Token::And {
-    *pos += 1;
-    let right = parse_not(tokens, pos)?;
-    left = TagExpression::And(Box::new(left), Box::new(right));
-  }
-  Ok(left)
-}
-
-fn parse_not(tokens: &[Token], pos: &mut usize) -> Result<TagExpression> {
-  if *pos < tokens.len() && tokens[*pos] == Token::Not {
-    *pos += 1;
-    let inner = parse_not(tokens, pos)?;
-    return Ok(TagExpression::Not(Box::new(inner)));
-  }
-  parse_atom(tokens, pos)
-}
-
-fn parse_atom(tokens: &[Token], pos: &mut usize) -> Result<TagExpression> {
-  if *pos >= tokens.len() {
-    return Err(invalid("unexpected end of expression"));
-  }
-
-  match &tokens[*pos] {
-    Token::Tag(name) => {
-      let result = TagExpression::Tag(name.clone());
-      *pos += 1;
-      Ok(result)
-    },
-    Token::LParen => {
-      *pos += 1;
-      let inner = parse_or(tokens, pos)?;
-      if *pos >= tokens.len() || tokens[*pos] != Token::RParen {
-        return Err(invalid("expected closing ')'"));
-      }
-      *pos += 1;
-      Ok(inner)
-    },
-    other => Err(invalid(format!("unexpected token: {other:?}"))),
-  }
+/// Give `operator` what was read last.
+fn join(operator: &str, read: &mut Vec<TagExpression>) -> std::result::Result<(), String> {
+  let mut operand = || read.pop().map(Box::new).ok_or_else(|| "Expected operand.".to_string());
+  let last = operand()?;
+  let joined = match operator {
+    "not" => TagExpression::Not(last),
+    "and" => TagExpression::And(operand()?, last),
+    _ => TagExpression::Or(operand()?, last),
+  };
+  read.push(joined);
+  Ok(())
 }
 
 // ── Scenario filtering ──
@@ -309,6 +286,7 @@ mod tests {
     ]));
     assert!(!expr.matches(&["@use(locale=de-DE)".to_string()]));
 
-    assert!(TagExpression::parse(r"@dangling\").is_err());
+    let dangling = TagExpression::parse(r"@dangling\").unwrap();
+    assert!(dangling.matches(&["@dangling".to_string()]));
   }
 }

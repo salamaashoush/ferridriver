@@ -62,7 +62,7 @@ impl ParameterTypeRegistry {
   ///
   /// When the name is a built-in parameter type or is already registered.
   pub fn register(&mut self, param_type: CustomParamType) -> ferridriver::error::Result<()> {
-    if crate::expression::BUILTIN_PARAM_TYPES.contains(&param_type.name.as_str()) {
+    if crate::expression::is_builtin_param_type(&param_type.name) {
       return Err(ferridriver::FerriError::invalid_argument(
         "parameter-type",
         format!(

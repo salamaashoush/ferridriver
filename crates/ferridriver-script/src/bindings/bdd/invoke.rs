@@ -62,6 +62,8 @@ pub enum JsArg {
   Str(String),
   Int(i64),
   Float(f64),
+  /// The digits of a `BigInt`.
+  BigInt(String),
   /// A custom cucumber-expression parameter. If its parameter type was
   /// defined with a `transformer`, that JS fn runs with `this = world` and
   /// all captured `groups` at step invocation and the result is passed to the
@@ -215,6 +217,11 @@ pub async fn invoke_step(
         JsArg::Str(s) => args.push_arg(s.as_str()).map_err(map_err)?,
         JsArg::Int(i) => args.push_arg(*i).map_err(map_err)?,
         JsArg::Float(f) => args.push_arg(*f).map_err(map_err)?,
+        JsArg::BigInt(digits) => {
+          let big: Function<'_> = ctx.globals().get("BigInt").map_err(map_err)?;
+          let big: Value<'_> = big.call((digits.as_str(),)).map_err(map_err)?;
+          args.push_arg(big).map_err(map_err)?;
+        },
         JsArg::Custom { type_name, groups } => {
           push_custom_arg(&ctx, &world_obj, &mut args, type_name, groups, &source).await?;
         },

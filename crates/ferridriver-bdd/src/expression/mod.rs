@@ -1,49 +1,46 @@
-//! Cucumber expression compiler: converts cucumber expressions to regex with typed parameters.
-//!
-//! Patterns like `"I have {int} item(s) in my cart"` are parsed into the
-//! cucumber-expressions AST and expanded into a regex from that AST. Custom
-//! parameter types are substituted during expansion (through the crate's
-//! `ParametersProvider`), never by splicing their regex into the expression
-//! source — a spliced `red|green|blue` re-parses as an optional group and
-//! silently compiles into something that matches nothing.
+//! Cucumber expression compiler: converts cucumber expressions to regex with
+//! typed parameters.
 
-use cucumber_expressions::expand::{IntoRegexCharIter, ParameterError, ParametersProvider};
-use cucumber_expressions::{Expression, Spanned};
+mod syntax;
+
+use std::fmt::Write as _;
+
 use ferridriver::FerriError;
 use ferridriver::error::Result;
 use regex::Regex;
 
 use crate::param_type::ParameterTypeRegistry;
 use crate::step::StepParam;
+use syntax::{Node, Part, Problem};
 
 fn invalid_expr(reason: impl Into<String>) -> FerriError {
   FerriError::invalid_argument("cucumber-expression", reason)
 }
 
-/// Built-in Cucumber expression parameter names.
-pub const BUILTIN_PARAM_TYPES: [&str; 7] = ["", "int", "float", "bigint", "bigdecimal", "word", "string"];
+const INTEGER: &str = "-?[0-9]+";
+const FLOAT: &str = r"[-+]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:E[+-]?[0-9]+)?";
+const STRING: &str = r#""([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'"#;
 
-/// Custom parameter types, resolved during AST expansion.
-///
-/// Built-in names handled natively by `cucumber-expressions` resolve to `None`
-/// so the expander keeps its own definitions. `{bigint}` and `{bigdecimal}` are
-/// provided here as built-in regexes so they cannot be shadowed by user types.
-#[derive(Clone, Copy)]
-struct RegistryParameters<'r>(&'r ParameterTypeRegistry);
+/// The parameter types every expression has, after Cucumber's
+/// `defineDefaultParameterTypes.ts`.
+const BUILTIN_PARAM_TYPES: [(&str, &str, ParamType); 11] = [
+  ("", ".*", ParamType::Anonymous),
+  ("int", INTEGER, ParamType::Int),
+  ("float", FLOAT, ParamType::Float),
+  ("word", r"[^\s]+", ParamType::Word),
+  ("string", STRING, ParamType::String),
+  ("double", FLOAT, ParamType::Float),
+  ("bigdecimal", FLOAT, ParamType::BigDecimal),
+  ("byte", INTEGER, ParamType::Int),
+  ("short", INTEGER, ParamType::Int),
+  ("long", INTEGER, ParamType::Int),
+  ("biginteger", INTEGER, ParamType::BigInt),
+];
 
-impl<'r, 's> ParametersProvider<Spanned<'s>> for RegistryParameters<'r> {
-  type Item = char;
-  type Value = &'r str;
-
-  fn get(&self, input: &Spanned<'s>) -> Option<Self::Value> {
-    let name: &str = input.fragment();
-    match name {
-      "" | "int" | "float" | "word" | "string" => None,
-      "bigint" => Some(r"-?\d+"),
-      "bigdecimal" => Some(r"-?\d+(?:\.\d+)?"),
-      _ => self.0.find(name).map(|custom| custom.regex.as_str()),
-    }
-  }
+/// Whether every expression has a parameter type of this name.
+#[must_use]
+pub fn is_builtin_param_type(name: &str) -> bool {
+  BUILTIN_PARAM_TYPES.iter().any(|(builtin, ..)| *builtin == name)
 }
 
 /// Parameter type expected from a cucumber expression capture group.
@@ -63,19 +60,17 @@ pub enum ParamType {
 
 /// Where a parameter's value lives in the compiled regex.
 ///
-/// A parameter expands either to one positional group, or — when its matcher
-/// carries capture groups of its own — to a run of pre-resolved integer group
-/// indices (corresponding to the `__{id}_{n}` groups emitted by the expander).
-/// `{string}` is the built-in case of the latter (index 0 for the double-quoted
-/// variant, index 1 for the single-quoted one).
+/// The group of the parameter as a whole, or those within it when its type has
+/// some. `{string}` is the built-in case of the latter (index 0 for the
+/// double-quoted variant, index 1 for the single-quoted one).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParamSlot {
   Positional(usize),
   Groups(Vec<usize>),
 }
 
-/// A parameter with its type, the unique ID assigned by the parser, and the
-/// capture groups it owns in the compiled regex.
+/// A parameter with its type, its place among the parameters, and the capture
+/// groups it owns in the compiled regex.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParamInfo {
   pub ty: ParamType,
@@ -125,110 +120,144 @@ pub fn compile(expression: &str) -> Result<CompiledExpression> {
 /// When the expression does not parse, names a parameter type neither built in nor in
 /// `custom_types`, or expands to a regex that does not compile.
 pub fn compile_with_custom(expression: &str, custom_types: &ParameterTypeRegistry) -> Result<CompiledExpression> {
-  let parsed = Expression::parse(expression)
-    .map_err(|e| invalid_expr(format!("invalid cucumber expression \"{expression}\": {e}")))?;
-
-  let declared: Vec<(ParamType, usize)> = parsed
-    .iter()
-    .filter_map(|single| match single {
-      cucumber_expressions::SingleExpression::Parameter(p) => Some((param_type_of(p.input.fragment()), p.id)),
-      // Alternations, optionals and text don't produce capture groups.
-      _ => None,
-    })
-    .collect();
-
-  let pattern = parsed
-    .with_parameters(RegistryParameters(custom_types))
-    .into_regex_char_iter()
-    .collect::<std::result::Result<String, ParameterError<Spanned<'_>>>>()
-    .map_err(|e| match e {
-      ParameterError::NotFound(name) => invalid_expr(format!(
-        "undefined parameter type {{{name}}} in cucumber expression \"{expression}\"; \
-         register it with defineParameterType before the step that uses it"
-      )),
-      ParameterError::RenameRegexGroup { parameter, re, err } => invalid_expr(format!(
-        "parameter type {{{parameter}}} in cucumber expression \"{expression}\" has an invalid regex \"{re}\": {err}"
-      )),
-    })?;
-
-  let regex = Regex::new(&pattern).map_err(|e| {
+  let mut compiler = Compiler {
+    custom_types,
+    pattern: "^".to_string(),
+    groups: 0,
+    param_infos: Vec::new(),
+  };
+  syntax::parse(expression)
+    .and_then(|nodes| compiler.all(&nodes))
+    .map_err(|problem| invalid_expr(problem.point_at(expression)))?;
+  compiler.pattern.push('$');
+  let regex = Regex::new(&compiler.pattern).map_err(|e| {
     invalid_expr(format!(
-      "cucumber expression \"{expression}\" compiled to an \
-       invalid regex \"{pattern}\": {e}"
+      "cucumber expression \"{expression}\" compiled to an invalid regex \"{}\": {e}",
+      compiler.pattern
     ))
   })?;
-
-  let param_infos = assign_slots(expression, &regex, declared)?;
-  let param_types: Vec<ParamType> = param_infos.iter().map(|p| p.ty.clone()).collect();
-
   Ok(CompiledExpression {
     regex,
-    param_types,
-    param_infos,
+    param_types: compiler.param_infos.iter().map(|param| param.ty.clone()).collect(),
+    param_infos: compiler.param_infos,
   })
 }
 
-fn param_type_of(name: &str) -> ParamType {
-  match name {
-    "string" => ParamType::String,
-    "int" => ParamType::Int,
-    "float" => ParamType::Float,
-    "bigint" => ParamType::BigInt,
-    "bigdecimal" => ParamType::BigDecimal,
-    "word" => ParamType::Word,
-    "" => ParamType::Anonymous,
-    other => ParamType::Custom(other.to_string()),
+/// Writes the regex of an expression, after Cucumber's `CucumberExpression.ts`.
+struct Compiler<'r> {
+  custom_types: &'r ParameterTypeRegistry,
+  pattern: String,
+  /// The capture groups so far.
+  groups: usize,
+  param_infos: Vec<ParamInfo>,
+}
+
+impl Compiler<'_> {
+  fn all(&mut self, nodes: &[Node]) -> std::result::Result<(), Problem> {
+    nodes.iter().try_for_each(|node| self.node(node))
+  }
+
+  fn node(&mut self, node: &Node) -> std::result::Result<(), Problem> {
+    match &node.part {
+      Part::Text(text) => self.pattern += &regex::escape(text),
+      Part::Optional(nodes) => {
+        check_optional(node, nodes)?;
+        self.pattern += "(?:";
+        self.all(nodes)?;
+        self.pattern += ")?";
+      },
+      Part::Alternation(alternatives) => {
+        for (nodes, span) in alternatives {
+          if nodes.is_empty() {
+            return Err(Problem::new(
+              *span,
+              "Alternative may not be empty",
+              "If you did not mean to use an alternative you can use '\\/' to escape the '/'",
+            ));
+          }
+          if !has_text(nodes) {
+            return Err(Problem::new(
+              *span,
+              "An alternative may not exclusively contain optionals",
+              "If you did not mean to use an optional you can use '\\(' to escape the '('",
+            ));
+          }
+        }
+        for (at, (nodes, _)) in alternatives.iter().enumerate() {
+          self.pattern += if at == 0 { "(?:" } else { "|" };
+          self.all(nodes)?;
+        }
+        self.pattern.push(')');
+      },
+      Part::Parameter(name) => self.parameter(name, node)?,
+    }
+    Ok(())
+  }
+
+  fn parameter(&mut self, name: &str, node: &Node) -> std::result::Result<(), Problem> {
+    let builtin = BUILTIN_PARAM_TYPES.iter().find(|(builtin, ..)| *builtin == name);
+    let (regex, ty) = match (builtin, self.custom_types.find(name)) {
+      (Some((_, regex, ty)), _) => (*regex, ty.clone()),
+      (None, Some(custom)) => (custom.regex.as_str(), ParamType::Custom(name.to_string())),
+      (None, None) => {
+        return Err(Problem::new(
+          node.span,
+          format!("Undefined parameter type '{name}'"),
+          format!("Please register a ParameterType for '{name}'"),
+        ));
+      },
+    };
+    let within = Regex::new(regex).map_err(|error| {
+      Problem::new(
+        node.span,
+        format!("The regular expression of '{name}' is not valid: {error}"),
+        "Please correct the ParameterType",
+      )
+    })?;
+    let within = within.captures_len() - 1;
+    let whole = self.groups + 1;
+    self.groups = whole + within;
+    let slot = if within == 0 {
+      ParamSlot::Positional(whole)
+    } else {
+      ParamSlot::Groups((whole + 1..=self.groups).collect())
+    };
+    let id = self.param_infos.len();
+    self.param_infos.push(ParamInfo { ty, id, slot });
+    let _ = write!(self.pattern, "({regex})");
+    Ok(())
   }
 }
 
-/// Map every declared parameter onto the capture group indices the expander
-/// emitted for it, in order. A parameter owns either a run of `__{id}_{n}`
-/// groups (pre-resolved to integer indices) or exactly one unnamed positional
-/// group; anything else means the expansion and the AST walk disagree, which
-/// is a hard error rather than a silently shifted parameter list.
-fn assign_slots(expression: &str, regex: &Regex, declared: Vec<(ParamType, usize)>) -> Result<Vec<ParamInfo>> {
-  let names: Vec<Option<&str>> = regex.capture_names().collect();
-  let mut infos = Vec::with_capacity(declared.len());
-  let mut group = 1_usize;
+fn has_text(nodes: &[Node]) -> bool {
+  nodes.iter().any(|node| matches!(node.part, Part::Text(_)))
+}
 
-  for (ty, id) in declared {
-    let prefix = format!("__{id}_");
-    let mut own_groups = Vec::new();
-    while let Some(Some(name)) = names.get(group) {
-      if !name.starts_with(&prefix) {
-        break;
-      }
-      own_groups.push(group);
-      group += 1;
-    }
-
-    let slot = if own_groups.is_empty() {
-      match names.get(group) {
-        Some(None) => {
-          let at = group;
-          group += 1;
-          ParamSlot::Positional(at)
-        },
-        Some(Some(other)) => {
-          return Err(invalid_expr(format!(
-            "cucumber expression \"{expression}\" expanded parameter #{id} onto capture group \"{other}\", \
-             which belongs to another parameter"
-          )));
-        },
-        None => {
-          return Err(invalid_expr(format!(
-            "cucumber expression \"{expression}\" expanded parameter #{id} onto no capture group"
-          )));
-        },
-      }
-    } else {
-      ParamSlot::Groups(own_groups)
-    };
-
-    infos.push(ParamInfo { ty, id, slot });
+fn check_optional(optional: &Node, nodes: &[Node]) -> std::result::Result<(), Problem> {
+  let first = |is: fn(&Part) -> bool| nodes.iter().find(|node| is(&node.part));
+  if let Some(parameter) = first(|part| matches!(part, Part::Parameter(_))) {
+    return Err(Problem::new(
+      parameter.span,
+      "An optional may not contain a parameter type",
+      "If you did not mean to use an parameter type you can use '\\{' to escape the '{'",
+    ));
   }
-
-  Ok(infos)
+  if let Some(within) = first(|part| matches!(part, Part::Optional(_))) {
+    return Err(Problem::new(
+      within.span,
+      "An optional may not contain an other optional",
+      "If you did not mean to use an optional type you can use '\\(' to escape the '('. For more complicated \
+       expressions consider using a regular expression instead.",
+    ));
+  }
+  if has_text(nodes) {
+    return Ok(());
+  }
+  Err(Problem::new(
+    optional.span,
+    "An optional must contain some text",
+    "If you did not mean to use an optional you can use '\\(' to escape the '('",
+  ))
 }
 
 /// Extract typed parameters from regex captures using the expected param types.
@@ -560,7 +589,7 @@ mod tests {
 
   #[test]
   fn builtin_bigint_and_bigdecimal_params() {
-    let expr = compile("balance is {bigint} with rate {bigdecimal}").unwrap();
+    let expr = compile("balance is {biginteger} with rate {bigdecimal}").unwrap();
     assert_eq!(expr.param_types, vec![ParamType::BigInt, ParamType::BigDecimal]);
     assert_eq!(
       param_of(&expr, "balance is -99999999999999999999999999 with rate 12345.67890"),
@@ -610,7 +639,7 @@ mod tests {
   #[test]
   fn builtin_and_duplicate_names_are_rejected_at_registration() {
     let mut reg = ParameterTypeRegistry::new();
-    for builtin_name in ["int", "bigint", "bigdecimal"] {
+    for builtin_name in ["int", "biginteger", "bigdecimal"] {
       let builtin = reg
         .register(crate::param_type::CustomParamType::new(builtin_name, "one|two"))
         .unwrap_err()
@@ -631,7 +660,7 @@ mod tests {
   #[test]
   fn unknown_parameter_type_is_a_compile_error() {
     let err = compile("I pick {color} paint").unwrap_err().to_string();
-    assert!(err.contains("undefined parameter type {color}"), "got: {err}");
+    assert!(err.contains("Undefined parameter type 'color'"), "got: {err}");
   }
 
   #[test]

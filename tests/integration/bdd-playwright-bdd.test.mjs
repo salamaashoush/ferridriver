@@ -242,10 +242,10 @@ Given(/^a case-insensitive (hello) greeting$/i, function (this: CustomWorld, wor
 });
 
 Given(
-  'coordinates {coords} with big {bigint} and decimal {bigdecimal}',
-  function (coords: { x: number; y: number }, big: string, dec: string) {
+  'coordinates {coords} with big {biginteger} and decimal {bigdecimal}',
+  function (coords: { x: number; y: number }, big: bigint, dec: string) {
     expect(coords).toEqual({ x: 12, y: 34 });
-    expect(big).toBe('9007199254740993');
+    expect(big === 9007199254740993n).toBe(true);
     expect(dec).toBe('19.95');
   },
 );

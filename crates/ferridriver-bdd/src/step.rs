@@ -41,7 +41,7 @@ pub enum StepParam {
   String(String),
   Int(i64),
   Float(f64),
-  /// Arbitrary-precision integer matched by `{bigint}` (preserved as decimal text).
+  /// Arbitrary-precision integer matched by `{biginteger}` (preserved as decimal text).
   BigInt(String),
   /// Arbitrary-precision decimal matched by `{bigdecimal}` (preserved as decimal text).
   BigDecimal(String),

@@ -296,9 +296,9 @@ Built-in Cucumber Expression parameter types:
 | Placeholder | Matches | JS / TS type |
 | --- | --- | --- |
 | `{string}` | `"..."` or `'...'` | `string` |
-| `{int}` | `[+-]?\d+` | `number` |
-| `{float}` | `[+-]?\d+\.\d+` | `number` |
-| `{bigint}` | Arbitrary-precision integer | `string` |
+| `{int}`, `{byte}`, `{short}`, `{long}` | `7`, `-7` | `number` |
+| `{float}`, `{double}` | `7`, `-7.5`, `.5`, `1E3` | `number` |
+| `{biginteger}` | An integer of any size | `bigint` |
 | `{bigdecimal}` | Arbitrary-precision decimal | `string` |
 | `{word}` | `\S+` (non-whitespace) | `string` |
 | `{}` | Anonymous match | `string` |
