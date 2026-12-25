@@ -276,14 +276,17 @@ backend = "webkit"
 
 ## Transport latency notes
 
-Approximate per-action protocol round-trip times on a warm local machine:
+Median milliseconds per call on an Apple silicon Mac, headless, with one worker (Chromium 161, Playwright's Firefox build 1589, Firefox 162):
 
-| Backend | Per-action RTT (p50) | Notes |
-|---|---|---|
-| `cdp` (`pipe`) | ~0.7 ms | Raw pipe I/O, zero framing |
-| `webkit` | ~1.0 ms | NUL-delimited JSON over pipe |
-| `cdp` (`ws`) | ~1.2 ms | WebSocket over loopback |
-| `bidi` | ~1.5 ms | BiDi event loop is slightly chattier |
+| Call | `cdp` (`pipe`) | `cdp` (`ws`) | `juggler` | `bidi` | `webkit` |
+|---|---|---|---|---|---|
+| `page.evaluate('1')` | 0.08 | 0.10 | 0.11 | 0.17 | 0.10 |
+| `locator.textContent()` | 0.10 | 0.11 | 0.12 | 0.15 | 0.11 |
+| `locator.fill()` | 0.25 | 0.28 | 0.6 | 0.6 | 0.7 |
+| `page.goto()`, routed | 2 | 2 | 4 | 4.5 | 3-6 |
+| New page, opened and closed | 25 | 26 | 97 | 70 | 130 |
+
+A click takes one to two frames everywhere, because it waits for the element to be stable. A page that loads 200 modules takes 69 ms over `juggler` and 122 ms over `bidi`, whose network events are heavier.
 
 ## Picking in practice
 

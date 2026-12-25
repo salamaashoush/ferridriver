@@ -12,6 +12,17 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{FerriError, Result};
 
+/// The environment variable for the name Firefox starts under, and one of its
+/// own for this launch. Firefoxes of one name start one after the other, each
+/// waiting for the lock file in the temporary folder that is called by it
+/// (`nsRemoteService::LockStartup`).
+pub(crate) fn startup_name() -> (&'static str, String) {
+  static LAUNCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+  let launch = LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+  let name = format!("ferridriver-{}-{launch}", std::process::id());
+  ("MOZ_APP_REMOTINGNAME", name)
+}
+
 #[cfg(unix)]
 type ProfileKey = (u64, u64);
 #[cfg(not(unix))]

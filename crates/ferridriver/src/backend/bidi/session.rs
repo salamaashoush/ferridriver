@@ -536,6 +536,8 @@ impl BidiSession {
     let _profile_guard = profile_guard.allow_firefox_start();
 
     let mut command = tokio::process::Command::new(firefox_path);
+    let (name, value) = crate::backend::firefox_profile::startup_name();
+    command.env(name, value);
     command.envs(env);
     command.arg("--remote-debugging-port").arg("0");
     command.arg("--profile").arg(&profile_dir.path);

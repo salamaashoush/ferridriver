@@ -113,6 +113,8 @@ fn environment(config: &LaunchConfig) -> Vec<(String, Option<String>)> {
   ]
   .map(|(name, value)| (name.to_string(), Some(value.to_string())))
   .into();
+  let (name, value) = firefox_profile::startup_name();
+  env.push((name.into(), Some(value)));
   env.extend(
     config
       .env
