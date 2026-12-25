@@ -106,11 +106,11 @@ lint-linux:
   cargo-zigbuild clippy --workspace --all-targets --exclude bdd-example \
     --target x86_64-unknown-linux-gnu --target-dir target/linux-lint -- -D warnings
 
-# What only a Windows build compiles, but for the two crates whose allocator
-# zig cannot build.
+# What only a Windows build compiles. Linting links nothing, so the allocator
+# zig cannot build is left out; the Node addon needs the MSVC tools.
 lint-windows:
-  cargo-zigbuild clippy --workspace --all-targets --exclude bdd-example \
-    --exclude ferridriver-cli --exclude ferridriver-node --exclude ferridriver-gate \
+  cargo-zigbuild clippy --workspace --all-targets --exclude bdd-example --exclude ferridriver-node \
+    --config 'target.x86_64-pc-windows-gnu.mimalloc.rustc-link-lib=[]' \
     --target x86_64-pc-windows-gnu --target-dir target/windows-lint -- -D warnings
 
 # The library with each browser alone beside Chromium. The workspace has them
