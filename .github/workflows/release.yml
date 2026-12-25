@@ -94,16 +94,6 @@ jobs:
         if: '!matrix.cross'
         run: rustup target add ${{ matrix.target }}
 
-      - name: Install system deps (Linux)
-        if: runner.os == 'Linux' && !matrix.cross
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libclang-dev pkg-config
-
-      - name: Install system deps (macOS)
-        if: runner.os == 'macOS'
-        run: brew install pkg-config llvm
-
       - name: Add swap for the LTO link
         if: matrix.cross
         # The fat-LTO link of the CLI runs in one rustc process and peaks
@@ -186,16 +176,6 @@ jobs:
           targets: ${{ matrix.target }}
 
       - uses: oven-sh/setup-bun@v2
-
-      - name: Install system deps (macOS)
-        if: runner.os == 'macOS'
-        run: brew install pkg-config llvm
-
-      - name: Install system deps (Linux native)
-        if: runner.os == 'Linux' && !matrix.use-napi-cross
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libclang-dev pkg-config
 
       - name: Install napi-rs CLI
         run: bun install -g @napi-rs/cli@3
@@ -340,11 +320,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-
-      - name: Install system deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libclang-dev pkg-config
 
       - name: Publish crates
         env:

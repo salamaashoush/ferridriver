@@ -102,11 +102,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - name: Install system deps
-        run: |
-          DEBIAN_FRONTEND=noninteractive sudo apt-get update
-          DEBIAN_FRONTEND=noninteractive sudo apt-get install -y --no-install-recommends \
-            libclang-dev pkg-config
       - run: |
           cargo clippy --locked --workspace --all-targets \
             --exclude bdd-example -- -D warnings
@@ -155,11 +150,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - name: Install system deps
-        run: |
-          DEBIAN_FRONTEND=noninteractive sudo apt-get update
-          DEBIAN_FRONTEND=noninteractive sudo apt-get install -y --no-install-recommends \
-            libclang-dev pkg-config
       - run: |
           cargo doc --locked --workspace --no-deps \
             --exclude bdd-example
@@ -238,15 +228,6 @@ jobs:
           cache-on-failure: true
       - uses: oven-sh/setup-bun@v2
 
-      - name: Install build deps (Linux)
-        if: runner.os == 'Linux'
-        # Build-time deps only — browser runtime deps come from
-        # `ferridriver install --with-deps` below.
-        run: |
-          DEBIAN_FRONTEND=noninteractive sudo apt-get update
-          DEBIAN_FRONTEND=noninteractive sudo apt-get install -y --no-install-recommends \
-            libclang-dev pkg-config
-
       # Ubuntu 24.04 denies unprivileged user namespaces, which Chromium's
       # sandbox needs whenever `--no-sandbox` is not among its arguments.
       - name: Allow Chromium's sandbox (Linux)
@@ -261,10 +242,6 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: Set-MpPreference -DisableRealtimeMonitoring $true
-
-      - name: Install system deps (macOS)
-        if: runner.os == 'macOS'
-        run: brew install pkg-config llvm
 
       - name: Install JavaScript build dependencies
         run: bun install --frozen-lockfile

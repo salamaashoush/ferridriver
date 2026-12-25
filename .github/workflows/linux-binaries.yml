@@ -54,10 +54,6 @@ jobs:
         with:
           shared-key: linux-binaries-${{ matrix.arch }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libclang-dev pkg-config
       # release-fast is the thin-LTO profile: the release profile's fat LTO
       # with one codegen unit needs more memory and time than a hosted
       # runner gives a build.

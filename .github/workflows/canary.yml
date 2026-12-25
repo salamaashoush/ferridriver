@@ -82,16 +82,6 @@ jobs:
         if: '!matrix.cross'
         run: rustup target add ${{ matrix.target }}
 
-      - name: Install system deps (Linux)
-        if: runner.os == 'Linux' && !matrix.cross
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libclang-dev pkg-config
-
-      - name: Install system deps (macOS)
-        if: runner.os == 'macOS'
-        run: brew install pkg-config llvm
-
       - name: Add swap for the LTO link
         if: matrix.cross
         # The fat-LTO link of the CLI runs in one rustc process and peaks

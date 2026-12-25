@@ -28,8 +28,8 @@ Documentation lives in [`site/`](https://github.com/salamaashoush/ferridriver/bl
   firefox`).
 - For the BiDi backend: Mozilla's Firefox (`ferridriver install
   moz-firefox`, or one installed on the system).
-- Linux: `pkg-config`, `libclang-dev`, and the Chromium runtime
-  dependencies. `ferridriver install --with-deps chromium` covers them.
+- Linux: the runtime dependencies of the browsers, which `ferridriver
+  install --with-deps chromium` covers.
 
 ## Building and testing
 
