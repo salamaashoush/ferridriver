@@ -169,6 +169,9 @@ impl SessionKey {
 struct BrowserInstance {
   browser: AnyBrowser,
   contexts: HashMap<String, ContextState>,
+  /// The pages it had open, while they are being adopted: whoever closes the
+  /// browser meanwhile lets go of them.
+  adopting: Arc<std::sync::Mutex<Vec<AnyPage>>>,
   /// Monotonic id assigned when this instance was (re)created. A
   /// consumer that caches state derived from a browser session (e.g. the
   /// MCP per-session script VM, which may hold JS handles into pages)
@@ -351,6 +354,12 @@ impl BrowserInstance {
       .contexts
       .get(name)
       .ok_or_else(|| FerriError::invalid_argument("context", format!("'{name}' not found in this instance")))
+  }
+
+  /// Let go of the pages an adoption has taken so far.
+  fn drop_adopting(&self) {
+    let adopting = self.adopting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    adopting.iter().for_each(AnyPage::dispose_local);
   }
 
   fn context_mut(&mut self, name: &str) -> &mut ContextState {

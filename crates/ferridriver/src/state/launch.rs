@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::backend::{AnyBrowser, BackendKind};
+use crate::backend::{AnyBrowser, AnyPage, BackendKind};
 use crate::error::{FerriError, Result};
 use rustc_hash::FxHashMap as HashMap;
 
@@ -11,7 +11,7 @@ use super::discover::{
   is_chromium_channel, resolve_chromium_for_channel,
 };
 use super::{
-  BrowserInstance, BrowserState, ConnectMode, ContextPages, InstanceInfo, InstanceOverridesFn, InstanceResolverFn,
+  BrowserInstance, BrowserState, ConnectMode, InstanceInfo, InstanceOverridesFn, InstanceResolverFn,
   LaunchInstanceOutcome, LaunchInstanceRequest, PendingOwner, RuntimeLaunchOverrides, allocation,
 };
 
@@ -431,11 +431,19 @@ impl BrowserState {
     allocation: &allocation::Allocation,
     created: Result<allocation::ProducedInstance>,
   ) -> Result<()> {
-    let mut guard = state.write().await;
-    if guard.shutdown_generation != shutdown_generation || allocation.is_closing() {
-      return Err(allocation::Allocation::closed_error());
-    }
-    Box::pin(guard.install_allocation(instance, generation, allocation, created)).await
+    let adoption = {
+      let mut guard = state.write().await;
+      if guard.shutdown_generation != shutdown_generation || allocation.is_closing() {
+        return Err(allocation::Allocation::closed_error());
+      }
+      Box::pin(guard.register_allocation(instance, generation, allocation, created)).await?
+    };
+    // Without the lock: a tab that does not answer holds up nobody else.
+    let adopted = match adoption {
+      Some(adoption) => Some(Box::pin(adoption.within(allocation)).await),
+      None => None,
+    };
+    Box::pin(state.write().await.complete_install(instance, generation, adopted)).await
   }
 
   pub(super) async fn install_allocation(
@@ -445,6 +453,25 @@ impl BrowserState {
     allocation: &allocation::Allocation,
     created: Result<allocation::ProducedInstance>,
   ) -> Result<()> {
+    let adoption = self
+      .register_allocation(instance, generation, allocation, created)
+      .await?;
+    let adopted = match adoption {
+      Some(adoption) => Some(Box::pin(adoption.within(allocation)).await),
+      None => None,
+    };
+    self.complete_install(instance, generation, adopted).await
+  }
+
+  /// Take over the browser an allocation produced, in place of the one the
+  /// instance had. What is left to do for it is to adopt its pages, if any.
+  async fn register_allocation(
+    &mut self,
+    instance: &str,
+    generation: u64,
+    allocation: &allocation::Allocation,
+    created: Result<allocation::ProducedInstance>,
+  ) -> Result<Option<PageAdoption>> {
     let index = self.pending_instance_index(generation)?;
     let produced = match created {
       Ok(produced) => produced,
@@ -456,7 +483,6 @@ impl BrowserState {
       },
     };
     let launched = matches!(produced.mode, ConnectMode::Launch);
-    let adopt_pages = !launched;
     let preserve_viewport = produced.adoption == Adoption::AsTheyAre
       || matches!(
         produced.mode,
@@ -465,6 +491,7 @@ impl BrowserState {
     self.pending_cleanup[index].1 = BrowserInstance {
       browser: allocation.take_browser().await?,
       contexts: HashMap::default(),
+      adopting: Arc::default(),
       generation,
       refocus: crate::context::Refocus::default(),
       headless: allocation.is_headless(),
@@ -474,14 +501,11 @@ impl BrowserState {
       launched,
     }
     .into();
-    let install = Box::pin(self.finish_install_instance(instance, generation, adopt_pages, preserve_viewport));
-    if let Some(budget) = allocation.connection_budget() {
-      budget
-        .scope(budget.wait(install))
-        .await
-        .map_err(|error| error.error("adopting browser pages"))?
+    Box::pin(self.replace_instance(instance, generation)).await?;
+    if launched {
+      Ok(None)
     } else {
-      install.await
+      self.adoption(instance, generation, preserve_viewport).map(Some)
     }
   }
 
@@ -504,6 +528,7 @@ impl BrowserState {
       BrowserInstance {
         browser,
         contexts: HashMap::default(),
+        adopting: Arc::default(),
         generation,
         refocus: crate::context::Refocus::default(),
         headless: meta.headless,
@@ -536,6 +561,7 @@ impl BrowserState {
     self.install_instance_with_meta(instance_name, browser, meta, adopt_pages, preserve_viewport)
   }
 
+  #[cfg(test)]
   async fn finish_install_instance(
     &mut self,
     instance_name: &str,
@@ -543,6 +569,19 @@ impl BrowserState {
     adopt_pages: bool,
     preserve_viewport: bool,
   ) -> Result<()> {
+    self.replace_instance(instance_name, generation).await?;
+    let adopted = if adopt_pages {
+      let adoption = self.adoption(instance_name, generation, preserve_viewport)?;
+      Some(Box::pin(adoption.adopt()).await)
+    } else {
+      None
+    };
+    self.complete_install(instance_name, generation, adopted).await
+  }
+
+  /// Close the browser the instance has, to make room for the one of
+  /// `generation`.
+  async fn replace_instance(&mut self, instance_name: &str, generation: u64) -> Result<()> {
     if let Some(instance) = self.instances.remove(instance_name) {
       self.pending_cleanup.push((instance_name.to_owned(), instance.into()));
     }
@@ -551,46 +590,71 @@ impl BrowserState {
       .store(!self.instances.is_empty(), std::sync::atomic::Ordering::Relaxed);
     self
       .cleanup_instances_except(Some(instance_name), Some(generation))
-      .await?;
-    if adopt_pages {
-      let (viewport, defaults) = if preserve_viewport {
-        (None, None)
-      } else {
-        (
-          self.default_viewport.clone(),
-          self
-            .context_defaults
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone(),
-        )
-      };
-      let index = self.pending_instance_index(generation)?;
-      let context_pages = self.context_pages.clone();
-      let no_defaults = self.context_defaults_policy == super::ContextDefaultsPolicy::Skip;
-      let instance = self.pending_cleanup[index]
-        .1
-        .instance_mut()
-        .ok_or_else(|| FerriError::invalid_state("browser is not ready for adoption"))?;
-      if let Err(error) = Self::adopt_instance_pages(
-        instance_name,
-        instance,
-        viewport.as_ref(),
-        defaults.as_ref(),
-        no_defaults,
-        &context_pages,
-      )
       .await
-      {
-        return match self.cleanup_instances(Some(instance_name)).await {
-          Ok(()) => Err(error),
-          Err(cleanup) => Err(FerriError::backend(format!(
-            "{error}; browser cleanup failed: {cleanup}"
-          ))),
-        };
+  }
+
+  /// What adopting the pages of the browser of `generation` takes.
+  fn adoption(&self, instance_name: &str, generation: u64, preserve_viewport: bool) -> Result<PageAdoption> {
+    let index = self.pending_instance_index(generation)?;
+    let instance = self.pending_cleanup[index]
+      .1
+      .instance()
+      .ok_or_else(|| FerriError::invalid_state("browser is not ready for adoption"))?;
+    let (viewport, defaults) = if preserve_viewport {
+      (None, None)
+    } else {
+      let defaults = self
+        .context_defaults
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+      (self.default_viewport.clone(), defaults)
+    };
+    Ok(PageAdoption {
+      instance_name: instance_name.to_owned(),
+      browser: instance.browser.clone(),
+      adopting: Arc::clone(&instance.adopting),
+      context: crate::context::ContextState::new("default".to_owned(), instance.refocus),
+      viewport,
+      defaults,
+      no_defaults: self.context_defaults_policy == super::ContextDefaultsPolicy::Skip,
+    })
+  }
+
+  /// Make the browser of `generation` the instance's, with the pages that
+  /// were adopted, unless it was closed meanwhile.
+  async fn complete_install(
+    &mut self,
+    instance_name: &str,
+    generation: u64,
+    adopted: Option<Result<crate::context::ContextState>>,
+  ) -> Result<()> {
+    let Ok(index) = self.pending_instance_index(generation) else {
+      if let Some(Ok(context)) = adopted {
+        context.pages.iter().for_each(AnyPage::dispose_local);
+      }
+      return Err(allocation::Allocation::closed_error());
+    };
+    if let Some(adopted) = adopted {
+      let context = match adopted {
+        Ok(context) => context,
+        Err(error) => {
+          return match self.cleanup_instances(Some(instance_name)).await {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(FerriError::backend(format!(
+              "{error}; browser cleanup failed: {cleanup}"
+            ))),
+          };
+        },
+      };
+      self
+        .context_pages
+        .set(&format!("{instance_name}:default"), &context.pages);
+      if let Some(instance) = self.pending_cleanup[index].1.instance_mut() {
+        instance.contexts.insert("default".to_owned(), context);
+        instance.adopting = Arc::default();
       }
     }
-    let index = self.pending_instance_index(generation)?;
     let (name, owner) = self.pending_cleanup.swap_remove(index);
     match owner {
       PendingOwner::Browser(instance) => {
@@ -612,91 +676,6 @@ impl BrowserState {
       .iter()
       .position(|(_, instance)| instance.generation() == generation)
       .ok_or_else(|| FerriError::backend("incoming browser disappeared during installation"))
-  }
-
-  async fn adopt_instance_pages(
-    instance_name: &str,
-    inst: &mut BrowserInstance,
-    viewport: Option<&crate::options::ViewportConfig>,
-    defaults: Option<&crate::options::BrowserContextOptions>,
-    no_defaults: bool,
-    context_pages: &ContextPages,
-  ) -> Result<()> {
-    // Adopt existing pages into the "default" context of this instance.
-    // For launch mode, pages are created on demand by the caller (the
-    // test runner creates isolated contexts, MCP creates pages lazily).
-    //
-    // An adopted page is emulated with the configured viewport, exactly
-    // as a page this instance opened would be. The browser on the other
-    // end of a discover command is one this config declares and both
-    // sides share, not a stranger's: a browser reached through a
-    // persistent profile comes up at whatever window bounds Chrome
-    // restored from the profile's last run, so adopting a page without
-    // emulating anything hands every later call that stale size.
-    // `viewport: null` is how a config asks to leave it alone; the
-    // explicit `connect` tool ([`Self::connect_to_url`]) never touches
-    // it, matching Playwright's `connectOverCDP`.
-    //
-    // A config with device or context options ([`Self::context_defaults`])
-    // gets all of them, not just the viewport: they are the options of the
-    // default context's pages. Only those pages are adopted: a page of a
-    // context another client made is that client's, so it is neither
-    // emulated, listed by `context.pages()`, nor taken over as a blank page.
-    // Without such options a page still gets the media emulation every page
-    // gets, as Playwright's `connectOverCDP` gives the pages it attaches to.
-    let existing_pages = Box::pin(inst.browser.pages()).await?;
-    let ctx = inst.context_mut("default");
-    for page in existing_pages {
-      page.attach_listeners(
-        Arc::clone(&ctx.console_log),
-        Arc::clone(&ctx.network_log),
-        Arc::clone(&ctx.dialog_log),
-      );
-      ctx.pages.push(page);
-    }
-    context_pages.set(&format!("{instance_name}:default"), &ctx.pages);
-    if let Some(options) = defaults {
-      for page in &inst.context_mut("default").pages {
-        // Boxed as `dyn`: the whole options path inlined into the launch
-        // task's future overflows the compiler's `Send` check on it.
-        let applied: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> =
-          Box::pin(page.apply_context_options(options));
-        if let Err(e) = applied.await {
-          tracing::warn!(
-            target: "ferridriver::state",
-            instance = instance_name,
-            error = %e,
-            "could not apply the configured context options to an adopted page",
-          );
-        }
-      }
-    } else {
-      for page in &inst.context_mut("default").pages {
-        if let Some(vp) = viewport
-          && let Err(e) = page.emulate_viewport(vp).await
-        {
-          tracing::warn!(
-            target: "ferridriver::state",
-            instance = instance_name,
-            error = %e,
-            "could not emulate the configured viewport on an adopted page",
-          );
-        }
-        if !no_defaults
-          && let Err(e) = page
-            .emulate_context_media(crate::options::EmulateMediaOptions::default())
-            .await
-        {
-          tracing::warn!(
-            target: "ferridriver::state",
-            instance = instance_name,
-            error = %e,
-            "could not emulate the default media features on an adopted page",
-          );
-        }
-      }
-    }
-    Ok(())
   }
 
   pub(super) fn check_cleanup_pending(&self, name: &str) -> Result<()> {
@@ -731,6 +710,7 @@ impl BrowserState {
       let mut composites = Vec::new();
       if let Some(instance) = instance.instance() {
         composites.extend(instance.contexts.keys().map(|context| format!("{name}:{context}")));
+        instance.drop_adopting();
         for context in instance.contexts.values() {
           for page in &context.pages {
             page.finish_screen_recording().await;
@@ -923,6 +903,115 @@ async fn restore_session_state(
   }
 
   Ok((storage_restored, restored_url))
+}
+
+/// Adopting the pages a browser has open, which takes no part of the state:
+/// they are asked one after the other, and one may not answer.
+struct PageAdoption {
+  instance_name: String,
+  browser: AnyBrowser,
+  /// [`BrowserInstance::adopting`].
+  adopting: Arc<std::sync::Mutex<Vec<AnyPage>>>,
+  context: crate::context::ContextState,
+  viewport: Option<crate::options::ViewportConfig>,
+  defaults: Option<crate::options::BrowserContextOptions>,
+  no_defaults: bool,
+}
+
+impl PageAdoption {
+  /// [`Self::adopt`] in what is left of the time the connection may take.
+  async fn within(self, allocation: &allocation::Allocation) -> Result<crate::context::ContextState> {
+    let adopt = Box::pin(self.adopt());
+    let Some(budget) = allocation.connection_budget() else {
+      return adopt.await;
+    };
+    let adopted = budget.scope(budget.wait(adopt)).await;
+    adopted.map_err(|error| error.error("adopting browser pages"))?
+  }
+
+  /// The default context of the browser, with the pages it has open.
+  async fn adopt(self) -> Result<crate::context::ContextState> {
+    // Adopt existing pages into the "default" context of this instance.
+    // For launch mode, pages are created on demand by the caller (the
+    // test runner creates isolated contexts, MCP creates pages lazily).
+    //
+    // An adopted page is emulated with the configured viewport, exactly
+    // as a page this instance opened would be. The browser on the other
+    // end of a discover command is one this config declares and both
+    // sides share, not a stranger's: a browser reached through a
+    // persistent profile comes up at whatever window bounds Chrome
+    // restored from the profile's last run, so adopting a page without
+    // emulating anything hands every later call that stale size.
+    // `viewport: null` is how a config asks to leave it alone; the
+    // explicit `connect` tool ([`BrowserState::connect_to_url`]) never touches
+    // it, matching Playwright's `connectOverCDP`.
+    //
+    // A config with device or context options ([`BrowserState::set_context_defaults`])
+    // gets all of them, not just the viewport: they are the options of the
+    // default context's pages. Only those pages are adopted: a page of a
+    // context another client made is that client's, so it is neither
+    // emulated, listed by `context.pages()`, nor taken over as a blank page.
+    // Without such options a page still gets the media emulation every page
+    // gets, as Playwright's `connectOverCDP` gives the pages it attaches to.
+    let instance = self.instance_name.as_str();
+    let mut ctx = self.context;
+    let existing_pages = Box::pin(self.browser.pages()).await?;
+    for page in existing_pages {
+      page.attach_listeners(
+        Arc::clone(&ctx.console_log),
+        Arc::clone(&ctx.network_log),
+        Arc::clone(&ctx.dialog_log),
+      );
+      ctx.pages.push(page);
+    }
+    self
+      .adopting
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .clone_from(&ctx.pages);
+    if let Some(options) = &self.defaults {
+      for page in &ctx.pages {
+        // Boxed as `dyn`: the whole options path inlined into the launch
+        // task's future overflows the compiler's `Send` check on it.
+        let applied: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> =
+          Box::pin(page.apply_context_options(options));
+        if let Err(e) = applied.await {
+          tracing::warn!(
+            target: "ferridriver::state",
+            instance,
+            error = %e,
+            "could not apply the configured context options to an adopted page",
+          );
+        }
+      }
+    } else {
+      for page in &ctx.pages {
+        if let Some(vp) = &self.viewport
+          && let Err(e) = page.emulate_viewport(vp).await
+        {
+          tracing::warn!(
+            target: "ferridriver::state",
+            instance,
+            error = %e,
+            "could not emulate the configured viewport on an adopted page",
+          );
+        }
+        if !self.no_defaults
+          && let Err(e) = page
+            .emulate_context_media(crate::options::EmulateMediaOptions::default())
+            .await
+        {
+          tracing::warn!(
+            target: "ferridriver::state",
+            instance,
+            error = %e,
+            "could not emulate the default media features on an adopted page",
+          );
+        }
+      }
+    }
+    Ok(ctx)
+  }
 }
 
 /// What becomes of the pages a browser that was attached to has open.

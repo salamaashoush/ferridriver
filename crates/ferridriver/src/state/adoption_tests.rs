@@ -162,6 +162,62 @@ async fn failed_initialization_retains_the_raw_session_until_deletion_succeeds()
   }
 }
 
+/// A browser that is slow to list its tabs holds up nobody else, and one that
+/// is closed meanwhile is not installed.
+#[tokio::test]
+async fn the_state_is_free_while_a_browser_lists_its_tabs() {
+  for close_meanwhile in [false, true] {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (asked, listing) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+      let (mut socket, _) = listener.accept().await.unwrap();
+      request(&mut socket).await;
+      let created = json!({"sessionId":"slow","capabilities":{"browserName":"safari","browserVersion":"26.2"}});
+      reply(&mut socket, "200 OK", created).await;
+      let (mut tabs, _) = listener.accept().await.unwrap();
+      request(&mut tabs).await;
+      asked.send(()).unwrap();
+      let deleting = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        request(&mut socket).await;
+        reply(&mut socket, "200 OK", Value::Null).await;
+      };
+      let listed = async {
+        released.await.unwrap();
+        reply(&mut tabs, "200 OK", json!([])).await;
+      };
+      tokio::join!(deleting, listed);
+    });
+    let mut state = tests::test_state(BackendKind::WebDriver);
+    state.connect_mode = ConnectMode::WebDriver {
+      endpoint,
+      browser_name: "safari".into(),
+      protocol: crate::backend::WebDriverProtocol::Classic,
+      capabilities: None,
+      headers: None,
+      timeout: Some(5000),
+    };
+    let state = state.into_shared();
+    let connecting = Arc::clone(&state);
+    let connect = tokio::spawn(async move { BrowserState::ensure_instance_shared(&connecting, "safari").await });
+    listing.await.unwrap();
+    assert!(state.try_write().is_ok(), "the state is held while the tabs are listed");
+    if close_meanwhile {
+      assert!(state.write().await.close_instance("safari").await.unwrap());
+    }
+    release.send(()).unwrap();
+    let connected = connect.await.unwrap();
+    assert_eq!(connected.is_ok(), !close_meanwhile, "{connected:?}");
+    assert_eq!(state.read().await.instance_is_live("safari"), !close_meanwhile);
+    if !close_meanwhile {
+      assert!(state.write().await.close_instance("safari").await.unwrap());
+    }
+    server.await.unwrap();
+  }
+}
+
 #[tokio::test]
 async fn close_retires_queued_launches_without_retiring_other_instances() {
   for shutdown in [false, true] {
@@ -395,6 +451,7 @@ async fn cancellation_during_eviction_retains_both_owners() {
     browser: allocated_browser(&endpoint, "old").await,
     contexts: HashMap::default(),
     generation: state.next_instance_generation(),
+    adopting: Arc::default(),
     refocus: crate::context::Refocus::default(),
     headless: false,
     browser_kind: crate::options::BrowserKind::Safari,
@@ -467,7 +524,14 @@ async fn cancelled_viewport_adoption_retains_pages_for_disposal() {
     result = receipt => result.unwrap(),
   }
   assert_eq!(state.pending_cleanup.len(), 1);
-  let pages = &state.pending_cleanup[0].1.instance().unwrap().contexts["default"].pages;
+  let pages = state.pending_cleanup[0]
+    .1
+    .instance()
+    .unwrap()
+    .adopting
+    .lock()
+    .unwrap()
+    .clone();
   assert_eq!(pages.len(), 1);
   let page = pages[0].clone();
   assert!(!page.is_closed());
@@ -498,6 +562,7 @@ async fn successful_adoption_promotes_the_right_owner_after_cleanup_moves_entrie
       browser: allocated_browser(&endpoint, id).await,
       contexts: HashMap::default(),
       generation: state.next_instance_generation(),
+      adopting: Arc::default(),
       refocus: crate::context::Refocus::default(),
       headless: false,
       browser_kind: crate::options::BrowserKind::Safari,
