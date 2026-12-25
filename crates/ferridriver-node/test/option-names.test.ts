@@ -14,21 +14,21 @@ const BUTTON = "button: expected one of (left|right|middle)";
 const URL = "data:text/html,<p>names</p>";
 
 const refused: [string, (page: any) => Promise<unknown>, string][] = [
-  ["goto", page => page.goto(URL, { waitUntil: "laod" }), `waitUntil: ${LOAD}`],
-  ["setContent", page => page.setContent("<p>hi</p>", { waitUntil: "laod" }), `waitUntil: ${LOAD}`],
-  ["waitForURL", page => page.waitForURL("**", { waitUntil: "laod" }), `waitUntil: ${LOAD}`],
-  ["waitForNavigation", page => page.waitForNavigation({ waitUntil: "laod", timeout: 1000 }), `waitUntil: ${LOAD}`],
-  ["waitForLoadState", page => page.waitForLoadState("laod"), `state: ${LOAD}`],
-  ["waitForSelector", page => page.waitForSelector("p", { state: "visble" }), "state: expected one of (attached|detached|visible|hidden)"],
-  ["locator.click", page => page.locator("p").click({ button: "rigth" }), BUTTON],
-  ["mouse.down", page => page.mouse.down({ button: "rigth" }), BUTTON],
-  ["mouse.click", page => page.mouse.click(1, 1, { button: "rigth" }), BUTTON],
+  ["goto", page => page.goto(URL, { waitUntil: "loading" }), `waitUntil: ${LOAD}`],
+  ["setContent", page => page.setContent("<p>hi</p>", { waitUntil: "loading" }), `waitUntil: ${LOAD}`],
+  ["waitForURL", page => page.waitForURL("**", { waitUntil: "loading" }), `waitUntil: ${LOAD}`],
+  ["waitForNavigation", page => page.waitForNavigation({ waitUntil: "loading", timeout: 1000 }), `waitUntil: ${LOAD}`],
+  ["waitForLoadState", page => page.waitForLoadState("loading"), `state: ${LOAD}`],
+  ["waitForSelector", page => page.waitForSelector("p", { state: "visibly" }), "state: expected one of (attached|detached|visible|hidden)"],
+  ["locator.click", page => page.locator("p").click({ button: "rightly" }), BUTTON],
+  ["mouse.down", page => page.mouse.down({ button: "rightly" }), BUTTON],
+  ["mouse.click", page => page.mouse.click(1, 1, { button: "rightly" }), BUTTON],
   ["screenshot type", page => page.screenshot({ type: "jpg" }), "type: expected one of (png|jpeg|webp)"],
   ["screenshot animations", page => page.screenshot({ animations: "off" }), "animations: expected one of (disabled|allow)"],
   ["locator.screenshot scale", page => page.locator("p").screenshot({ scale: "csss" }), "scale: expected one of (css|device)"],
   ["emulateMedia", page => page.emulateMedia({ colorScheme: "bad" }), "colorScheme: expected one of (dark|light|no-preference|no-override)"],
   // `newContext` answers at once here, so it throws rather than rejects.
-  ["newContext", async page => page.context().browser().newContext({ serviceWorkers: "blok" }), "serviceWorkers: expected one of (allow|block)"],
+  ["newContext", async page => page.context().browser().newContext({ serviceWorkers: "blocks" }), "serviceWorkers: expected one of (allow|block)"],
 ];
 
 for (const backend of BACKENDS) {

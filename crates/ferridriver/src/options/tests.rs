@@ -243,7 +243,7 @@ mod media_override_tests {
       "media: expected one of (screen|print|no-override)"
     );
     assert_eq!(
-      asked("print", "mroe").unwrap_err().to_string(),
+      asked("print", "extra").unwrap_err().to_string(),
       "contrast: expected one of (no-preference|more|no-override)"
     );
   }
@@ -469,20 +469,20 @@ mod option_name_tests {
     ] {
       assert_eq!(state.as_str().parse::<LoadState>().unwrap(), state);
     }
-    let refused = "laod".parse::<LoadState>().unwrap_err();
+    let refused = "loading".parse::<LoadState>().unwrap_err();
     assert_eq!(
       refused.to_string(),
       "waitUntil: expected one of (load|domcontentloaded|networkidle|commit)"
     );
     assert_eq!(
-      LoadState::parse_option("state", "laod").unwrap_err().to_string(),
+      LoadState::parse_option("state", "loading").unwrap_err().to_string(),
       "state: expected one of (load|domcontentloaded|networkidle|commit)"
     );
   }
 
   #[test]
   fn an_option_bag_refuses_a_misspelt_name() {
-    let refused = serde_json::from_value::<GotoOptions>(serde_json::json!({ "waitUntil": "laod" })).unwrap_err();
+    let refused = serde_json::from_value::<GotoOptions>(serde_json::json!({ "waitUntil": "loading" })).unwrap_err();
     assert_eq!(
       refused.to_string(),
       "waitUntil: expected one of (load|domcontentloaded|networkidle|commit)"

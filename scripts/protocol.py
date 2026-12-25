@@ -224,13 +224,13 @@ def life(t, d, seen=()):
     if k in ('array','nullable'): return life(t[1], d)
     if k == 'object': return any(life(x[2], d) for x in t[1])
     return False
-def enum(d, name, lits):
+def enum(d, name, literals):
     if name in doms[d].done: return name
     doms[d].done[name] = 1
-    words = {l: {"none": "None", "-0": "NegZero", "-Infinity": "NegInfinity", "": "Unset"}.get(l) or (pascal(l).capitalize() if l.isupper() and len(l) > 2 else pascal(l)) for l in lits}
+    words = {l: {"none": "None", "-0": "NegZero", "-Infinity": "NegInfinity", "": "Unset"}.get(l) or (pascal(l).capitalize() if l.isupper() and len(l) > 2 else pascal(l)) for l in literals}
     prefix = re.match(r'[A-Z][a-z]*', min(words.values(), key=len))
-    if prefix and len(lits) > 1 and all(re.match(prefix[0] + '[A-Z]', w) for w in words.values()): words = {l: w[prefix.end():] for l, w in words.items()}
-    var = ''.join(f'  #[serde(rename = "{l}")]\n  {words[l]},\n' for l in lits)
+    if prefix and len(literals) > 1 and all(re.match(prefix[0] + '[A-Z]', w) for w in words.values()): words = {l: w[prefix.end():] for l, w in words.items()}
+    var = ''.join(f'  #[serde(rename = "{l}")]\n  {words[l]},\n' for l in literals)
     # The build is whichever is newest, and may say more.
     if browser != 'firefox': var += '  /// One this protocol does not have.\n' + ('  #[default]\n' if browser == 'chromium' else '') + '  #[serde(other)]\n  ' + ('Unknown' if 'Unknown' not in words.values() else 'Unlisted') + ',\n'
     doms[d].items.append(f'#[derive(Debug, Clone, Copy, {"Default, " if browser == "chromium" else ""}PartialEq, Eq, Serialize, Deserialize)]\npub enum {name} {{\n{var}}}\n'); return name
@@ -240,10 +240,10 @@ def rust(t, d, name, field, borrow, known=True):
         at = NAMED.get(shape(t))
         if at:
             r = named(*at); return r if at[0] == d else f'crate::{module(at[0])}::{r}'
-        lits, objects = [x[1] for x in t[1] if x[0] == 'lit'], [x for x in t[1] if x[0] == 'object']
-        if k == 'union' and lits and len(objects) == 1:
+        literals, objects = [x[1] for x in t[1] if x[0] == 'lit'], [x for x in t[1] if x[0] == 'object']
+        if k == 'union' and literals and len(objects) == 1:
             name = ALIAS.get(name, name); inner = rust(objects[0], d, 'Viewport', field, False); doms[d].done[name] = 1
-            doms[d].items.append('#[derive(Debug, Clone, Serialize, Deserialize)]\npub enum ' + name + ' {\n' + ''.join(f'  #[serde(rename = "{l}")]\n  {pascal(l)},\n' for l in lits) + f'  #[serde(untagged)]\n  Of({inner}),\n}}\n'); return name
+            doms[d].items.append('#[derive(Debug, Clone, Serialize, Deserialize)]\npub enum ' + name + ' {\n' + ''.join(f'  #[serde(rename = "{l}")]\n  {pascal(l)},\n' for l in literals) + f'  #[serde(untagged)]\n  Of({inner}),\n}}\n'); return name
         name = ALIAS.get(name, name); own = pascal(field)
         if name.endswith(own + own): name = own
         elif name.startswith('Set' + own) and name.endswith(own): name = own
@@ -281,9 +281,9 @@ def lenient(t, d, borrow):
     older Chrome, or another engine that speaks CDP, does not know the
     newest. What names something must still be there."""
     if browser != 'chromium' or borrow: return False
-    lits = lambda t: t and t[0] == 'union' and all(x[0] == 'lit' for x in t[1])
+    literals = lambda t: t and t[0] == 'union' and all(x[0] == 'lit' for x in t[1])
     at = t[0] == 'name' and types.get(tuple(t[1].split('.')) if '.' in t[1] else (d, t[1]))
-    if t[0] == 'array' or lits(t) or lits(at) or at == ('map',): return True
+    if t[0] == 'array' or literals(t) or literals(at) or at == ('map',): return True
     return t in SCALAR or at in SCALAR and not t[1].lower().endswith('id')
 def struct(d, name, fields, borrow, extra=''):
     if name.isupper() and len(name) > 2: name = name.capitalize()

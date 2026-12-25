@@ -1253,7 +1253,7 @@ mod tests {
   }
 
   #[test]
-  fn one_agent_giving_up_does_not_withdraw_anothers_request() {
+  fn one_agent_giving_up_leaves_the_request_of_another() {
     let store = AnnotationStore::new();
     let first = store.begin_collect(Some("Header?".to_string()));
     let second = store.begin_collect(None);

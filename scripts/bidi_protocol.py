@@ -177,8 +177,8 @@ def merged(options):
     out = []
     for n in order:
         told = seen[n]; o, t, d = told[0]
-        lits = [x for _, u, e in told for x, _ in branches(u, e)]
-        if len(told) > 1 and all(x[0] == 'lit' for x in lits): t = ('union', list(dict.fromkeys(lits)))
+        literals = [x for _, u, e in told for x, _ in branches(u, e)]
+        if len(told) > 1 and all(x[0] == 'lit' for x in literals): t = ('union', list(dict.fromkeys(literals)))
         elif len(told) > 1 and any(solid(u, e)[0] == ('name', 'string') for _, u, e in told): t = ('name', 'string')
         out.append((n, len(told) < len(options) or any(o for o, _, _ in told), t, d))
     return out
@@ -202,8 +202,8 @@ def tag_of(members):
     told = [fields_of(t, d) for t, d in members]
     if None in told: return None
     for n, _, _, _ in told[0]:
-        lits = [next((x for m, o, x, _ in f if m == n and x[0] == 'lit' and not o), None) for f in told]
-        if None not in lits and len(set(lits)) == len(lits): return n
+        literals = [next((x for m, o, x, _ in f if m == n and x[0] == 'lit' and not o), None) for f in told]
+        if None not in literals and len(set(literals)) == len(literals): return n
     return None
 
 
@@ -265,10 +265,10 @@ def define(name, t, domain):
     # Beside a plain value, a union within stays what it is.
     simple = any(x[0] == 'name' and x[1] in PLAIN for x in t[1])
     members = [(x, domain) for x in t[1]] if simple else branches(t, domain)
-    lits = [m[0][1] for m in members if m[0][0] == 'lit']
+    literals = [m[0][1] for m in members if m[0][0] == 'lit']
     others = [m for m in members if m[0][0] != 'lit']
-    if lits:
-        body = ''.join(f'  #[serde(rename = "{x}")]\n  {VARIANT.get(x) or pascal(x)},\n' for x in lits)
+    if literals:
+        body = ''.join(f'  #[serde(rename = "{x}")]\n  {VARIANT.get(x) or pascal(x)},\n' for x in literals)
         body += ''.join(f'  #[serde(untagged)]\n  Of({rust(x, d, name, domain)}),\n' for x, d in others)
         copy = '' if others else 'Copy, Default, Eq, '
         if not others:

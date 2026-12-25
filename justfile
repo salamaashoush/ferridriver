@@ -87,11 +87,24 @@ test-backend backend:
 leak-check *args:
   cargo test -p ferridriver-script --features js-dump-leaks {{args}} -- --nocapture --test-threads=1
 
+# Spelling, as CI checks it. `cargo install typos-cli` provides it.
+spelling:
+  @if command -v typos > /dev/null; then typos; else echo 'typos is not installed: spelling not checked'; fi
+
 # Lint. `--workspace` so this is the same set CI lints: without it
 # clippy runs over default-members, which excludes ferridriver-node, and
 # a NAPI binding can then fail CI having passed locally.
-lint:
+lint: spelling
   cargo clippy --workspace --all-targets -- -D warnings
+
+# The documentation as CI builds it: a link nobody can follow is an error.
+doc-check:
+  RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps --exclude bdd-example
+
+# What only a Linux build compiles, linted from here through zig.
+lint-linux:
+  cargo-zigbuild clippy --workspace --all-targets --exclude bdd-example \
+    --target x86_64-unknown-linux-gnu --target-dir target/linux-lint -- -D warnings
 
 # The library with each browser alone beside Chromium. The workspace has them
 # all on, so nothing else notices code that needs one left out.

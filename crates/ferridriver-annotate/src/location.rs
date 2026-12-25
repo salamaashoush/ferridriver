@@ -213,11 +213,11 @@ const INSPECT_POINT_PROBE_JS: &str = r"
   const exactSelector = uniqueSelector(el);
 
   let isFixed = false;
-  let anc = el;
+  let ancestor = el;
   let depth = 0;
-  while (anc && anc.nodeType === 1 && depth < 12) {
+  while (ancestor && ancestor.nodeType === 1 && depth < 12) {
     try {
-      const pos = window.getComputedStyle(anc).position;
+      const pos = window.getComputedStyle(ancestor).position;
       if (pos === 'fixed' || pos === 'sticky') {
         isFixed = true;
         break;
@@ -225,7 +225,7 @@ const INSPECT_POINT_PROBE_JS: &str = r"
     } catch (_) {
       break;
     }
-    anc = parentElementOf(anc);
+    ancestor = parentElementOf(ancestor);
     depth++;
   }
 
@@ -278,11 +278,11 @@ const HARVEST_PIN_TARGET_JS: &str = r"
   const exactSelector = uniqueSelector(el);
 
   let isFixed = false;
-  let anc = el;
+  let ancestor = el;
   let depth = 0;
-  while (anc && anc.nodeType === 1 && depth < 12) {
+  while (ancestor && ancestor.nodeType === 1 && depth < 12) {
     try {
-      const pos = window.getComputedStyle(anc).position;
+      const pos = window.getComputedStyle(ancestor).position;
       if (pos === 'fixed' || pos === 'sticky') {
         isFixed = true;
         break;
@@ -290,7 +290,7 @@ const HARVEST_PIN_TARGET_JS: &str = r"
     } catch (_) {
       break;
     }
-    anc = parentElementOf(anc);
+    ancestor = parentElementOf(ancestor);
     depth++;
   }
 
@@ -513,12 +513,12 @@ pub(crate) async fn harvest_region_children(page: &Page, rect: ViewportRect) -> 
         const el = nodes[i];
         const r = el.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0) continue;
-        const ix1 = Math.max(rx1, r.left);
-        const iy1 = Math.max(ry1, r.top);
-        const ix2 = Math.min(rx2, r.right);
-        const iy2 = Math.min(ry2, r.bottom);
-        const iw = ix2 - ix1;
-        const ih = iy2 - iy1;
+        const left = Math.max(rx1, r.left);
+        const top = Math.max(ry1, r.top);
+        const right = Math.min(rx2, r.right);
+        const bottom = Math.min(ry2, r.bottom);
+        const iw = right - left;
+        const ih = bottom - top;
         if (iw <= 0 || ih <= 0) continue;
         const overlap = iw * ih;
         const elArea = Math.max(1, r.width * r.height);
