@@ -10,6 +10,7 @@ use super::callbacks::{PageCallbacks, RouteOwner, SavedCallback, with_page_callb
 use super::events::call_predicate_truthy;
 use super::options::{parse_route_times, parse_unroute_behavior, url_value_to_matcher};
 use crate::bindings::identity::RequestObject;
+use crate::bindings::listeners::Emitter;
 use crate::bindings::network::{RouteJs, SharedRoute, take_route};
 
 /// Ask the predicate, if the route has one, and call the handler with the
@@ -101,21 +102,25 @@ pub(crate) fn prepare_route<'js>(
   };
 
   let handler_page = page.cloned();
+  let emitter = match &owner {
+    RouteOwner::Page(id) => Emitter::Page(*id),
+    RouteOwner::Context(name) => Emitter::Context(name.clone()),
+  };
   let rust_handler: ferridriver::route::RouteHandler = Arc::new(move |route| {
     let vm = vm.clone();
     let page = handler_page.clone();
+    let emitter = emitter.clone();
     tokio::spawn(async move {
       let _: Result<(), crate::error::ScriptError> = crate::vm_with!(vm => |ctx| {
         let request = route.request();
         let route: SharedRoute = Arc::new(std::sync::Mutex::new(Some(route)));
         if let Err(error) = run_handler(&ctx, id, has_predicate, &route, request, page).await {
-          // Playwright leaves the request pending and the error unhandled, or
-          // aborts the request where an 'error' listener takes the error. It
-          // is never let through.
+          // Playwright leaves the request pending where nobody listens for the
+          // error, and aborts it otherwise. It is never let through.
           if let Some(route) = take_route(&route) {
             route.answer(ferridriver::route::AbortReason::Failed);
           }
-          ferrijs_std::uncaught::report_error(&ctx, &error);
+          crate::bindings::listeners::fail(&ctx, &emitter, "route", &error);
         }
       })
       .await;

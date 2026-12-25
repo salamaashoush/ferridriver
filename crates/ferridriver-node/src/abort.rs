@@ -225,6 +225,12 @@ mod load {
       armed.set("fire", fire)?;
       Ok(armed)
     })?;
+    let classes: Vec<Unknown<'_>> = ["Page", "BrowserContext"]
+      .into_iter()
+      .map(|class| exports.get_named_property(class))
+      .collect::<Result<_>>()?;
+    let hear_errors: Function<'_, Vec<Unknown<'_>>, ()> = env.run_script(crate::emitter::ERROR_EVENT)?;
+    hear_errors.call(classes)?;
     let wrap: Function<'_, FnArgs<(Arm<'_>, Object<'_>)>, ()> = env.run_script(WRAP_CLASSES)?;
     wrap.call((arm, exports).into())
   }

@@ -35,6 +35,9 @@ use super::page::callbacks::RouteOwner;
 /// than a busy VM listens.
 const CAPACITY: usize = 1024;
 
+/// The event a failed listener or route handler is told by.
+const ERROR: &str = "error";
+
 /// What the listeners are on. Objects are minted freely for one page or
 /// context, so those go by what the core knows them by.
 #[derive(Clone, PartialEq, Eq)]
@@ -234,12 +237,36 @@ fn call<'js>(
   Ok(())
 }
 
-/// What a listener throws, or what the promise it returns rejects with, is
-/// uncaught, as in Playwright's `EventEmitter._callHandler`.
+/// The failure of a listener of `event`, or of a route handler: the `error`
+/// listeners of the same emitter get it, as in Playwright's
+/// `EventEmitter._handleListenerError`. Without any, or from one of them, it is
+/// uncaught.
+pub(crate) fn fail(ctx: &Ctx<'_>, emitter: &Emitter, event: &str, error: &rquickjs::Error) {
+  let is_heard = event != ERROR
+    && with_registry(ctx, |r| {
+      let mut listeners = r.listeners.iter();
+      listeners.any(|listener| &listener.emitter == emitter && listener.event == ERROR)
+    })
+    .unwrap_or(false);
+  if !is_heard {
+    return ferrijs_std::uncaught::report_error(ctx, error);
+  }
+  let thrown = if error.is_exception() {
+    Ok(ctx.catch())
+  } else {
+    rquickjs::Exception::from_message(ctx.clone(), &error.to_string()).map(rquickjs::Exception::into_value)
+  };
+  if let Err(error) = thrown.and_then(|thrown| emit(ctx, emitter, ERROR, &thrown)) {
+    ferrijs_std::uncaught::report_error(ctx, &error);
+  }
+}
+
+/// What becomes of a listener's call: see [`fail`] for one that throws, or
+/// whose promise rejects.
 fn settle<'js>(ctx: &Ctx<'js>, emitter: Emitter, event: String, returned: rquickjs::Result<Value<'js>>) {
   let promise = match returned {
     Ok(value) => value.into_promise(),
-    Err(error) => return ferrijs_std::uncaught::report_error(ctx, &error),
+    Err(error) => return fail(ctx, &emitter, &event, &error),
   };
   let Some(promise) = promise else { return };
   let Ok(id) = with_registry(ctx, |r| {
@@ -262,11 +289,11 @@ fn settle<'js>(ctx: &Ctx<'js>, emitter: Emitter, event: String, returned: rquick
       let position = r.pending.iter().position(|pending| pending.id == id)?;
       Some(r.pending.swap_remove(position))
     });
-    let ignored = matches!(&pending, Ok(Some(pending)) if pending.ignored);
-    if let Err(error) = settled
-      && !ignored
-    {
-      ferrijs_std::uncaught::report_error(&task_ctx, &error);
+    let (Err(error), Ok(Some(pending))) = (settled, pending) else {
+      return;
+    };
+    if !pending.ignored {
+      fail(&task_ctx, &pending.emitter, &pending.event, &error);
     }
   });
 }

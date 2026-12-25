@@ -187,7 +187,7 @@ ferridriver serves `ferrimock` itself. Install the package from npm as well if y
 
 ## When a handler fails
 
-A handler that throws, or whose promise rejects, fails the running test with its error, so an `expect()` inside a handler counts. A request it had not answered yet is aborted rather than let through. In Node, with `@ferridriver/node`, the error is an unhandled rejection.
+A handler that throws, or whose promise rejects, fails the running test with its error, so an `expect()` inside a handler counts. A request it had not answered yet is aborted rather than let through. In Node, with `@ferridriver/node`, the error is an unhandled rejection. Where the page or the context of the route has an `error` listener, that gets the error instead.
 
 ## Context-wide routing
 

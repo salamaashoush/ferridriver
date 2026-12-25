@@ -2840,6 +2840,8 @@ export interface PageEventMap {
   framedetached: Frame;
   framenavigated: Frame;
   load: Page;
+  /** What a listener or a route handler of the page failed with. Uncaught when nobody listens for it. */
+  error: Error;
   pageerror: Error;
   popup: Page;
   request: Request;
@@ -2869,6 +2871,8 @@ export interface BrowserContextEventMap {
   response: Response;
   /** Chromium only. */
   serviceworker: Worker;
+  /** What a listener or a route handler of the context failed with. Uncaught when nobody listens for it. */
+  error: Error;
   weberror: WebError;
 }
 
@@ -2878,6 +2882,7 @@ export type BrowserContextEvent =
   | 'dialog'
   | 'dialogclosed'
   | 'download'
+  | 'error'
   | 'frameattached'
   | 'framedetached'
   | 'framenavigated'
@@ -2899,6 +2904,7 @@ export type PageEvent =
   | 'dialogclosed'
   | 'domcontentloaded'
   | 'download'
+  | 'error'
   | 'filechooser'
   | 'frameattached'
   | 'framedetached'

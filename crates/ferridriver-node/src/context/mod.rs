@@ -65,8 +65,8 @@ impl BrowserContext {
 crate::macros::napi_event_emitter!(
   target: BrowserContext,
   arg: ContextEventArg,
-  ts_on: "event: 'page' | 'weberror' | 'download' | 'frameattached' | 'framedetached' | 'framenavigated' | 'pageclose' | 'pageload' | 'dialog' | 'dialogclosed' | 'console' | 'request' | 'response' | 'requestfinished' | 'requestfailed' | 'serviceworker' | 'close', listener: (arg: WebError | Download | Frame | Page | Dialog | ConsoleMessage | Request | Response | Worker | BrowserContext) => void",
-  ts_off: "event: 'page' | 'weberror' | 'download' | 'frameattached' | 'framedetached' | 'framenavigated' | 'pageclose' | 'pageload' | 'dialog' | 'dialogclosed' | 'console' | 'request' | 'response' | 'requestfinished' | 'requestfailed' | 'serviceworker' | 'close', listener?: (arg: WebError | Download | Frame | Page | Dialog | ConsoleMessage | Request | Response | Worker | BrowserContext) => void",
+  ts_on: "event: 'error' | 'page' | 'weberror' | 'download' | 'frameattached' | 'framedetached' | 'framenavigated' | 'pageclose' | 'pageload' | 'dialog' | 'dialogclosed' | 'console' | 'request' | 'response' | 'requestfinished' | 'requestfailed' | 'serviceworker' | 'close', listener: (arg: Error | WebError | Download | Frame | Page | Dialog | ConsoleMessage | Request | Response | Worker | BrowserContext) => void",
+  ts_off: "event: 'error' | 'page' | 'weberror' | 'download' | 'frameattached' | 'framedetached' | 'framenavigated' | 'pageclose' | 'pageload' | 'dialog' | 'dialogclosed' | 'console' | 'request' | 'response' | 'requestfinished' | 'requestfailed' | 'serviceworker' | 'close', listener?: (arg: Error | WebError | Download | Frame | Page | Dialog | ConsoleMessage | Request | Response | Worker | BrowserContext) => void",
   full
 );
 

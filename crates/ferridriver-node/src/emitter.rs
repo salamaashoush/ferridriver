@@ -11,6 +11,88 @@ use std::sync::{Arc, Mutex};
 use napi::Result;
 use napi::bindgen_prelude::{Function, FunctionRef, ToNapiValue};
 
+/// `page.on('error')` and `context.on('error')`: what a listener or a route
+/// handler of the object fails with, as in Playwright's
+/// `EventEmitter._handleListenerError`. Without a listener for it, or from one
+/// of them, a failure is uncaught.
+///
+/// No event of the core stands behind it, so it lives where the listeners are
+/// called. Each function is adapted once per object, so that `off` and
+/// `unroute` still find it.
+#[cfg(not(test))]
+pub(crate) const ERROR_EVENT: &str = r"(classes => {
+  const heard = new WeakMap();
+  const adapted = new WeakMap();
+  const tell = (owner, error) => {
+    const listeners = [...(heard.get(owner) ?? [])];
+    for (const { listener, once } of listeners) {
+      if (once) owner.off('error', listener);
+      listener.call(owner, error);
+    }
+    return listeners.length > 0;
+  };
+  const adapt = (owner, callback, make) => {
+    if (!adapted.has(owner)) adapted.set(owner, new WeakMap());
+    const known = adapted.get(owner);
+    if (!known.has(callback)) known.set(callback, make());
+    return known.get(callback);
+  };
+  const listening = (owner, listener) => adapt(owner, listener, () => (...args) => {
+    const failed = error => {
+      if (!tell(owner, error)) throw error;
+    };
+    let result;
+    try {
+      result = listener.apply(owner, args);
+    } catch (error) {
+      return failed(error);
+    }
+    if (typeof result?.then === 'function') result.then(undefined, failed);
+  });
+  const routing = (owner, handler) => adapt(owner, handler, () => async (route, request) => {
+    try {
+      await handler(route, request);
+    } catch (error) {
+      if (!tell(owner, error)) throw error;
+      await route.abort().catch(() => {});
+    }
+  });
+  const patch = (proto, name, replace) => {
+    const original = proto[name];
+    Object.defineProperty(proto, name, { configurable: true, writable: true, value: replace(original) });
+  };
+  for (const { prototype } of classes) {
+    for (const name of ['on', 'addListener', 'once', 'prependListener', 'prependOnceListener']) {
+      const [once, front] = [/once/i.test(name), name.startsWith('prepend')];
+      patch(prototype, name, original => function (event, listener) {
+        if (typeof listener !== 'function') return original.call(this, event, listener);
+        if (event !== 'error') return original.call(this, event, listening(this, listener));
+        original.call(this, event, listener);
+        const listeners = heard.get(this) ?? [];
+        heard.set(this, front ? [{ listener, once }, ...listeners] : [...listeners, { listener, once }]);
+        return this;
+      });
+    }
+    for (const name of ['off', 'removeListener']) {
+      patch(prototype, name, original => function (event, listener) {
+        if (event !== 'error') return original.call(this, event, listener && listening(this, listener));
+        heard.set(this, (heard.get(this) ?? []).filter(known => listener && known.listener !== listener));
+        return original.call(this, event, listener);
+      });
+    }
+    patch(prototype, 'removeAllListeners', original => function (event) {
+      if (event === undefined || event === 'error') heard.delete(this);
+      return original.call(this, event);
+    });
+    patch(prototype, 'route', original => function (url, handler, options) {
+      return original.call(this, url, typeof handler === 'function' ? routing(this, handler) : handler, options);
+    });
+    patch(prototype, 'unroute', original => function (url, handler) {
+      return original.call(this, url, handler && routing(this, handler));
+    });
+  }
+})";
+
 struct ListenerEntry<Arg: ToNapiValue + 'static, Id> {
   event: String,
   id: Id,
