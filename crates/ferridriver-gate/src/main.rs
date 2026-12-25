@@ -64,6 +64,7 @@ const BUILD: &[&str] = &[
   "--bin=ferridriver-adb-fixture",
   "--bin=ferridriver-runtime-probe",
   "--bin=ferridriver-websocket-probe",
+  "--bin=sidecar_echo",
 ];
 
 /// The suites that drive browsers, as `--only` names them.
