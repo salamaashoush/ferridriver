@@ -190,6 +190,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     # A cold Windows build of every test target alone took most of an hour.
     timeout-minutes: 90
+    env:
+      # A step of the gate; a cold build is the longest.
+      FERRIDRIVER_GATE_TIMEOUT: 3600
     strategy:
       fail-fast: false
       matrix:
@@ -197,7 +200,7 @@ jobs:
           - { os: ubuntu-latest, id: e2e-chromium, gate: --only e2e --project chromium, install: chromium firefox webkit axe ffmpeg }
           - { os: ubuntu-latest, id: e2e-chromium-ws, gate: --only e2e --project chromium-ws, install: chromium axe ffmpeg }
           - { os: ubuntu-latest, id: e2e-firefox, gate: --only e2e --project firefox, install: chromium firefox axe ffmpeg }
-          - { os: ubuntu-latest, id: e2e-firefox-bidi, gate: --only e2e --project firefox-bidi, install: chromium moz-firefox axe ffmpeg }
+          - { os: ubuntu-latest, id: e2e-firefox-bidi, gate: --only e2e --project firefox-bidi, install: chromium firefox moz-firefox axe ffmpeg }
           - { os: ubuntu-latest, id: e2e-webkit, gate: --only e2e --project webkit, install: chromium webkit axe ffmpeg }
           - { os: ubuntu-latest, id: integration, gate: --only integration, install: chromium chromedriver firefox moz-firefox webkit axe }
           - { os: ubuntu-latest, id: bdd, gate: --only bdd, install: chromium }
@@ -264,7 +267,6 @@ jobs:
         run: cargo gate test ${{ matrix.gate }}
         env:
           FERRIDRIVER_GATE_WORKERS: ${{ runner.os == 'macOS' && 3 || 4 }}
-          FERRIDRIVER_GATE_TIMEOUT: ${{ matrix.os == 'windows-11-arm' && 3600 || 1800 }}
           # Printed only when the test fails; see waits_listen_from_call.rs.
           FERRIDRIVER_TEST_TRACE: ferridriver::backend::bidi=trace
 

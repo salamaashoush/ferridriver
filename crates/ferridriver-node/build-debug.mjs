@@ -10,3 +10,21 @@ const build = await buildProject({
   cargoOptions: ['--locked', '--workspace', '--lib'],
 });
 await build.task;
+
+// The loader says only that it found no binding, whatever the reason was.
+const { default: { platform, arch, versions } } = await import('node:process');
+const { readdirSync } = await import('node:fs');
+const folder = dirname(fileURLToPath(import.meta.url));
+const built = readdirSync(folder).filter(name => name.endsWith('.node'));
+for (const name of built) {
+  try {
+    process.dlopen({ exports: {} }, `${folder}/${name}`);
+  } catch (error) {
+    console.error(`${name} does not load on ${platform}-${arch} (Bun ${versions.bun}): ${error.message}`);
+    process.exit(1);
+  }
+}
+if (built.length === 0) {
+  console.error('the build left no .node file');
+  process.exit(1);
+}
