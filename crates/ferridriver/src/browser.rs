@@ -297,6 +297,23 @@ impl Browser {
     Self::from_state_unwatched(state).watch_connection(closed)
   }
 
+  /// Launch, or connect to, the browser of a plan the test runner made.
+  ///
+  /// Boxed as a trait object: whoever spawns or nests it is spared the proof
+  /// that everything a launch holds is `Send`, which rustc otherwise repeats
+  /// in each crate, to a depth past its limit.
+  #[doc(hidden)]
+  pub fn launch_with_plan(
+    plan: crate::options::LaunchPlan,
+    connection: crate::state::ConnectMode,
+  ) -> futures::future::BoxFuture<'static, Result<Self>> {
+    Box::pin(async move {
+      let mut state = BrowserState::with_plan(connection, plan);
+      Box::pin(state.ensure_browser()).await?;
+      Ok(Self::from_state(state))
+    })
+  }
+
   fn from_state_unwatched(state: BrowserState) -> Self {
     let version: Arc<str> = state
       .default_browser()

@@ -896,7 +896,7 @@ pub struct PdfMargin {
 #[derive(Debug, Clone, Default)]
 pub struct PdfOptions {
   /// Paper format keyword. Case-insensitive match against
-  /// [`pdf_paper_format_size`]: `Letter`, `Legal`, `Tabloid`, `Ledger`,
+  /// `Letter`, `Legal`, `Tabloid`, `Ledger`,
   /// `A0`..`A6`. When set, overrides `width`/`height`.
   pub format: Option<String>,
   /// Filesystem path to additionally write the generated PDF to.

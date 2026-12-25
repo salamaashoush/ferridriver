@@ -6,7 +6,7 @@
 //! it and call `dispatch_message`.
 //!
 //! Navigation waits are driven entirely off the per-session
-//! [`crate::backend::navigation::Navigations`] (commit + lifecycle, both gated on the
+//! `Navigations` (commit + lifecycle, both gated on the
 //! navigation's `loaderId`). `Page.loadEventFired` / `Page.domContentEventFired`
 //! are deliberately ignored — they're page-level events with no
 //! loaderId, so a late-arriving `loadEventFired` from a previous

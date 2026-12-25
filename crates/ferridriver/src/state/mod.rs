@@ -207,7 +207,7 @@ impl BrowserInstance {
 }
 
 /// Per-instance runtime launch overrides layered above both the state's base
-/// [`crate::options::LaunchPlan`] and any configured [`InstanceOverridesFn`].
+/// [`crate::options::LaunchPlan`] and any overrides configured for the instance.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RuntimeLaunchOverrides {
   pub browser_kind: Option<crate::options::BrowserKind>,

@@ -191,6 +191,13 @@ pub fn drain_child_output(child: &mut tokio::process::Child) -> StderrTail {
 ///
 /// # Errors
 /// When the runtime cannot watch the pipe.
+#[cfg_attr(
+  windows,
+  expect(
+    clippy::unnecessary_wraps,
+    reason = "only on Unix can the runtime refuse to watch a pipe"
+  )
+)]
 pub fn drain_pipe(reader: std::io::PipeReader) -> std::io::Result<StderrTail> {
   let tail = StderrTail::default();
   #[cfg(unix)]

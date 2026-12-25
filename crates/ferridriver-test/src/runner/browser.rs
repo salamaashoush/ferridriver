@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use ferridriver::Browser;
 use ferridriver::options::LaunchPlan;
-use ferridriver::state::{BrowserState, ConnectMode};
+use ferridriver::state::ConnectMode;
 
 use super::TestRunner;
 
@@ -58,7 +58,7 @@ impl TestRunner {
         return None;
       },
     };
-    let browser = match Box::pin(launch_with_plan(launch_plan.clone(), connection.clone())).await {
+    let browser = match Browser::launch_with_plan(launch_plan.clone(), connection.clone()).await {
       Ok(b) => Arc::new(b),
       Err(e) => {
         eprintln!("Failed to launch browser: {e}");
@@ -153,24 +153,6 @@ pub(super) fn build_launch_plan(browser_config: &crate::config::BrowserConfig) -
       ..Default::default()
     });
   Ok(plan)
-}
-
-/// Launch a browser using the runner's internal `LaunchPlan`. Wraps
-/// `BrowserState::with_plan` + `Browser::from_state` so callers don't
-/// need to repeat the handshake-await dance.
-///
-/// Boxed as a trait object: whoever spawns or nests it is spared the proof
-/// that everything a launch holds is `Send`, which rustc otherwise repeats
-/// to a depth past its limit.
-pub(crate) fn launch_with_plan(
-  plan: LaunchPlan,
-  connection: ConnectMode,
-) -> futures::future::BoxFuture<'static, ferridriver::error::Result<Browser>> {
-  Box::pin(async move {
-    let mut state = BrowserState::with_plan(connection, plan);
-    Box::pin(state.ensure_browser()).await?;
-    Ok(Browser::from_state(state))
-  })
 }
 
 /// Lazy-launch handle for a worker's browser. The browser is launched
@@ -340,7 +322,7 @@ impl BrowserHandle {
           let recycle_contexts = self.recycle_contexts;
           // A cancelled fixture must not abandon a session still being created by the driver.
           let task = tokio::spawn(async move {
-            let browser = Arc::new(launch_with_plan(plan, connection).await?);
+            let browser = Arc::new(Browser::launch_with_plan(plan, connection).await?);
             browser.set_context_recycling(recycle_contexts).await;
             let _ = cell.set(Arc::clone(&browser));
             Ok(browser)

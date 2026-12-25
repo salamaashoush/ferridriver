@@ -16,7 +16,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use ferridriver::Browser;
 use ferridriver::options::LaunchPlan;
-use ferridriver::state::{BrowserState, ConnectMode};
+use ferridriver::state::ConnectMode;
 
 use crate::config::BrowserConfig;
 
@@ -924,9 +924,7 @@ fn browser_fixture(browser_config: &BrowserConfig) -> ferridriver::error::Result
           firefox_user_prefs: prefs,
           ..Default::default()
         };
-        let mut state = BrowserState::with_plan(ConnectMode::Launch, plan);
-        Box::pin(state.ensure_browser()).await?;
-        let browser = Browser::from_state(state);
+        let browser = Browser::launch_with_plan(plan, ConnectMode::Launch).await?;
         Ok(erase(Arc::new(browser)))
       })
     }),

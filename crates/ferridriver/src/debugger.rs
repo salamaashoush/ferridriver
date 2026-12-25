@@ -490,11 +490,7 @@ impl Drop for PausedGuard {
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-      if state.active_pause_id == Some(self.pause_id) {
-        clear_paused_and_bump(&mut state, &self.inner.epoch_tx)
-      } else {
-        false
-      }
+      state.active_pause_id == Some(self.pause_id) && clear_paused_and_bump(&mut state, &self.inner.epoch_tx)
     };
     if was_active {
       emit_paused_state_changed_inner(&self.inner);
