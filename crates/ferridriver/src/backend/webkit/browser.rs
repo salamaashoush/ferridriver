@@ -217,8 +217,9 @@ impl WebKitBrowser {
   /// been registered. A link that opens a window asks the UI process for a
   /// policy decision first, and only creates the window once the answer is
   /// back in its web process, after the click has returned. So each page's
-  /// web process is asked something: its reply comes after it created any
-  /// window, and the UI process announces a window as it creates it.
+  /// web process is asked something twice: its first reply comes after the
+  /// UI process has read what the link asked, its second after the answer
+  /// created the window, which the UI process announces as it does.
   pub(crate) async fn popups_settled(&self) -> crate::error::Result<()> {
     let pages: Vec<WebKitPage> = self
       .inner
@@ -226,10 +227,10 @@ impl WebKitBrowser {
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
       .clone();
-    let round_trips = pages
-      .iter()
-      .filter(|page| !page.is_closed())
-      .map(WebKitPage::web_process_round_trip);
+    let round_trips = pages.iter().filter(|page| !page.is_closed()).map(|page| async {
+      page.web_process_round_trip().await?;
+      page.web_process_round_trip().await
+    });
     for answer in futures::future::join_all(round_trips).await {
       if let Err(error) = answer {
         tracing::debug!(%error, "a page closed while its popups were being counted");
