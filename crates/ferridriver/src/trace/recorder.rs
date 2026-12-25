@@ -1,8 +1,8 @@
 //! Disk-spooled [`TraceRecorder`] and Playwright v8 trace zip exporter.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use crate::error::{FerriError, Result};
@@ -232,7 +232,7 @@ pub struct TraceRecorder {
   snapshot_epoch: AtomicU64,
   /// Inline pre-flush secret redactor applied to every JSONL trace line,
   /// network entry, and text resource BEFORE bytes hit disk.
-  redactor: RwLock<TraceRedactor>,
+  redactor: TraceRedactor,
 }
 
 /// Process-global source for [`TraceRecorder::snapshot_epoch`] values.
@@ -283,30 +283,8 @@ impl TraceRecorder {
       context_options,
       spool_version: AtomicU64::new(0),
       snapshot_epoch: AtomicU64::new(NEXT_SNAPSHOT_EPOCH.fetch_add(1, Ordering::Relaxed)),
-      redactor: RwLock::new(redactor),
+      redactor,
     })
-  }
-
-  /// Attach or replace the live [`ScopedSecretStore`] used for pre-flush
-  /// redaction (including dynamically registered ephemeral TOTP/OTP codes).
-  pub fn set_scoped_secrets(&self, store: Arc<ScopedSecretStore>) {
-    let mut guard = self.redactor.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.scoped = Some(store);
-  }
-
-  /// Attach or replace the static [`Secrets`] redactor used for pre-flush
-  /// trace redaction.
-  pub fn set_secrets(&self, secrets: Secrets) {
-    let mut guard = self.redactor.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.secrets = Some(secrets);
-  }
-
-  fn current_redactor(&self) -> TraceRedactor {
-    self
-      .redactor
-      .read()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .clone()
   }
 
   /// Title of the current chunk, as the viewer shows it.
@@ -482,7 +460,7 @@ impl TraceRecorder {
 
   pub(crate) fn push_event(&self, event: &TraceEvent) {
     let line = serialize_event(event);
-    let redactor = self.current_redactor();
+    let redactor = &self.redactor;
     let redacted = redactor.redact_str(&line);
     self
       .spool
@@ -493,7 +471,7 @@ impl TraceRecorder {
   }
 
   pub(crate) fn push_resource(&self, resource: &TraceResource) {
-    let redactor = self.current_redactor();
+    let redactor = &self.redactor;
     let redacted_bytes = redactor.redact_resource_bytes(&resource.name, &resource.bytes);
     let mut spool = self.spool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     match redacted_bytes {
@@ -549,7 +527,7 @@ impl TraceRecorder {
       self.title().as_deref(),
       &self.context_options,
     );
-    let redactor = self.current_redactor();
+    let redactor = &self.redactor;
     let first_line = redactor.redact_str(&first_line);
     let current_location = self.location();
     let mut location = if current_location.owned {
@@ -624,12 +602,12 @@ impl TraceRecorder {
     // Written beside the trace first: a recording left on disk (a live
     // directory, a run that is inspected before its zip is opened) is
     // then a complete trace on its own, network tab included.
-    let redactor = self.current_redactor();
-    self.persist_network(network_entries, &redactor);
+    let redactor = &self.redactor;
+    self.persist_network(network_entries, redactor);
     let snapshot = self.snapshot_spool()?;
     let file =
       std::fs::File::create(path).map_err(|e| FerriError::io(format!("create trace zip {}", path.display()), e))?;
-    write_trace_zip(&snapshot, file, network_entries, &redactor)
+    write_trace_zip(&snapshot, file, network_entries, redactor)
   }
 
   /// Write the chunk's network stream to `<name>.network`, redacting secrets
@@ -654,10 +632,10 @@ impl TraceRecorder {
   ///
   /// Errors if serialization or the zip write fails.
   pub(crate) fn export_to_vec(&self, network_entries: &[serde_json::Value]) -> Result<Vec<u8>> {
-    let redactor = self.current_redactor();
+    let redactor = &self.redactor;
     let snapshot = self.snapshot_spool()?;
     let mut cursor = std::io::Cursor::new(Vec::new());
-    write_trace_zip(&snapshot, &mut cursor, network_entries, &redactor)?;
+    write_trace_zip(&snapshot, &mut cursor, network_entries, redactor)?;
     Ok(cursor.into_inner())
   }
 }

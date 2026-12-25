@@ -351,21 +351,6 @@ impl BrowserState {
     Ok(())
   }
 
-  /// Convenience wrapper around [`Self::launch_instance`] that forces
-  /// `request.preserve_state = true`.
-  ///
-  /// # Errors
-  ///
-  /// Propagates any error from [`Self::launch_instance`].
-  pub async fn relaunch_instance_preserving_state(
-    state: &Arc<tokio::sync::RwLock<Self>>,
-    session: &str,
-    mut request: LaunchInstanceRequest,
-  ) -> Result<LaunchInstanceOutcome> {
-    request.preserve_state = true;
-    Box::pin(Self::launch_instance(state, session, request)).await
-  }
-
   pub(super) fn prepare_allocation(&mut self, instance: &str) -> allocation::Start {
     let (generation, owner, completion) = self.begin_allocation(instance);
     allocation::Start {

@@ -212,7 +212,7 @@ impl BrowserInstance {
 /// Per-instance runtime launch overrides layered above both the state's base
 /// [`crate::options::LaunchPlan`] and any overrides configured for the instance.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct RuntimeLaunchOverrides {
+pub(crate) struct RuntimeLaunchOverrides {
   pub browser_kind: Option<crate::options::BrowserKind>,
   pub backend_kind: Option<BackendKind>,
   pub headless: Option<bool>,
@@ -236,8 +236,7 @@ pub struct InstanceInfo {
   pub alive: bool,
 }
 
-/// Request parameters for [`BrowserState::launch_instance`] and
-/// [`BrowserState::relaunch_instance_preserving_state`].
+/// Request parameters for [`BrowserState::launch_instance`].
 #[derive(Debug, Clone, Default)]
 pub struct LaunchInstanceRequest {
   pub browser_kind: Option<crate::options::BrowserKind>,
@@ -253,7 +252,7 @@ pub struct LaunchInstanceRequest {
   pub restore_wait_until: Option<crate::options::LoadState>,
 }
 
-/// Result of [`BrowserState::launch_instance`] / [`BrowserState::relaunch_instance_preserving_state`].
+/// Result of [`BrowserState::launch_instance`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct LaunchInstanceOutcome {
   pub info: InstanceInfo,
@@ -1405,16 +1404,6 @@ impl BrowserState {
     let mut infos: Vec<InstanceInfo> = self.instances.iter().map(|(name, inst)| inst.info(name)).collect();
     infos.sort_by(|a, b| a.instance.cmp(&b.instance));
     infos
-  }
-
-  /// Install runtime launch overrides for `instance`.
-  pub fn set_runtime_overrides(&mut self, instance: impl Into<String>, overrides: RuntimeLaunchOverrides) {
-    self.runtime_overrides.insert(instance.into(), overrides);
-  }
-
-  /// Remove and return any runtime launch overrides registered for `instance`.
-  pub fn clear_runtime_overrides(&mut self, instance: &str) -> Option<RuntimeLaunchOverrides> {
-    self.runtime_overrides.remove(instance)
   }
 }
 

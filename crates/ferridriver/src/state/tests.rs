@@ -855,8 +855,8 @@ mod runtime_launch_override_tests {
     assert_eq!(headless_eff.chromium_path, "/fake/cache/chrome-headless-shell");
 
     // Flipping headless -> false MUST NOT reuse chrome-headless-shell.
-    state.set_runtime_overrides(
-      "default",
+    state.runtime_overrides.insert(
+      "default".into(),
       RuntimeLaunchOverrides {
         headless: Some(false),
         ..Default::default()
@@ -876,7 +876,7 @@ mod runtime_launch_override_tests {
     );
 
     // Clearing runtime overrides reverts to the base plan.
-    assert!(state.clear_runtime_overrides("default").is_some());
+    assert!(state.runtime_overrides.remove("default").is_some());
     let (_, reverted_eff) = state
       .launch_spec_for("default")
       .resolve_off_lock("default")
@@ -898,8 +898,8 @@ mod runtime_launch_override_tests {
         ..Default::default()
       },
     );
-    state.set_runtime_overrides(
-      "default",
+    state.runtime_overrides.insert(
+      "default".into(),
       RuntimeLaunchOverrides {
         headless: Some(false),
         ..Default::default()
@@ -914,8 +914,8 @@ mod runtime_launch_override_tests {
     assert_eq!(eff.chromium_path, "/custom/my-chrome");
 
     // Adding a channel override bypasses the base explicit executable path.
-    state.set_runtime_overrides(
-      "default",
+    state.runtime_overrides.insert(
+      "default".into(),
       RuntimeLaunchOverrides {
         headless: Some(false),
         channel: Some("chromium".to_owned()),
@@ -957,8 +957,8 @@ mod runtime_launch_override_tests {
     assert_eq!(resolver_calls.load(Ordering::Relaxed), 1);
 
     // With force_launch = true, resolver is skipped and ConnectMode::Launch is forced.
-    state.set_runtime_overrides(
-      "default",
+    state.runtime_overrides.insert(
+      "default".into(),
       RuntimeLaunchOverrides {
         force_launch: true,
         headless: Some(false),
@@ -1000,8 +1000,8 @@ mod runtime_launch_override_tests {
         ..Default::default()
       })
     }));
-    state.set_runtime_overrides(
-      "default",
+    state.runtime_overrides.insert(
+      "default".into(),
       RuntimeLaunchOverrides {
         browser_kind: Some(BrowserKind::Firefox),
         args: vec!["--firefox-only-arg".to_owned()],
@@ -1038,8 +1038,8 @@ mod runtime_launch_override_tests {
     );
 
     // Lightpanda + headless: None defaults to headless: true even when base is headed.
-    state.set_runtime_overrides(
-      "default",
+    state.runtime_overrides.insert(
+      "default".into(),
       RuntimeLaunchOverrides {
         browser_kind: Some(BrowserKind::Lightpanda),
         ..Default::default()
@@ -1055,8 +1055,8 @@ mod runtime_launch_override_tests {
     assert!(lp_default.headless);
 
     // Lightpanda + headless: false is rejected.
-    state.set_runtime_overrides(
-      "default",
+    state.runtime_overrides.insert(
+      "default".into(),
       RuntimeLaunchOverrides {
         browser_kind: Some(BrowserKind::Lightpanda),
         headless: Some(false),
@@ -1072,8 +1072,8 @@ mod runtime_launch_override_tests {
 
     // Safari + headless: None defaults to headless: false even when base is headless.
     state.headless = true;
-    state.set_runtime_overrides(
-      "default",
+    state.runtime_overrides.insert(
+      "default".into(),
       RuntimeLaunchOverrides {
         browser_kind: Some(BrowserKind::Safari),
         ..Default::default()
@@ -1089,8 +1089,8 @@ mod runtime_launch_override_tests {
     assert!(!safari_default.headless);
 
     // Safari + headless: true is rejected.
-    state.set_runtime_overrides(
-      "default",
+    state.runtime_overrides.insert(
+      "default".into(),
       RuntimeLaunchOverrides {
         browser_kind: Some(BrowserKind::Safari),
         headless: Some(true),

@@ -312,21 +312,6 @@ pub(crate) fn spki_sha256_from_der(der: &[u8]) -> Result<String> {
   Ok(base64::engine::general_purpose::STANDARD.encode(digest))
 }
 
-/// Compute Chromium SPKI SHA-256 hashes for every certificate block in a PEM
-/// string.
-///
-/// # Errors
-///
-/// Returns [`FerriError::InvalidArgument`] if the PEM or any embedded X.509
-/// certificate is malformed.
-#[doc(hidden)]
-pub fn spki_sha256_from_pem(pem: &str) -> Result<Vec<String>> {
-  extract_pem_certificates(pem)?
-    .iter()
-    .map(|der| spki_sha256_from_der(der))
-    .collect()
-}
-
 /// Resolve a list of `caCerts` entries (each either an inline PEM string or a
 /// filesystem path to a PEM file) into DER-encoded certificates.
 ///
@@ -372,22 +357,6 @@ pub(crate) fn spki_list_from_ca_certs(entries: &[String]) -> Result<Vec<String>>
     }
   }
   Ok(hashes)
-}
-
-/// Build `--ignore-certificate-errors-spki-list=<spki,...>` from `caCerts`, or
-/// `Ok(None)` when `entries` is empty.
-///
-/// # Errors
-///
-/// Returns [`FerriError::InvalidArgument`] when any CA entry cannot be read or
-/// parsed.
-#[doc(hidden)]
-pub fn chromium_spki_flag(entries: &[String]) -> Result<Option<String>> {
-  if entries.is_empty() {
-    return Ok(None);
-  }
-  let hashes = spki_list_from_ca_certs(entries)?;
-  Ok(Some(format!("{SPKI_FLAG_PREFIX}{}", hashes.join(","))))
 }
 
 /// Append (or merge into an existing) `--ignore-certificate-errors-spki-list=`
@@ -538,15 +507,14 @@ gjMg2CrdQYuYwFFO9eABUL245gMCKPvarUWG5a1RIz6UZwu+ryLD8hrD
 
   #[test]
   fn spki_sha256_matches_openssl_ground_truth() {
-    let spkis = spki_sha256_from_pem(TEST_CERT_PEM).expect("extract SPKI");
-    assert_eq!(spkis, vec![EXPECTED_SPKI.to_string()]);
-
-    let flag = chromium_spki_flag(&[TEST_CERT_PEM.to_string()]).expect("chromium flag");
+    let mut args = Vec::new();
+    append_chromium_spki_flag(&mut args, &[]).expect("no certificate");
+    assert_eq!(args, Vec::<String>::new());
+    append_chromium_spki_flag(&mut args, &[TEST_CERT_PEM.to_string()]).expect("chromium flag");
     assert_eq!(
-      flag.as_deref(),
-      Some("--ignore-certificate-errors-spki-list=49ejM3yD3l1HHKvL1HGPLQAlawrfM7P25XF74rp3wi4=")
+      args,
+      ["--ignore-certificate-errors-spki-list=49ejM3yD3l1HHKvL1HGPLQAlawrfM7P25XF74rp3wi4="]
     );
-    assert_eq!(chromium_spki_flag(&[]).expect("empty flag"), None);
   }
 
   #[test]
